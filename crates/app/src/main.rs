@@ -16,6 +16,8 @@ mod config;
 mod daemon;
 mod devices;
 mod diag;
+mod input_metrics;
+mod input_transport;
 mod layout_profiles;
 mod logging;
 mod record;

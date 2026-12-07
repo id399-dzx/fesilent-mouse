@@ -20,6 +20,8 @@ use ms_proto::{Edge, Layout, Msg, Ping, Pong};
 use crate::cli::Args;
 use crate::clip;
 use crate::config::{Config, DEFAULT_PEER_PORT, normalize_peer_address};
+use crate::input_metrics::LatencyHistogram;
+use crate::input_transport::InputReceiver;
 use crate::session_safety;
 use crate::status::{ConnStatus, ConnectionPhase, PairingRequest};
 use crate::transfers;
@@ -819,6 +821,32 @@ struct KeyLinkStats {
     inj: u64,
 }
 
+/// 五秒本机窗口。没有对端采集时间，不能据此报告跨机端到端延迟。
+#[derive(Default)]
+struct InputPerformance {
+    capture_queue: LatencyHistogram,
+    platform_apply: LatencyHistogram,
+    send_wait: LatencyHistogram,
+    received_moves: u64,
+    merged: u64,
+}
+
+impl InputPerformance {
+    fn report(&mut self) {
+        let capture = self.capture_queue.take();
+        let platform = self.platform_apply.take();
+        let send = self.send_wait.take();
+        let received_moves = std::mem::take(&mut self.received_moves);
+        let merged = std::mem::take(&mut self.merged);
+        if capture.count == 0 && platform.count == 0 && send.count == 0 && received_moves == 0 {
+            return;
+        }
+        tracing::info!(target: "mouseshare::input_perf",
+            ?capture, ?platform, ?send, received_moves, merged,
+            "本机输入耗时窗口（微秒，分位数为桶上界；不能当作跨机端到端延迟）");
+    }
+}
+
 /// 跑一次会话：捕获→engine→网络→注入，直到断连或用户暂停（running=false）返回。
 async fn run_session<P: Platform>(
     conn: &Conn,
@@ -980,13 +1008,13 @@ async fn run_session<P: Platform>(
     // 捕获 → tokio 通道。丢弃计数（T-613 取证）：通道满时 try_send 静默丢事件，
     // 原子自增无堆分配无锁，符合热路径红线（DEVELOPMENT §6.2）。
     let cap_dropped = Arc::new(AtomicU64::new(0));
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<InputEvent>(2048);
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<(std::time::Instant, InputEvent)>(2048);
     capture
         .start(
             Box::new({
                 let dropped = Arc::clone(&cap_dropped);
                 move |ev| {
-                    if tx.try_send(ev).is_err() {
+                    if tx.try_send((std::time::Instant::now(), ev)).is_err() {
                         dropped.fetch_add(1, Ordering::Relaxed);
                     }
                 }
@@ -1033,6 +1061,8 @@ async fn run_session<P: Platform>(
     } else {
         None
     };
+    let mut input_stats = InputPerformance::default();
+    let mut receiver = InputReceiver::new(recv_stream);
     let mut key_stats = KeyLinkStats::default();
     let mut key_stats_logged = (KeyLinkStats::default(), 0u64);
 
@@ -1044,7 +1074,7 @@ async fn run_session<P: Platform>(
                 capture.check_health().map_err(|e| format!("捕获已停止（TapDisabledLoop/HookLost）：{e}"))?;
                 if let Some(locked) = status.take_lock_request() {
                     let out = engine.set_local_lock(locked);
-                    apply(out, &mut capture, &mut inject, &mut send_stream, &mut key_stats).await?;
+                    apply(out, &mut capture, &mut inject, &mut send_stream, &mut key_stats, &mut input_stats).await?;
                     status.set_local_locked(engine.local_locked());
                     status.set_control_state(engine.state());
                 }
@@ -1076,8 +1106,9 @@ async fn run_session<P: Platform>(
                     return Err("对端未响应心跳，已释放输入并准备重连。".into());
                 }
                 seq = seq.wrapping_add(1);
-                send_bounded(&mut send_stream, &Msg::from(Ping { seq, t0: 0 })).await?;
+                send_measured(&mut send_stream, &Msg::from(Ping { seq, t0: 0 }), &mut input_stats).await?;
                 screen_tick += 1;
+                if screen_tick.is_multiple_of(5) { input_stats.report(); }
                 if screen_tick.is_multiple_of(2)
                     && let Ok(current) = platform.screen_info().and_then(|mut s| s.virtual_screen())
                     && session_safety::valid_screen(current.rect) && current.rect != own
@@ -1091,7 +1122,7 @@ async fn run_session<P: Platform>(
                     // 布局/主控角色变化先安全返回，再热应用，避免旧影子坐标继续注入。
                     if cur.side != live.side || cur.display_offset != live.display_offset || cur.no_takeover != live.no_takeover {
                         let out = engine.set_local_lock(true);
-                        apply(out, &mut capture, &mut inject, &mut send_stream, &mut key_stats).await?;
+                        apply(out, &mut capture, &mut inject, &mut send_stream, &mut key_stats, &mut input_stats).await?;
                         engine.set_local_lock(status.local_locked());
                     }
                     cur.apply(&mut engine);
@@ -1120,24 +1151,32 @@ async fn run_session<P: Platform>(
                     key_stats_logged = (key_stats, drops);
                 }
             }
-            Some(ev) = rx.recv() => {
+            Some((captured_at, ev)) = rx.recv() => {
+                input_stats.capture_queue.record_since(captured_at);
                 if matches!(ev, InputEvent::Key { .. }) {
                     key_stats.cap += 1;
                 }
                 let prev = engine.state();
                 let out = engine.feed_local(ev);
                 let now = engine.state();
-                apply(out, &mut capture, &mut inject, &mut send_stream, &mut key_stats).await?;
+                apply(out, &mut capture, &mut inject, &mut send_stream, &mut key_stats, &mut input_stats).await?;
                 status.set_local_locked(engine.local_locked());
                 if prev != now {
                     status.set_control_state(now);
                 }
                 clip::on_transition(prev, now, conn, clip_read.as_mut(), &clip_state, file_transfer);
             }
-            r = recv_stream.recv() => {
+            r = receiver.recv(engine.peer_motion_sequence(), engine.state() == ms_core::control::ControlState::Controlled) => {
+                let r = r.map(|received| received.map(|received| {
+                    if matches!(received.message, Msg::MouseMove(_)) {
+                        input_stats.merged = input_stats.merged.saturating_add(received.coalesced);
+                        input_stats.received_moves = input_stats.received_moves.saturating_add(received.coalesced + 1);
+                    }
+                    received.message
+                }));
                 match r {
                     Ok(Some(Msg::Ping(p))) => {
-                        send_bounded(&mut send_stream, &Msg::from(Pong { seq: p.seq, t0: p.t0 })).await?;
+                        send_measured(&mut send_stream, &Msg::from(Pong { seq: p.seq, t0: p.t0 }), &mut input_stats).await?;
                     }
                     Ok(Some(Msg::Pong(_))) => heartbeat.on_pong(),
                     Ok(Some(Msg::Suspend(_))) => {
@@ -1152,7 +1191,7 @@ async fn run_session<P: Platform>(
                         let prev = engine.state();
                         let out = engine.feed_peer(msg);
                         let now = engine.state();
-                        apply(out, &mut capture, &mut inject, &mut send_stream, &mut key_stats).await?;
+                        apply(out, &mut capture, &mut inject, &mut send_stream, &mut key_stats, &mut input_stats).await?;
                 status.set_local_locked(engine.local_locked());
                         if prev != now {
                             status.set_control_state(now);
@@ -1178,6 +1217,7 @@ async fn run_session<P: Platform>(
     for error in cleanup_errors {
         tracing::warn!(target: "mouseshare::app", %error, "输入清理失败，继续释放其余状态");
     }
+    input_stats.report();
     conn.close();
     if let Some(mut handle) = receiver_handle
         && tokio::time::timeout(std::time::Duration::from_secs(1), &mut handle)
@@ -1199,6 +1239,17 @@ async fn send_bounded(stream: &mut MsgSendStream, msg: &Msg) -> Result<(), Strin
         .map_err(|e| format!("网络发送失败：{e}"))
 }
 
+async fn send_measured(
+    stream: &mut MsgSendStream,
+    msg: &Msg,
+    stats: &mut InputPerformance,
+) -> Result<(), String> {
+    let started = std::time::Instant::now();
+    let result = send_bounded(stream, msg).await;
+    stats.send_wait.record_since(started);
+    result
+}
+
 /// 本机动作先执行，再进行有界网络发送；本机恢复不等待已死连接。
 async fn apply(
     out: EngineOut,
@@ -1206,10 +1257,16 @@ async fn apply(
     inject: &mut Box<dyn InputInject>,
     send_stream: &mut MsgSendStream,
     key_stats: &mut KeyLinkStats,
+    input_stats: &mut InputPerformance,
 ) -> Result<(), String> {
-    key_stats.inj += session_safety::apply_platform(&out, capture.as_mut(), inject.as_mut())?;
+    let started = std::time::Instant::now();
+    let result = session_safety::apply_platform(&out, capture.as_mut(), inject.as_mut());
+    if !out.inject.is_empty() || !out.actions.is_empty() {
+        input_stats.platform_apply.record_since(started);
+    }
+    key_stats.inj += result?;
     for msg in out.to_peer {
-        send_bounded(send_stream, &msg).await?;
+        send_measured(send_stream, &msg, input_stats).await?;
         if matches!(msg, Msg::KeyEvent(_)) {
             key_stats.fwd += 1;
         }

@@ -13,6 +13,7 @@ use tokio::task::JoinHandle;
 
 struct FakeState {
     calls: Mutex<Vec<&'static str>>,
+    pointer: Mutex<Vec<PointerCall>>,
     sink: Mutex<Option<EventSink>>,
     started: AtomicBool,
     health_failed: AtomicBool,
@@ -21,10 +22,18 @@ struct FakeState {
     screen_width: AtomicU64,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+enum PointerCall {
+    Move(f64, f64),
+    Warp(f64, f64),
+    Button(bool),
+}
+
 impl FakeState {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             calls: Mutex::new(Vec::new()),
+            pointer: Mutex::new(Vec::new()),
             sink: Mutex::new(None),
             started: AtomicBool::new(false),
             health_failed: AtomicBool::new(false),
@@ -87,12 +96,24 @@ impl InputInject for FakeInject {
         }
     }
 
-    fn mouse_move_to(&mut self, _: f64, _: f64) -> ms_platform::Result<()> {
+    fn mouse_move_to(&mut self, x: f64, y: f64) -> ms_platform::Result<()> {
         self.0.record("move");
+        self.0.pointer.lock().unwrap().push(PointerCall::Move(x, y));
         Ok(())
     }
 
-    fn mouse_button(&mut self, _: Button, _: bool) -> ms_platform::Result<()> {
+    fn mouse_warp_to(&mut self, x: f64, y: f64) -> ms_platform::Result<()> {
+        self.0.record("move");
+        self.0.pointer.lock().unwrap().push(PointerCall::Warp(x, y));
+        Ok(())
+    }
+
+    fn mouse_button(&mut self, _: Button, down: bool) -> ms_platform::Result<()> {
+        self.0
+            .pointer
+            .lock()
+            .unwrap()
+            .push(PointerCall::Button(down));
         Ok(())
     }
 
@@ -388,4 +409,88 @@ async fn 会话_显示器变化时退出旧坐标会话并释放输入() {
     session.grab().await;
     session.state.screen_width.store(1024, Ordering::Release);
     session.finish(Some("显示器排列或分辨率已变化")).await;
+}
+
+#[tokio::test]
+async fn 会话_移动洪流保持点击落点且不穿越离开与重入边界() {
+    let session = Session::start().await;
+    let enter = Msg::EnterScreen(ms_proto::EnterScreen {
+        entry_edge: Edge::Left,
+        ratio: 0.5,
+    });
+    session.commands.send(enter.clone()).unwrap();
+    until(|| session.status.control_state() == ms_core::control::ControlState::Controlled).await;
+    for seq in 1..=130 {
+        session
+            .commands
+            .send(Msg::MouseMove(ms_proto::MouseMove {
+                seq,
+                x: seq as f32,
+                y: 40.0,
+            }))
+            .unwrap();
+    }
+    session
+        .commands
+        .send(Msg::MouseButton(ms_proto::MouseButton {
+            btn: 0,
+            down: true,
+            shadow: (130.0, 40.0),
+        }))
+        .unwrap();
+    session
+        .commands
+        .send(Msg::MouseButton(ms_proto::MouseButton {
+            btn: 0,
+            down: false,
+            shadow: (130.0, 40.0),
+        }))
+        .unwrap();
+    session
+        .commands
+        .send(Msg::LeaveScreen(ms_proto::LeaveScreen {}))
+        .unwrap();
+    session
+        .commands
+        .send(Msg::MouseMove(ms_proto::MouseMove {
+            seq: 131,
+            x: 700.0,
+            y: 40.0,
+        }))
+        .unwrap();
+    session.commands.send(enter).unwrap();
+    session
+        .commands
+        .send(Msg::MouseMove(ms_proto::MouseMove {
+            seq: 1,
+            x: 33.0,
+            y: 10.0,
+        }))
+        .unwrap();
+    until(|| session.state.pointer.lock().unwrap().last() == Some(&PointerCall::Move(33.0, 10.0)))
+        .await;
+    let calls = session.state.pointer.lock().unwrap().clone();
+    let down = calls
+        .iter()
+        .position(|call| *call == PointerCall::Button(true))
+        .unwrap();
+    assert_eq!(
+        calls[down - 1],
+        PointerCall::Move(130.0, 40.0),
+        "按下前必须位于最后影子位置"
+    );
+    assert!(
+        !calls.contains(&PointerCall::Move(700.0, 40.0)),
+        "Leave之后的旧移动不得注入"
+    );
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| matches!(call, PointerCall::Warp(..)))
+            .count(),
+        2,
+        "每次入屏保持显式定位"
+    );
+    session.running.store(false, Ordering::Release);
+    session.finish(None).await;
 }

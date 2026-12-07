@@ -29,3 +29,23 @@ pub fn show_startup_error(message: &str) {
         );
     }
 }
+
+/// 查询 Windows 系统是否关闭了客户端区域动画（辅助功能 → 视觉效果 → 动画效果）。
+/// 关闭动画时返回 `true`（即启用减弱动态效果）；查询失败时返回 `false`。
+pub fn prefers_reduced_motion() -> bool {
+    use std::ffi::c_void;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+    };
+    let mut enabled: i32 = 1;
+    // SAFETY: 传入指向局部有效 i32 的指针接收 Win32 BOOL 标志，系统在调用返回前写入完毕且不保留指针。
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some((&mut enabled as *mut i32).cast::<c_void>()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    ok.is_ok() && enabled == 0
+}

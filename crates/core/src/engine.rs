@@ -16,6 +16,7 @@ use crate::shadow::{SeqGate, ShadowCursor};
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Inject {
     MoveTo { x: f64, y: f64 },
+    WarpTo { x: f64, y: f64 },
     Key { hid: u16, down: bool },
     Button { btn: u8, down: bool },
     Scroll { dx: f32, dy: f32, precise: bool },
@@ -138,6 +139,11 @@ impl Engine {
 
     pub fn state(&self) -> ControlState {
         self.machine.state()
+    }
+
+    /// 接收端连续移动合并的序号基准；不向网络公开、不改变序号门。
+    pub fn peer_motion_sequence(&self) -> Option<u32> {
+        self.gate.last()
     }
 
     /// 设置被控端修饰键映射模式（FR-302）。
@@ -266,13 +272,13 @@ impl Engine {
                 Action::ShowCursorAtEntry { edge, ratio } => {
                     let p = entry_point(&self.own_rect, edge, ratio);
                     out.actions.push(a);
-                    out.inject.push(Inject::MoveTo { x: p.x, y: p.y });
+                    out.inject.push(Inject::WarpTo { x: p.x, y: p.y });
                 }
                 Action::WarpCursorReturn => {
                     self.scroll_scaler.reset();
                     // 交还控制权回本机：把光标还原到离开处（grab 已先解除，不会再被拉回中心）。
                     out.actions.push(a);
-                    out.inject.push(Inject::MoveTo {
+                    out.inject.push(Inject::WarpTo {
                         x: self.exit_pos.x,
                         y: self.exit_pos.y,
                     });
@@ -766,7 +772,7 @@ mod tests {
         assert!(
             bout.inject
                 .iter()
-                .any(|i| matches!(i, Inject::MoveTo { .. })),
+                .any(|i| matches!(i, Inject::WarpTo { .. })),
             "B 应把光标移到入口"
         );
 
@@ -839,17 +845,17 @@ mod tests {
         });
         assert_eq!(a.state(), ControlState::Remote, "应进入 REMOTE");
 
-        // 对端发 LeaveScreen 交还 → 退出 REMOTE，应注入还原 MoveTo。
+        // 对端发 LeaveScreen 交还 → 退出 REMOTE，应注入显式还原 WarpTo。
         let out = a.feed_peer(Msg::from(proto::LeaveScreen {}));
         assert_eq!(a.state(), ControlState::Local, "交还后应回 LOCAL");
         let mv = out
             .inject
             .iter()
             .find_map(|i| match i {
-                Inject::MoveTo { x, y } => Some((*x, *y)),
+                Inject::WarpTo { x, y } => Some((*x, *y)),
                 _ => None,
             })
-            .expect("交还应注入还原光标的 MoveTo");
+            .expect("交还应注入还原光标的 WarpTo");
         // 离开点 (300,999) 从底边朝屏内回缩 RETURN_INSET(20) → (300, 979)，绝非屏幕中心 (500,500)。
         assert!(
             (mv.0 - 300.0).abs() < f64::EPSILON,

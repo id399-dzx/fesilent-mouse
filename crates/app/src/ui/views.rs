@@ -7,14 +7,15 @@ use ms_core::control::ControlState;
 
 #[path = "device_catalog.rs"]
 mod device_catalog;
-#[path = "layout_profiles.rs"]
-mod layout_profiles;
 #[path = "local_network.rs"]
 mod local_network;
+#[path = "motion.rs"]
+mod motion;
 #[path = "theme.rs"]
 mod theme;
 #[path = "workspace.rs"]
 mod workspace;
+pub(super) use motion::MotionState;
 use theme::*;
 use workspace::Side;
 
@@ -26,62 +27,176 @@ pub(super) enum Section {
     About,
 }
 
+impl Section {
+    const NAV_ITEMS: [(Self, &'static str); 4] = [
+        (Self::Connection, "工作空间"),
+        (Self::Sharing, "共享记录"),
+        (Self::Controls, "使用偏好"),
+        (Self::About, "关于与诊断"),
+    ];
+
+    fn nav_index(self) -> usize {
+        match self {
+            Self::Connection => 0,
+            Self::Sharing => 1,
+            Self::Controls => 2,
+            Self::About => 3,
+        }
+    }
+}
+
 pub(super) fn install_theme(ctx: &egui::Context) {
     theme::install(ctx);
 }
 
-fn nav_button(ui: &mut egui::Ui, selected: bool, label: &str, wide: bool) -> bool {
-    let button = egui::Button::new(RichText::new(label).color(if selected {
-        Color32::WHITE
-    } else {
-        MUTED
-    }))
-    .fill(if selected {
-        PRIMARY
-    } else {
-        Color32::TRANSPARENT
-    })
-    .stroke(Stroke::NONE)
-    .corner_radius(30);
-    if wide {
-        ui.add_sized([ui.available_width(), 40.0], button).clicked()
-    } else {
-        ui.add(button).clicked()
-    }
+/// 模式 g：通用水平分段滑动胶囊（热区静止，支持 `Option<usize>` 以便预设切换至「自定义」时平滑淡出）。
+fn draw_segmented_pill(
+    ui: &mut egui::Ui,
+    pill: &mut motion::SlidingPill,
+    labels: &[&str],
+    selected: Option<usize>,
+    min_size: Vec2,
+    now: f64,
+    reduced_motion: bool,
+) -> Option<usize> {
+    let mut clicked = None;
+    egui::Frame::new()
+        .fill(TRACK)
+        .stroke(Stroke::new(1.0_f32, BORDER))
+        .corner_radius(20)
+        .inner_margin(egui::Margin::same(3))
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            ui.horizontal(|ui| {
+                let container = ui.max_rect();
+                let hover_idx = ui.painter().add(egui::Shape::Noop);
+                let pill_idx = ui.painter().add(egui::Shape::Noop);
+                let font = FontId::proportional(13.5);
+                let active_font = medium_font(13.5);
+                let padding = Vec2::new(11.0, 5.0);
+
+                let mut items = Vec::with_capacity(labels.len());
+                let mut next_selected = selected;
+                let mut selected_rect = None;
+                let mut hovered_rect = None;
+
+                for (idx, label) in labels.iter().enumerate() {
+                    let galley = ui.painter().layout_no_wrap(
+                        (*label).to_owned(),
+                        active_font.clone(),
+                        Color32::WHITE,
+                    );
+                    let desired = Vec2::new(
+                        (galley.size().x + padding.x * 2.0).max(min_size.x),
+                        (galley.size().y + padding.y * 2.0).max(min_size.y),
+                    );
+                    let (rect, response) = ui.allocate_exact_size(desired, egui::Sense::click());
+                    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+                    let is_selected = selected == Some(idx);
+                    if !is_selected && (response.hovered() || response.has_focus()) {
+                        hovered_rect = Some(rect);
+                    }
+                    if response.clicked() {
+                        clicked = Some(idx);
+                        next_selected = Some(idx);
+                    }
+                    if next_selected == Some(idx) {
+                        selected_rect = Some(rect);
+                    }
+                    items.push((idx, *label, rect, response.hovered()));
+                }
+
+                if let Some(rect) = hovered_rect {
+                    ui.painter().set(
+                        hover_idx,
+                        egui::Shape::rect_filled(
+                            rect,
+                            18.0,
+                            Color32::from_rgba_unmultiplied(20, 21, 25, 10),
+                        ),
+                    );
+                }
+
+                let frame = pill.update_optional(
+                    next_selected,
+                    selected_rect,
+                    container,
+                    motion::Axis::Horizontal,
+                    now,
+                    reduced_motion,
+                );
+                if frame.alpha > 0.01 && frame.rect.is_finite() {
+                    ui.painter().set(
+                        pill_idx,
+                        egui::Shape::rect_filled(
+                            frame.rect,
+                            18.0,
+                            PRIMARY.gamma_multiply(frame.alpha),
+                        ),
+                    );
+                }
+
+                for (idx, label, rect, hovered) in items {
+                    let overlap =
+                        if frame.alpha > 0.01 && frame.rect.is_finite() && rect.area() > 0.0 {
+                            (frame.rect.intersect(rect).area() / rect.area()).clamp(0.0, 1.0)
+                                * frame.alpha
+                        } else if next_selected == Some(idx) && frame.alpha > 0.01 {
+                            frame.alpha
+                        } else {
+                            0.0
+                        };
+                    let idle_color = if hovered { INK } else { MUTED };
+                    let label_font = if overlap > 0.5 {
+                        active_font.clone()
+                    } else {
+                        font.clone()
+                    };
+                    ui.painter().text(
+                        rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        label,
+                        label_font,
+                        motion::lerp_color(idle_color, Color32::WHITE, overlap),
+                    );
+                }
+
+                if frame.animating {
+                    ui.ctx().request_repaint();
+                }
+            });
+        });
+    clicked
 }
 
 fn brand(ui: &mut egui::Ui) {
     ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 9.0;
         let (rect, _) = ui.allocate_exact_size(Vec2::splat(26.0), egui::Sense::hover());
         let painter = ui.painter();
+        painter.rect_filled(rect, 7.5, PRIMARY);
         let c = rect.center();
-        let points = [
-            c + Vec2::new(0.0, -10.0),
-            c + Vec2::new(9.0, -5.0),
-            c + Vec2::new(9.0, 5.0),
-            c + Vec2::new(0.0, 10.0),
-            c + Vec2::new(-9.0, 5.0),
-            c + Vec2::new(-9.0, -5.0),
+        let pts = [
+            c + Vec2::new(0.0, -7.0),
+            c + Vec2::new(6.2, -3.5),
+            c + Vec2::new(6.2, 3.5),
+            c + Vec2::new(0.0, 7.0),
+            c + Vec2::new(-6.2, 3.5),
+            c + Vec2::new(-6.2, -3.5),
         ];
         for i in 0..6 {
             painter.line_segment(
-                [points[i], points[(i + 1) % 6]],
-                Stroke::new(1.6_f32, PURPLE),
+                [pts[i], pts[(i + 1) % 6]],
+                Stroke::new(1.3_f32, Color32::WHITE),
             );
         }
         for i in [1, 3, 5] {
-            painter.line_segment([c, points[i]], Stroke::new(1.5_f32, PURPLE));
-        }
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            ui.label(RichText::new("Fesilent").size(19.0).strong());
-            ui.label(
-                RichText::new("MOUSE WORKSPACE")
-                    .size(9.0)
-                    .color(MUTED)
-                    .extra_letter_spacing(0.8),
+            painter.line_segment(
+                [c, pts[i]],
+                Stroke::new(1.2_f32, Color32::from_rgb(165, 180, 252)),
             );
-        });
+        }
+        ui.label(medium_text("Fesilent Mouse", 15.0));
     });
 }
 
@@ -142,53 +257,48 @@ impl App {
             }
         }
         let mut dirty = registered;
-        let wide = ctx.screen_rect().width() >= 850.0;
+        let now = ctx.input(|input| input.time);
+        let reduced_motion = self.motion.prefers_reduced_motion(now);
+        let nav_axis = motion::Axis::Horizontal;
+        let mut animating = false;
 
         self.draw_footer(ctx, &cfg);
-        if wide {
-            egui::SidePanel::left("workspace_navigation")
-                .exact_width(182.0)
-                .resizable(false)
-                .frame(
-                    egui::Frame::new()
-                        .fill(Color32::from_rgb(252, 251, 253))
-                        .inner_margin(18),
-                )
-                .show(ctx, |ui| {
-                    brand(ui);
-                    ui.add_space(32.0);
-                    eyebrow(ui, "WORKSPACE");
-                    ui.add_space(4.0);
-                    self.draw_navigation(ui, true);
-                    ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
-                        ui.label(
-                            RichText::new("关闭窗口后继续在托盘运行")
-                                .size(11.0)
-                                .color(MUTED),
-                        );
-                        ui.label(RichText::new("局域网直连").small().color(PURPLE));
-                        ui.add_space(12.0);
-                    });
-                });
-        } else {
-            egui::TopBottomPanel::top("workspace_navigation_compact")
-                .frame(
-                    egui::Frame::new()
-                        .fill(Color32::from_rgb(252, 251, 253))
-                        .inner_margin(egui::Margin::symmetric(22, 13)),
-                )
-                .show(ctx, |ui| {
-                    brand(ui);
-                    ui.add_space(9.0);
-                    ui.horizontal_wrapped(|ui| self.draw_navigation(ui, false));
-                });
-        }
+        egui::TopBottomPanel::top("workspace_header")
+            .frame(
+                egui::Frame::new()
+                    .fill(Color32::WHITE)
+                    .stroke(Stroke::new(1.0_f32, BORDER))
+                    .inner_margin(egui::Margin::symmetric(20, 10)),
+            )
+            .show(ctx, |ui| {
+                ui.allocate_ui_with_layout(
+                    Vec2::new(ui.available_width(), 38.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 16.0;
+                        brand(ui);
+                        ui.add_space(4.0);
+                        animating |= self.draw_navigation(ui, now, reduced_motion);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            self.draw_header_status_pill(ui);
+                        });
+                    },
+                );
+            });
+
+        let section_frame = self.motion.section_content.update(
+            self.section.nav_index(),
+            nav_axis,
+            now,
+            reduced_motion,
+        );
+        animating |= section_frame.animating;
 
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
                     .fill(BACKGROUND)
-                    .inner_margin(egui::Margin::symmetric(26, 23)),
+                    .inner_margin(egui::Margin::symmetric(22, 18)),
             )
             .show(ctx, |ui| {
                 page_background(ui);
@@ -196,54 +306,75 @@ impl App {
                     .id_salt(("workspace_scroll", self.section as u8))
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        let (eyebrow_text, title, subtitle) = match self.section {
-                            Section::Connection => (
-                                "DEVICE STUDIO / 设备互联",
-                                "你的工作空间",
-                                "设备间共享键鼠、剪贴板与文件。",
-                            ),
-                            Section::Sharing => (
-                                "SHARED SPACE / 内容流转",
-                                "共享记录",
-                                "查看文件进度，找回刚刚复制的内容。",
-                            ),
-                            Section::Controls => (
-                                "CUSTOMIZE / 使用偏好",
-                                "顺手的每一次切换",
-                                "调整键鼠手感，设置会自动保存。",
-                            ),
-                            Section::About => (
-                                "FESILENT / 关于",
-                                "关于与诊断",
-                                "连接详情、运行日志与应用信息。",
-                            ),
-                        };
-                        eyebrow(ui, eyebrow_text);
-                        ui.add_space(4.0);
-                        ui.label(RichText::new(title).size(27.0).strong());
-                        ui.label(RichText::new(subtitle).color(MUTED));
-                        ui.add_space(17.0);
-                        if let Some(error) = self.form_error.clone() {
-                            notice(ui, &error, ERROR);
-                            ui.add_space(12.0);
-                        }
-                        if self.section != Section::Connection
-                            && self.handle.status.last_error().is_some()
-                            && let Some(error) = self.handle.status.last_error()
-                        {
-                            notice(ui, &error, ERROR);
-                            if ui.link("查看连接与设备").clicked() {
-                                self.section = Section::Connection;
+                        let available = ui.available_width();
+                        let max_content_width = 860.0_f32.min(available);
+                        let side_pad = ((available - max_content_width) * 0.5).max(0.0);
+                        ui.horizontal(|ui| {
+                            if side_pad > 0.5 {
+                                ui.add_space(side_pad);
                             }
-                            ui.add_space(12.0);
-                        }
-                        match self.section {
-                            Section::Connection => self.draw_connection(ui, &mut cfg, &mut dirty),
-                            Section::Controls => self.draw_controls(ui, &mut cfg, &mut dirty),
-                            Section::Sharing => self.draw_sharing(ui, &mut cfg, &mut dirty),
-                            Section::About => self.draw_about(ui, &mut cfg, &mut dirty),
-                        }
-                        ui.add_space(12.0);
+                            ui.vertical(|ui| {
+                                ui.set_width(max_content_width);
+                                let transform = egui::emath::TSTransform::from_translation(
+                                    section_frame.offset,
+                                );
+                                ui.with_visual_transform(transform, |ui| {
+                                    if section_frame.alpha < 0.999 {
+                                        ui.multiply_opacity(section_frame.alpha);
+                                    }
+                                    if self.section != Section::Connection {
+                                        let (title, subtitle) = match self.section {
+                                            Section::Sharing => (
+                                                "共享记录",
+                                                "查看跨机文件传输进度，或找回刚刚同步过的剪贴板内容。",
+                                            ),
+                                            Section::Controls => (
+                                                "使用偏好",
+                                                "调整跨屏手感、快捷键与开机自启，更改会自动保存。",
+                                            ),
+                                            Section::About => (
+                                                "关于与诊断",
+                                                "查看连接详情、导出近期运行日志与应用版本信息。",
+                                            ),
+                                            Section::Connection => ("", ""),
+                                        };
+                                        ui.label(medium_text(title, 20.0));
+                                        ui.add_space(2.0);
+                                        ui.label(RichText::new(subtitle).size(12.5).color(MUTED));
+                                        ui.add_space(12.0);
+                                    }
+                                    if let Some(error) = self.form_error.clone() {
+                                        notice(ui, &error, ERROR);
+                                        ui.add_space(10.0);
+                                    }
+                                    if self.section != Section::Connection
+                                        && self.handle.status.last_error().is_some()
+                                        && let Some(error) = self.handle.status.last_error()
+                                    {
+                                        notice(ui, &error, ERROR);
+                                        if ui.link("查看连接与设备").clicked() {
+                                            self.section = Section::Connection;
+                                        }
+                                        ui.add_space(10.0);
+                                    }
+                                    match self.section {
+                                        Section::Connection => {
+                                            self.draw_connection(ui, &mut cfg, &mut dirty)
+                                        }
+                                        Section::Controls => {
+                                            self.draw_controls(ui, &mut cfg, &mut dirty)
+                                        }
+                                        Section::Sharing => {
+                                            self.draw_sharing(ui, &mut cfg, &mut dirty)
+                                        }
+                                        Section::About => {
+                                            self.draw_about(ui, &mut cfg, &mut dirty)
+                                        }
+                                    }
+                                    ui.add_space(10.0);
+                                });
+                            });
+                        });
                     });
             });
 
@@ -262,31 +393,188 @@ impl App {
         }
         self.draw_pairing_dialog(ctx);
         self.draw_forget_confirmation(ctx);
-        ctx.request_repaint_after(Duration::from_millis(250));
-    }
-
-    fn draw_navigation(&mut self, ui: &mut egui::Ui, wide: bool) {
-        for (section, label) in [
-            (Section::Connection, "工作空间"),
-            (Section::Sharing, "共享记录"),
-            (Section::Controls, "使用偏好"),
-            (Section::About, "关于与诊断"),
-        ] {
-            if nav_button(ui, self.section == section, label, wide) {
-                self.section = section;
-            }
-            if wide {
-                ui.add_space(4.0);
-            }
+        if animating {
+            ctx.request_repaint();
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(250));
         }
     }
 
+    fn draw_header_status_pill(&mut self, ui: &mut egui::Ui) {
+        let running = self.handle.is_running();
+        let connected = self.handle.status.connected() && running;
+        let locked = connected && self.handle.status.local_locked();
+        let phase = self.handle.status.phase();
+        let (dot_color, text) = if locked {
+            (PURPLE, "已锁定".to_owned())
+        } else if connected {
+            let suffix = self
+                .handle
+                .status
+                .rtt_ms()
+                .map(|rtt| format!(" · {rtt} ms"))
+                .unwrap_or_default();
+            (GREEN, format!("已连接{suffix}"))
+        } else if running {
+            match phase {
+                ConnectionPhase::Reconnecting => (AMBER, "重连中".to_owned()),
+                ConnectionPhase::Pairing => (AMBER, "待配对".to_owned()),
+                _ => (PURPLE, "等待连接".to_owned()),
+            }
+        } else if phase == ConnectionPhase::PermissionRequired {
+            (AMBER, "需授权".to_owned())
+        } else {
+            (MUTED, "未连接".to_owned())
+        };
+
+        let resp = egui::Frame::new()
+            .fill(SURFACE_SUBTLE)
+            .stroke(Stroke::new(1.0_f32, BORDER))
+            .corner_radius(20)
+            .inner_margin(egui::Margin::symmetric(12, 6))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 7.0;
+                    let (dot, _) = ui.allocate_exact_size(Vec2::splat(8.0), egui::Sense::hover());
+                    ui.painter().circle_filled(dot.center(), 3.8, dot_color);
+                    ui.label(medium_text(text, 12.5));
+                });
+            })
+            .response
+            .interact(egui::Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        if resp.clicked() {
+            self.section = Section::Connection;
+        }
+    }
+
+    fn draw_navigation(&mut self, ui: &mut egui::Ui, now: f64, reduced_motion: bool) -> bool {
+        let mut animating = false;
+        egui::Frame::new()
+            .fill(TRACK)
+            .stroke(Stroke::new(1.0_f32, BORDER))
+            .corner_radius(20)
+            .inner_margin(egui::Margin::same(3))
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                ui.horizontal(|ui| {
+                    let container = ui.max_rect();
+                    let hover_idx = ui.painter().add(egui::Shape::Noop);
+                    let shadow_idx = ui.painter().add(egui::Shape::Noop);
+                    let pill_idx = ui.painter().add(egui::Shape::Noop);
+                    let idle_font = FontId::proportional(13.5);
+                    let active_font = medium_font(13.5);
+
+                    let mut items = Vec::with_capacity(Section::NAV_ITEMS.len());
+                    let mut selected_rect = egui::Rect::NOTHING;
+                    let mut hovered_rect = None;
+
+                    for (index, (section, label)) in Section::NAV_ITEMS.iter().enumerate() {
+                        let galley = ui.painter().layout_no_wrap(
+                            (*label).to_owned(),
+                            active_font.clone(),
+                            INK,
+                        );
+                        let desired = Vec2::new(galley.size().x + 26.0, 30.0);
+                        let (rect, response) =
+                            ui.allocate_exact_size(desired, egui::Sense::click());
+                        let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if response.clicked() {
+                            self.section = *section;
+                        }
+                        if self.section != *section && (response.hovered() || response.has_focus())
+                        {
+                            hovered_rect = Some(rect);
+                        }
+                        if self.section == *section {
+                            selected_rect = rect;
+                        }
+                        items.push((index, *section, *label, rect, response.hovered()));
+                    }
+
+                    if let Some(rect) = hovered_rect {
+                        ui.painter().set(
+                            hover_idx,
+                            egui::Shape::rect_filled(
+                                rect,
+                                18.0,
+                                Color32::from_rgba_unmultiplied(20, 21, 25, 10),
+                            ),
+                        );
+                    }
+
+                    let pill = self.motion.nav_pill.update(
+                        self.section.nav_index(),
+                        selected_rect,
+                        container,
+                        motion::Axis::Horizontal,
+                        now,
+                        reduced_motion,
+                    );
+                    if pill.rect.is_finite() {
+                        ui.painter().set(
+                            shadow_idx,
+                            egui::Shape::rect_filled(
+                                pill.rect.translate(Vec2::new(0.0, 1.0)),
+                                18.0,
+                                Color32::from_rgba_unmultiplied(
+                                    15,
+                                    23,
+                                    42,
+                                    (20.0 * pill.alpha) as u8,
+                                ),
+                            ),
+                        );
+                        ui.painter().set(
+                            pill_idx,
+                            egui::Shape::rect_filled(
+                                pill.rect,
+                                18.0,
+                                Color32::WHITE.gamma_multiply(pill.alpha),
+                            ),
+                        );
+                    }
+
+                    for (_, section, label, rect, hovered) in items {
+                        let overlap = if pill.rect.is_finite() && rect.area() > 0.0 {
+                            (pill.rect.intersect(rect).area() / rect.area()).clamp(0.0, 1.0)
+                                * pill.alpha
+                        } else if self.section == section {
+                            1.0
+                        } else {
+                            0.0
+                        };
+                        let idle_color = if hovered { INK } else { MUTED };
+                        let text_color = motion::lerp_color(idle_color, INK, overlap);
+                        let label_font = if overlap > 0.5 {
+                            active_font.clone()
+                        } else {
+                            idle_font.clone()
+                        };
+                        ui.painter().text(
+                            rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            label,
+                            label_font,
+                            text_color,
+                        );
+                    }
+                    animating = pill.animating;
+                });
+            });
+        animating
+    }
+
     fn draw_footer(&mut self, ctx: &egui::Context, cfg: &Config) {
+        let now = ctx.input(|input| input.time);
+        let reduced_motion = self.motion.prefers_reduced_motion(now);
+        let mut footer_animating = false;
         egui::TopBottomPanel::bottom("workspace_footer")
             .frame(
                 egui::Frame::new()
-                    .fill(Color32::from_rgb(253, 252, 254))
-                    .inner_margin(egui::Margin::symmetric(23, 10)),
+                    .fill(Color32::WHITE)
+                    .stroke(Stroke::new(1.0_f32, BORDER))
+                    .inner_margin(egui::Margin::symmetric(20, 8)),
             )
             .show(ctx, |ui| {
                 let items = transfers::center().snapshot();
@@ -298,60 +586,101 @@ impl App {
                     .iter()
                     .filter(|item| item.phase == Phase::Confirm)
                     .count();
-                ui.horizontal_wrapped(|ui| {
-                    if pending > 0 {
-                        ui.label(
-                            RichText::new(format!("{pending} 项文件等待发送确认"))
-                                .small()
-                                .color(AMBER),
-                        );
-                    } else if !active.is_empty() {
-                        let total = active
-                            .iter()
-                            .fold(0_u64, |sum, item| sum.saturating_add(item.total));
-                        let done = active
-                            .iter()
-                            .fold(0_u64, |sum, item| sum.saturating_add(item.transferred));
-                        ui.label(
-                            RichText::new(format!("{} 个文件传输中", active.len()))
-                                .small()
-                                .color(PURPLE),
-                        );
-                        if total > 0 {
-                            ui.add(
-                                egui::ProgressBar::new(
-                                    (done as f32 / total as f32).clamp(0.0, 1.0),
-                                )
-                                .desired_width(115.0)
-                                .fill(PURPLE),
+                ui.allocate_ui_with_layout(
+                    Vec2::new(ui.available_width(), 28.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if pending > 0 {
+                            ui.label(
+                                RichText::new(format!("{pending} 项文件等待发送确认"))
+                                    .size(12.5)
+                                    .color(AMBER),
                             );
+                        } else if !active.is_empty() {
+                            let total = active
+                                .iter()
+                                .fold(0_u64, |sum, item| sum.saturating_add(item.total));
+                            let done = active
+                                .iter()
+                                .fold(0_u64, |sum, item| sum.saturating_add(item.transferred));
+                            ui.label(
+                                RichText::new(format!("{} 个文件传输中", active.len()))
+                                    .size(12.5)
+                                    .color(PURPLE),
+                            );
+                            if total > 0 {
+                                let target_fraction = (done as f32 / total as f32).clamp(0.0, 1.0);
+                                let (smooth_fraction, anim) = self.motion.progress.update_footer(
+                                    target_fraction,
+                                    now,
+                                    reduced_motion,
+                                );
+                                footer_animating |= anim;
+                                ui.add(
+                                    egui::ProgressBar::new(smooth_fraction)
+                                        .desired_width(115.0)
+                                        .fill(PURPLE),
+                                );
+                            }
+                        } else {
+                            let (dot, _) =
+                                ui.allocate_exact_size(Vec2::splat(8.0), egui::Sense::hover());
+                            ui.painter().circle_filled(
+                                dot.center(),
+                                3.2,
+                                if cfg.clipboard { GREEN } else { MUTED },
+                            );
+                            let sharing = if cfg.clipboard {
+                                "剪贴板同步已开启"
+                            } else {
+                                "剪贴板同步已关闭"
+                            };
+                            ui.label(RichText::new(sharing).size(12.5).color(MUTED));
+                            ui.label(RichText::new("· 暂无文件传输").size(12.5).color(MUTED));
                         }
-                    } else {
-                        let sharing = if cfg.clipboard {
-                            "剪贴板同步已开启"
-                        } else {
-                            "剪贴板同步已关闭"
-                        };
-                        ui.label(RichText::new(sharing).size(11.0).color(MUTED));
-                        ui.label(RichText::new("· 暂无文件传输").size(11.0).color(MUTED));
-                    }
-                    if ui
-                        .small_button(if pending > 0 {
-                            "查看并确认"
-                        } else {
-                            "共享记录"
-                        })
-                        .clicked()
-                    {
-                        self.section = Section::Sharing;
-                    }
-                    if let Some((message, when)) = &self.settings_notice
-                        && when.elapsed() < Duration::from_secs(4)
-                    {
-                        ui.label(RichText::new(message).size(11.0).color(GREEN));
-                    }
-                });
+                        if ui
+                            .small_button(if pending > 0 {
+                                "查看并确认"
+                            } else {
+                                "共享记录"
+                            })
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            self.section = Section::Sharing;
+                            self.motion.progress.trigger_transfer_highlight(now);
+                        }
+                        if let Some((message, when)) = &self.settings_notice {
+                            let (alpha, anim) =
+                                motion::notice_alpha(when.elapsed().as_secs_f32(), 4.0);
+                            footer_animating |= anim;
+                            if alpha > 0.01 {
+                                ui.label(
+                                    RichText::new(message)
+                                        .size(12.5)
+                                        .color(GREEN.gamma_multiply(alpha)),
+                                );
+                            }
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} 切换 · {} 锁定",
+                                    cfg.switch_shortcut.label(),
+                                    cfg.lock_shortcut.label()
+                                ))
+                                .monospace()
+                                .size(12.0)
+                                .color(MUTED),
+                            );
+                        });
+                    },
+                );
             });
+        if footer_animating {
+            ctx.request_repaint();
+        }
     }
 
     pub(super) fn store_config(&mut self, cfg: &Config) -> bool {
@@ -552,16 +881,102 @@ impl App {
         } else {
             detail
         };
+        let now = ui.ctx().input(|input| input.time);
+        let reduced_motion = self.motion.prefers_reduced_motion(now);
+        let pulsing = running
+            && !self.handle.status.connected()
+            && matches!(
+                phase,
+                ConnectionPhase::Discovering
+                    | ConnectionPhase::Listening
+                    | ConnectionPhase::Connecting
+                    | ConnectionPhase::Reconnecting
+            );
+        let status_frame = self
+            .motion
+            .status
+            .update(&title, color, pulsing, now, reduced_motion);
+        if status_frame.animating {
+            ui.ctx().request_repaint();
+        }
+        let card_top = ui.cursor().min;
         card(ui, "", "", |ui| {
-            ui.horizontal_wrapped(|ui| {
-                let (dot, _) = ui.allocate_exact_size(Vec2::splat(12.0), egui::Sense::hover());
-                ui.painter().circle_filled(dot.center(), 4.0, color);
-                ui.vertical(|ui| {
-                    ui.label(RichText::new(&title).size(17.0).strong());
-                    ui.label(RichText::new(&detail).small().color(MUTED));
+            ui.scope(|ui| {
+                if status_frame.text_alpha < 0.999 {
+                    ui.multiply_opacity(status_frame.text_alpha);
+                }
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let (dot, _) = ui.allocate_exact_size(Vec2::splat(14.0), egui::Sense::hover());
+                    if let Some(radius) = status_frame.pulse_radius {
+                        ui.painter().circle_filled(
+                            dot.center(),
+                            radius,
+                            status_frame
+                                .dot_color
+                                .gamma_multiply(status_frame.pulse_alpha),
+                        );
+                    }
+                    ui.painter()
+                        .circle_filled(dot.center(), 4.2, status_frame.dot_color);
+                    ui.label(medium_text(&title, 16.0));
                 });
+                ui.add_space(2.0);
+                ui.label(RichText::new(&detail).size(12.5).color(MUTED));
             });
-            ui.add_space(9.0);
+            if self.handle.status.pending_pairing().is_none() {
+                self.motion
+                    .pairing_modal
+                    .set_anchor(card_top + Vec2::new(ui.available_width() * 0.5, 48.0));
+            }
+            ui.add_space(10.0);
+            // 方案 A：将本机连接地址整合进连接控制卡，消除冗余大卡片
+            let port = cfg.port.unwrap_or(config::DEFAULT_PEER_PORT);
+            let addresses = local_network::connection_addresses(&self.local_ips, port);
+            surface_well(ui, |ui| {
+                if addresses.is_empty() {
+                    ui.label(
+                        RichText::new("暂未识别到局域网 IPv4，连接网络后自动更新。")
+                            .size(12.5)
+                            .color(MUTED),
+                    );
+                } else {
+                    for address in &addresses {
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(ui.available_width(), 26.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.label(RichText::new(address).monospace().size(13.5).color(INK));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("复制地址")
+                                                    .font(medium_font(12.5))
+                                                    .color(PURPLE),
+                                            )
+                                            .fill(Color32::TRANSPARENT)
+                                            .stroke(Stroke::NONE)
+                                            .min_size(Vec2::new(56.0, 24.0)),
+                                        )
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .on_hover_text("复制本机 IPv4 和监听端口")
+                                        .clicked()
+                                    {
+                                        ui.ctx().copy_text(address.clone());
+                                        self.connection_notice = Some(format!("已复制 {address}"));
+                                    }
+                                });
+                            },
+                        );
+                    }
+                }
+            });
+            if let Some(message) = &self.connection_notice {
+                ui.add_space(4.0);
+                ui.label(RichText::new(message).small().color(GREEN));
+            }
+            ui.add_space(10.0);
             ui.horizontal_wrapped(|ui| {
                 if needs_permission {
                     if primary_button(ui, "打开系统设置并授权").clicked() {
@@ -638,11 +1053,70 @@ impl App {
     }
 
     fn draw_connection(&mut self, ui: &mut egui::Ui, cfg: &mut Config, dirty: &mut bool) {
-        self.draw_connection_status(ui, cfg);
-        ui.add_space(15.0);
-        self.draw_local_connection_addresses(ui, cfg);
+        let editable = !self.is_mac_ui() || cfg.mac_control;
+        let side = Side::from_config(&cfg.side);
+        let now = ui.ctx().input(|input| input.time);
+        let reduced_motion = self.motion.prefers_reduced_motion(now);
+
+        // 1. 方案 A 主角：空间排列控制台（顶部标题+方位胶囊严格垂直居中，下方点阵画布）
+        card_flush(ui, |ui| {
+            egui::Frame::new()
+                .fill(Color32::WHITE)
+                .inner_margin(egui::Margin::symmetric(18, 12))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(ui.available_width(), 36.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = 12.0;
+                            ui.label(medium_text("空间排列", 16.0));
+                            let hint = if !editable {
+                                "接收模式 · 可在使用偏好中开启 Mac 主控".to_owned()
+                            } else {
+                                format!(
+                                    "向{}缘推入对端 · 向{}侧返回",
+                                    side.label(),
+                                    side.opposite().label()
+                                )
+                            };
+                            ui.label(RichText::new(hint).size(12.5).color(MUTED));
+                            if editable {
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let selected = match side {
+                                        Side::Left => 0,
+                                        Side::Top => 1,
+                                        Side::Right => 2,
+                                        Side::Bottom => 3,
+                                    };
+                                    if let Some(clicked) = draw_segmented_pill(
+                                        ui,
+                                        &mut self.motion.side_pill,
+                                        &["左", "上", "右", "下"],
+                                        Some(selected),
+                                        Vec2::new(34.0, 26.0),
+                                        now,
+                                        reduced_motion,
+                                    ) {
+                                        cfg.side = Side::ALL[clicked].key().to_owned();
+                                        *dirty = true;
+                                    }
+                                });
+                            }
+                        },
+                    );
+                });
+            let line_y = ui.cursor().min.y;
+            ui.painter().hline(
+                ui.max_rect().x_range(),
+                line_y,
+                Stroke::new(1.0_f32, BORDER_SUBTLE),
+            );
+            self.draw_device_workspace(ui, cfg, dirty);
+        });
+
         if self.handle.status.connected() && !cfg.onboarding_done {
-            ui.add_space(15.0);
+            ui.add_space(12.0);
             card(ui, "连接成功，试试这三步", "", |ui| {
                 ui.label("1. 朝对端所在边缘继续推鼠标，即可跨屏。");
                 ui.label(format!(
@@ -659,116 +1133,50 @@ impl App {
                 }
             });
         }
-        ui.add_space(15.0);
-        card(ui, "", "", |ui| {
-            eyebrow(ui, "DEVICE CANVAS");
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("设备排列").size(17.0).strong());
-                ui.label(
-                    RichText::new(if self.is_mac_ui() && !cfg.mac_control {
-                        "接收模式 · 连接关系示意"
-                    } else {
-                        "拖动对端设备，吸附到任意一侧"
-                    })
-                    .small()
-                    .color(MUTED),
-                );
-            });
-            self.draw_device_workspace(ui, cfg, dirty);
-            ui.separator();
-            ui.add_space(5.0);
-            if self.is_mac_ui() && !cfg.mac_control {
-                ui.label(
-                    RichText::new("这台 Mac 默认接收控制；可在使用偏好中开启 Mac 主控。")
-                        .small()
-                        .color(MUTED),
-                );
-            } else {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("对端的位置").small().color(MUTED));
-                    for side in Side::ALL {
-                        let selected = cfg.side == side.key();
-                        if ui
-                            .add(
-                                egui::Button::new(RichText::new(side.label()).color(if selected {
-                                    Color32::WHITE
-                                } else {
-                                    MUTED
-                                }))
-                                .fill(if selected { PRIMARY } else { BACKGROUND })
-                                .stroke(Stroke::NONE)
-                                .corner_radius(30)
-                                .min_size(Vec2::new(37.0, 30.0)),
-                            )
-                            .clicked()
-                        {
-                            cfg.side = side.key().to_owned();
-                            *dirty = true;
-                        }
-                    }
-                });
-                let side = Side::from_config(&cfg.side);
-                ui.label(
-                    RichText::new(format!(
-                        "向{}边缘继续推鼠标进入对端；向{}侧推回本机。",
-                        side.label(),
-                        side.opposite().label()
-                    ))
-                    .small()
-                    .color(MUTED),
-                );
-            }
-        });
-        ui.add_space(15.0);
-        self.draw_connection_details(ui, cfg);
-        ui.add_space(15.0);
-        self.draw_device_catalog(ui, cfg, dirty);
-        ui.add_space(15.0);
-        self.draw_layout_profiles(ui, cfg, dirty);
-    }
 
-    fn draw_local_connection_addresses(&mut self, ui: &mut egui::Ui, cfg: &Config) {
-        let port = cfg.port.unwrap_or(config::DEFAULT_PEER_PORT);
-        let addresses = local_network::connection_addresses(&self.local_ips, port);
-        card(
-            ui,
-            "本机连接地址",
-            "自动识别已连接网络，地址变化后自动更新。可复制到另一台电脑手动连接。",
-            |ui| {
-                if addresses.is_empty() {
-                    ui.label(
-                        RichText::new("暂未识别到局域网 IPv4。连接 Wi-Fi 或网线后会自动更新。")
-                            .small()
-                            .color(MUTED),
-                    );
-                }
-                for address in &addresses {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(address).monospace().size(17.0).strong());
-                        if secondary_button(ui, "复制地址")
-                            .on_hover_text("复制本机 IPv4 和监听端口")
-                            .clicked()
-                        {
-                            ui.ctx().copy_text(address.clone());
-                            self.connection_notice = Some(format!("已复制 {address}"));
-                        }
-                    });
-                }
-                if !self.handle.is_running() {
-                    ui.label(
-                        RichText::new("启用连接后，其他电脑才能通过此地址接入。")
-                            .small()
-                            .color(MUTED),
-                    );
-                }
-                if let Some(message) = &self.connection_notice {
-                    ui.label(RichText::new(message).small().color(GREEN));
-                }
-            },
-        );
+        // 2. 方案 A 双列 Bento 速控区：左列连接控制+地址，右列我的设备
+        ui.add_space(12.0);
+        if ui.available_width() >= 680.0 {
+            let gap = 12.0;
+            let col_w = (ui.available_width() - gap) * 0.5;
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                ui.vertical(|ui| {
+                    ui.set_width(col_w);
+                    self.draw_connection_status(ui, cfg);
+                });
+                ui.vertical(|ui| {
+                    ui.set_width(col_w);
+                    self.draw_device_catalog(ui, cfg, dirty);
+                });
+            });
+        } else {
+            self.draw_connection_status(ui, cfg);
+            ui.add_space(12.0);
+            self.draw_device_catalog(ui, cfg, dirty);
+        }
+
+        // 3. 底部整宽收起态：高级连接与配对（删去无意义的布局方案，界面清爽无冗余）
+        ui.add_space(12.0);
+        self.draw_connection_details(ui, cfg);
     }
 
     fn draw_connection_details(&mut self, ui: &mut egui::Ui, cfg: &mut Config) {
+        let now = ui.ctx().input(|input| input.time);
+        let reduced_motion = self.motion.prefers_reduced_motion(now);
+        let can_edit_mode = !self.is_mac_ui() || cfg.mac_control;
+        let summary = if !can_edit_mode {
+            "接收模式".to_owned()
+        } else if self.manual_connection {
+            if self.peer_ip.trim().is_empty() {
+                "手动 IP".to_owned()
+            } else {
+                format!("手动 IP · {}", self.peer_ip.trim())
+            }
+        } else {
+            "自动发现".to_owned()
+        };
+
         card(ui, "", "", |ui| {
             let force_open = ui.ctx().data_mut(|data| {
                 let id = egui::Id::new("show_connection_details");
@@ -776,145 +1184,231 @@ impl App {
                 data.remove::<bool>(id);
                 open
             });
-            egui::CollapsingHeader::new(if self.is_mac_ui() {
-                "本机地址与设备管理"
-            } else {
-                "连接管理"
-            })
-            .id_salt("connection_details")
-            .default_open(self.manual_connection || self.is_mac_ui())
-            .open(if force_open { Some(true) } else { None })
-            .show(ui, |ui| {
-                if !self.is_mac_ui() || cfg.mac_control {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.selectable_value(&mut self.manual_connection, false, "自动发现");
-                        ui.selectable_value(&mut self.manual_connection, true, "手动 IP");
+            motion::animated_collapsing_with_summary(
+                ui,
+                ui.id().with("connection_details"),
+                "高级连接与配对",
+                Some(&summary),
+                self.manual_connection,
+                if force_open { Some(true) } else { None },
+                reduced_motion,
+                |ui| {
+                    ui.add_space(4.0);
+                    let wide_split = can_edit_mode && ui.available_width() >= 580.0;
+                    if wide_split {
+                        let gap = 14.0;
+                        let left_w = (ui.available_width() - gap) * 0.56;
+                        let right_w = ui.available_width() - gap - left_w;
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = gap;
+                            ui.vertical(|ui| {
+                                ui.set_width(left_w);
+                                self.draw_connection_mode_panel(ui, cfg, now, reduced_motion);
+                            });
+                            ui.vertical(|ui| {
+                                ui.set_width(right_w);
+                                self.draw_pairing_reset_panel(ui);
+                            });
+                        });
+                    } else {
+                        if can_edit_mode {
+                            self.draw_connection_mode_panel(ui, cfg, now, reduced_motion);
+                            ui.add_space(10.0);
+                        }
+                        self.draw_pairing_reset_panel(ui);
+                    }
+                },
+            );
+        });
+    }
+
+    fn draw_connection_mode_panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        cfg: &mut Config,
+        now: f64,
+        reduced_motion: bool,
+    ) {
+        let transferring = transfers::center().has_active();
+        surface_well(ui, |ui| {
+            ui.allocate_ui_with_layout(
+                Vec2::new(ui.available_width(), 32.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.label(medium_text("连接方式", 14.0));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if let Some(clicked) = draw_segmented_pill(
+                            ui,
+                            &mut self.motion.discovery_pill,
+                            &["自动发现", "手动 IP"],
+                            Some(usize::from(self.manual_connection)),
+                            Vec2::new(72.0, 26.0),
+                            now,
+                            reduced_motion,
+                        ) {
+                            self.manual_connection = clicked == 1;
+                        }
                     });
-                    ui.add_space(5.0);
-                    if self.manual_connection {
-                        ui.label(RichText::new("对端的局域网 IPv4").small().color(MUTED));
+                },
+            );
+            ui.add_space(6.0);
+            let draft = if self.manual_connection {
+                match config::normalize_peer_address(&self.peer_ip) {
+                    Ok(Some(address)) => cfg.connect.as_deref() != Some(address.as_str()),
+                    _ => true,
+                }
+            } else {
+                cfg.connect.is_some()
+            };
+            if self.manual_connection {
+                let btn_w = 104.0;
+                let input_w = (ui.available_width() - btn_w - 8.0).max(160.0);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(ui.available_width(), 34.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
                         let response = ui.add_sized(
-                            [ui.available_width().min(370.0), 35.0],
+                            [input_w, 34.0],
                             egui::TextEdit::singleline(&mut self.peer_ip)
-                                .hint_text("例如 192.168.1.20，端口可省略")
-                                .margin(egui::Margin::symmetric(11, 8)),
+                                .hint_text("192.168.1.20（端口默认 53728）")
+                                .margin(egui::Margin::symmetric(10, 7)),
                         );
                         if response.lost_focus()
                             && let Ok(Some(address)) = config::normalize_peer_address(&self.peer_ip)
                         {
                             self.peer_ip = address;
                         }
-                        ui.label(
-                            RichText::new(
-                                "端口省略或留空时自动补为 53728，已填写的有效端口会保留。",
-                            )
-                            .small()
-                            .color(MUTED),
-                        );
-                    } else {
-                        ui.label(
-                            RichText::new("搜索同一网络中的设备；接收端使用自动发现并启用连接。")
-                                .small()
-                                .color(MUTED),
-                        );
-                    }
-                    let draft = if self.manual_connection {
-                        match config::normalize_peer_address(&self.peer_ip) {
-                            Ok(Some(address)) => cfg.connect.as_deref() != Some(address.as_str()),
-                            _ => true,
-                        }
-                    } else {
-                        cfg.connect.is_some()
-                    };
-                    ui.horizontal_wrapped(|ui| {
                         let label = if self.handle.is_running() {
-                            "应用并重新连接"
+                            "应用并重连"
                         } else {
-                            "保存并连接设备"
+                            "保存并连接"
                         };
                         if ui
-                            .add_enabled_ui(!transfers::center().has_active(), |ui| {
-                                secondary_button(ui, label)
-                            })
+                            .add_enabled_ui(!transferring, |ui| compact_button(ui, label))
                             .inner
                             .clicked()
                         {
                             self.apply_connection(cfg, true);
                         }
+                    },
+                );
+                if draft {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("地址修改尚未应用").size(12.0).color(AMBER));
+                }
+            } else {
+                ui.allocate_ui_with_layout(
+                    Vec2::new(ui.available_width(), 28.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.label(
+                            RichText::new("自动检索同局域网已配对设备并连接。")
+                                .size(12.5)
+                                .color(MUTED),
+                        );
                         if draft {
-                            ui.label(RichText::new("连接更改尚未应用").small().color(AMBER));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui
+                                    .add_enabled_ui(!transferring, |ui| {
+                                        compact_button(ui, "切回自动")
+                                    })
+                                    .inner
+                                    .clicked()
+                                {
+                                    self.apply_connection(cfg, true);
+                                }
+                            });
+                        }
+                    },
+                );
+            }
+            if transferring {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("文件传输期间暂不可切换连接方式。")
+                        .size(12.0)
+                        .color(AMBER),
+                );
+            }
+        });
+    }
+
+    fn draw_pairing_reset_panel(&mut self, ui: &mut egui::Ui) {
+        let transferring = transfers::center().has_active();
+        surface_well(ui, |ui| {
+            ui.allocate_ui_with_layout(
+                Vec2::new(ui.available_width(), 32.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.label(medium_text("配对与信任", 14.0));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let forget_resp = ui
+                            .add_enabled_ui(!transferring, |ui| danger_button(ui, "忘记全部设备"))
+                            .inner;
+                        if forget_resp.clicked() {
+                            self.motion
+                                .forget_modal
+                                .set_anchor(forget_resp.rect.center());
+                            self.confirm_forget_devices = true;
                         }
                     });
-                    if transfers::center().has_active() {
-                        ui.label(
-                            RichText::new("传输期间暂不能更改连接。")
-                                .small()
-                                .color(AMBER),
-                        );
-                    }
-                    ui.add_space(8.0);
-                    ui.separator();
-                }
-                if let Some(message) = &self.connection_notice {
-                    ui.label(RichText::new(message).small().color(GREEN));
-                }
-                ui.add_space(8.0);
-                ui.separator();
-                ui.add_space(7.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        RichText::new("更换电脑或需要重新配对？")
-                            .small()
-                            .color(MUTED),
-                    );
-                    if ui
-                        .add_enabled(
-                            !transfers::center().has_active(),
-                            egui::Button::new("忘记已配对设备"),
-                        )
-                        .clicked()
-                    {
-                        self.confirm_forget_devices = true;
-                    }
-                });
-            });
+                },
+            );
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new("更换电脑或需要重新核对配对码时，清除本机配对记录（本机身份保留）。")
+                    .size(12.5)
+                    .color(MUTED),
+            );
         });
     }
 
     fn draw_device_workspace(&mut self, ui: &mut egui::Ui, cfg: &mut Config, dirty: &mut bool) {
         let editable = !self.is_mac_ui() || cfg.mac_control;
+        let now = ui.ctx().input(|input| input.time);
+        let reduced_motion = self.motion.prefers_reduced_motion(now);
         // Mac 的 cfg.side 不是 Windows 传来的布局，不能把它当成已同步的位置。
-        let mut side = if editable {
+        let mut target_side = if editable {
             Side::from_config(&cfg.side)
         } else {
             Side::Right
         };
-        let height = if side.vertical() { 360.0 } else { 244.0 };
-        let (canvas, _) = ui.allocate_exact_size(
-            Vec2::new(ui.available_width(), height),
-            egui::Sense::hover(),
-        );
+        let available_width = ui.available_width();
+        let (height, height_animating) =
+            self.motion
+                .workspace
+                .canvas_height(target_side, available_width, now, reduced_motion);
+        let (canvas, _) =
+            ui.allocate_exact_size(Vec2::new(available_width, height), egui::Sense::hover());
         let painter = ui.painter().with_clip_rect(canvas);
-        painter.rect_filled(canvas, 18, Color32::from_rgb(253, 252, 254));
-        for x in (0..(canvas.width() as i32)).step_by(22) {
-            for y in (0..(canvas.height() as i32)).step_by(22) {
+        painter.rect_filled(
+            canvas,
+            egui::CornerRadius {
+                nw: 0,
+                ne: 0,
+                sw: 16,
+                se: 16,
+            },
+            SURFACE_SUBTLE,
+        );
+        for x in (0..(canvas.width() as i32)).step_by(20) {
+            for y in (0..(canvas.height() as i32)).step_by(20) {
                 painter.circle_filled(
                     canvas.left_top() + Vec2::new(x as f32 + 10.0, y as f32 + 10.0),
-                    0.65,
-                    Color32::from_rgb(229, 224, 236),
+                    0.8,
+                    Color32::from_rgb(220, 224, 234),
                 );
             }
         }
-        glow(
-            &painter,
-            canvas.center() + Vec2::new(75.0, -15.0),
-            140.0,
-            Color32::from_rgba_unmultiplied(190, 184, 255, 55),
-        );
-        let rects = workspace::device_rects(canvas, side);
+        let mut rects = workspace::device_rects(canvas, target_side);
         let drag_id = ui.id().with("mac_device_drag_origin");
+        let interact_rect = self
+            .motion
+            .workspace
+            .interact_mac_rect(rects.mac)
+            .expand2(Vec2::new(7.0, 22.0));
         let response = ui.interact(
-            rects.mac.expand2(Vec2::new(7.0, 22.0)),
+            interact_rect,
             ui.id().with("mac_device"),
             if editable {
                 egui::Sense::drag()
@@ -923,52 +1417,95 @@ impl App {
             },
         );
         if editable && response.drag_started() {
+            let start_pos = response
+                .interact_pointer_pos()
+                .unwrap_or_else(|| rects.mac.center());
             ui.ctx()
-                .data_mut(|data| data.insert_temp(drag_id, rects.mac.center()));
+                .data_mut(|data| data.insert_temp(drag_id, start_pos));
+            self.motion
+                .workspace
+                .begin_drag(response.interact_pointer_pos(), now, reduced_motion);
         }
-        let mut mac_rect = rects.mac;
+        let mut drag_pointer = None;
+        let mut preview_target_mac = None;
         if editable
             && response.dragged()
             && let Some(pointer) = response.interact_pointer_pos()
         {
-            mac_rect = egui::Rect::from_center_size(pointer, rects.mac.size());
-            side = workspace::snapped_side(rects.windows.center(), pointer, side);
-            painter.rect_stroke(
-                workspace::device_rects(canvas, side).mac,
-                13,
-                Stroke::new(1.0_f32, PURPLE),
-                egui::StrokeKind::Inside,
-            );
+            drag_pointer = Some(pointer);
+            let snapped = workspace::snapped_side(rects.windows.center(), pointer, target_side);
+            preview_target_mac = Some(workspace::device_rects(canvas, snapped).mac);
         }
         if editable && response.drag_stopped() {
             if let Some(pointer) = response.interact_pointer_pos() {
                 let origin = ui.ctx().data(|data| data.get_temp::<egui::Pos2>(drag_id));
                 if origin.is_some_and(|origin| origin.distance(pointer) > 12.0) {
-                    cfg.side = workspace::snapped_side(
+                    target_side = workspace::snapped_side(
                         rects.windows.center(),
                         pointer,
                         Side::from_config(&cfg.side),
-                    )
-                    .key()
-                    .to_owned();
+                    );
+                    cfg.side = target_side.key().to_owned();
                     *dirty = true;
+                    rects = workspace::device_rects(canvas, target_side);
                 }
             }
             ui.ctx().data_mut(|data| data.remove::<egui::Pos2>(drag_id));
+            self.motion
+                .workspace
+                .end_drag(target_side, now, reduced_motion);
         }
         if editable {
-            response.clone().on_hover_cursor(egui::CursorIcon::Grab);
+            let cursor = if response.dragged() {
+                egui::CursorIcon::Grabbing
+            } else {
+                egui::CursorIcon::Grab
+            };
+            response.clone().on_hover_cursor(cursor);
         }
+
+        let target_crossing = workspace::crossing_segment(rects.windows, target_side);
+        let frame = self.motion.workspace.update(
+            canvas,
+            target_side,
+            rects.windows,
+            rects.mac,
+            target_crossing,
+            drag_pointer,
+            preview_target_mac,
+            now,
+            reduced_motion,
+        );
+
+        if let Some(preview_rect) = frame.preview_rect {
+            painter.rect_filled(preview_rect, 13, PURPLE.gamma_multiply(0.08));
+            painter.rect_stroke(
+                preview_rect,
+                13,
+                Stroke::new(1.5_f32, PURPLE),
+                egui::StrokeKind::Inside,
+            );
+        }
+
         let connected = self.handle.status.connected();
         let state = self.handle.status.control_state();
         let local_active = connected && state != ControlState::Remote;
         let peer_active = connected && state == ControlState::Remote;
+        let (local_weight, local_focus_anim) = self.motion.local_focus.update(
+            if local_active { 1.0 } else { 0.0 },
+            now,
+            reduced_motion,
+        );
+        let (peer_weight, peer_focus_anim) =
+            self.motion
+                .peer_focus
+                .update(if peer_active { 1.0 } else { 0.0 }, now, reduced_motion);
         draw_screen(
             &painter,
-            rects.windows,
+            frame.windows_rect,
             if self.is_mac_ui() { "Mac" } else { "Windows" },
             "本机",
-            local_active,
+            local_weight,
             self.is_mac_ui(),
         );
         let peer_name = cfg
@@ -978,30 +1515,59 @@ impl App {
             .unwrap_or("对端设备");
         draw_screen(
             &painter,
-            mac_rect,
+            frame.mac_rect,
             peer_name,
             "当前连接目标",
-            peer_active,
+            peer_weight,
             !self.is_mac_ui(),
         );
         if editable {
-            painter.line_segment(
-                workspace::crossing_segment(rects.windows, Side::from_config(&cfg.side)),
-                Stroke::new(4.0_f32, PURPLE),
-            );
+            painter.line_segment(frame.crossing_segment, Stroke::new(4.0_f32, PURPLE));
         }
-        if !side.vertical() && !response.dragged() {
-            let start = if side == Side::Left {
-                rects.windows.left_center() - Vec2::new(13.0, 0.0)
+        if frame.arrow_alpha > 0.01 && !target_side.vertical() {
+            let start = if target_side == Side::Left {
+                frame.windows_rect.left_center() - Vec2::new(10.0, 0.0)
             } else {
-                rects.windows.right_center() + Vec2::new(13.0, 0.0)
+                frame.windows_rect.right_center() + Vec2::new(10.0, 0.0)
             };
-            let end = if side == Side::Left {
-                mac_rect.right_center() + Vec2::new(13.0, 0.0)
+            let end = if target_side == Side::Left {
+                frame.mac_rect.right_center() + Vec2::new(10.0, 0.0)
             } else {
-                mac_rect.left_center() - Vec2::new(13.0, 0.0)
+                frame.mac_rect.left_center() - Vec2::new(10.0, 0.0)
             };
-            painter.arrow(start, end - start, Stroke::new(1.5_f32, PURPLE));
+            let beam_color = if connected {
+                PURPLE.gamma_multiply(frame.arrow_alpha)
+            } else {
+                Color32::from_rgb(196, 202, 214).gamma_multiply(frame.arrow_alpha)
+            };
+            painter.line_segment([start, end], Stroke::new(1.8_f32, beam_color));
+            let mid = start.lerp(end, 0.5);
+            if let Some(rtt) = self.handle.status.rtt_ms().filter(|_| connected) {
+                let badge = egui::Rect::from_center_size(mid, Vec2::new(50.0, 22.0));
+                painter.rect_filled(
+                    badge,
+                    11.0,
+                    Color32::WHITE.gamma_multiply(frame.arrow_alpha),
+                );
+                painter.rect_stroke(
+                    badge,
+                    11.0,
+                    Stroke::new(1.0_f32, PURPLE_BORDER.gamma_multiply(frame.arrow_alpha)),
+                    egui::StrokeKind::Inside,
+                );
+                painter.text(
+                    mid,
+                    egui::Align2::CENTER_CENTER,
+                    format!("{rtt} ms"),
+                    FontId::monospace(11.5),
+                    PURPLE.gamma_multiply(frame.arrow_alpha),
+                );
+            } else {
+                painter.arrow(start, end - start, Stroke::new(1.5_f32, beam_color));
+            }
+        }
+        if height_animating || frame.animating || local_focus_anim || peer_focus_anim {
+            ui.ctx().request_repaint();
         }
     }
 
@@ -1044,35 +1610,32 @@ impl App {
                 "屏幕切换手感",
                 "先选择习惯的手感，也可展开高级设置微调。",
                 |ui| {
+                    let now = ui.ctx().input(|input| input.time);
+                    let reduced_motion = self.motion.prefers_reduced_motion(now);
                     let presets = [
                         ("轻触", 30.0, 20.0),
                         ("标准", 100.0, 60.0),
                         ("防误触", 180.0, 120.0),
                     ];
+                    let selected_preset = presets.iter().position(|(_, enter, leave)| {
+                        cfg.edge_push == *enter && cfg.return_push == *leave
+                    });
                     ui.horizontal_wrapped(|ui| {
-                        for (label, enter, leave) in presets {
-                            let selected = cfg.edge_push == enter && cfg.return_push == leave;
-                            if ui
-                                .add(
-                                    egui::Button::new(RichText::new(label).color(if selected {
-                                        Color32::WHITE
-                                    } else {
-                                        INK
-                                    }))
-                                    .fill(if selected { PRIMARY } else { BACKGROUND })
-                                    .stroke(Stroke::NONE)
-                                    .corner_radius(30),
-                                )
-                                .clicked()
-                            {
-                                cfg.edge_push = enter;
-                                cfg.return_push = leave;
-                                *dirty = true;
-                            }
+                        if let Some(clicked) = draw_segmented_pill(
+                            ui,
+                            &mut self.motion.preset_pill,
+                            &["轻触", "标准", "防误触"],
+                            selected_preset,
+                            Vec2::new(56.0, 32.0),
+                            now,
+                            reduced_motion,
+                        ) {
+                            let (_, enter, leave) = presets[clicked];
+                            cfg.edge_push = enter;
+                            cfg.return_push = leave;
+                            *dirty = true;
                         }
-                        if !presets.iter().any(|(_, enter, leave)| {
-                            cfg.edge_push == *enter && cfg.return_push == *leave
-                        }) {
+                        if selected_preset.is_none() {
                             ui.label(RichText::new("自定义").small().color(PURPLE));
                         }
                     });
@@ -1084,33 +1647,41 @@ impl App {
                         .small()
                         .color(MUTED),
                     );
-                    egui::CollapsingHeader::new("高级 · 边缘推挤距离").show(ui, |ui| {
-                        ui.label(
-                            RichText::new("贴住边缘后继续推够此距离才切换；0 表示触边即切换。")
-                                .small()
-                                .color(MUTED),
-                        );
-                        if ui
-                            .add(
-                                egui::Slider::new(&mut cfg.edge_push, 0.0..=300.0)
-                                    .suffix(" px")
-                                    .text("进入对端"),
-                            )
-                            .changed()
-                        {
-                            *dirty = true;
-                        }
-                        if ui
-                            .add(
-                                egui::Slider::new(&mut cfg.return_push, 0.0..=300.0)
-                                    .suffix(" px")
-                                    .text("返回本机"),
-                            )
-                            .changed()
-                        {
-                            *dirty = true;
-                        }
-                    });
+                    motion::animated_collapsing(
+                        ui,
+                        ui.id().with("advanced_edge_push"),
+                        "高级 · 边缘推挤距离",
+                        false,
+                        None,
+                        reduced_motion,
+                        |ui| {
+                            ui.label(
+                                RichText::new("贴住边缘后继续推够此距离才切换；0 表示触边即切换。")
+                                    .small()
+                                    .color(MUTED),
+                            );
+                            if ui
+                                .add(
+                                    egui::Slider::new(&mut cfg.edge_push, 0.0..=300.0)
+                                        .suffix(" px")
+                                        .text("进入对端"),
+                                )
+                                .changed()
+                            {
+                                *dirty = true;
+                            }
+                            if ui
+                                .add(
+                                    egui::Slider::new(&mut cfg.return_push, 0.0..=300.0)
+                                        .suffix(" px")
+                                        .text("返回本机"),
+                                )
+                                .changed()
+                            {
+                                *dirty = true;
+                            }
+                        },
+                    );
                     let side = Side::from_config(&cfg.side);
                     ui.add_space(5.0);
                     notice(
@@ -1266,146 +1837,187 @@ impl App {
     }
 
     fn draw_transfers(&mut self, ui: &mut egui::Ui) {
+        let now = ui.ctx().input(|input| input.time);
+        let reduced_motion = self.motion.prefers_reduced_motion(now);
+        let (highlight_alpha, mut transfer_anim) = self
+            .motion
+            .progress
+            .transfer_highlight_alpha(now, reduced_motion);
         let items = transfers::center().snapshot();
-        card(
-            ui,
-            "文件传输",
-            "复制文件后切换到另一台电脑粘贴。",
-            |ui| {
-                if items.is_empty() {
-                    ui.add_space(17.0);
-                    ui.label(RichText::new("暂无文件传输").size(16.0).color(MUTED));
-                    ui.label(
-                        RichText::new("传输开始后，进度与确认请求会显示在这里。")
-                            .small()
-                            .color(MUTED),
-                    );
-                    ui.add_space(17.0);
-                }
-                for item in &items {
-                    let direction = if item.dir == Dir::Send {
-                        "发送"
-                    } else {
-                        "接收"
-                    };
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(&item.name).strong());
+        let active_ids: Vec<u64> = items
+            .iter()
+            .filter(|item| item.phase == Phase::Active)
+            .map(|item| item.id)
+            .collect();
+        self.motion.progress.retain_items(&active_ids);
+        let card_resp = ui.scope(|ui| {
+            card(
+                ui,
+                "文件传输",
+                "复制文件后切换到另一台电脑粘贴。",
+                |ui| {
+                    if items.is_empty() {
+                        ui.add_space(17.0);
+                        ui.label(RichText::new("暂无文件传输").size(16.0).color(MUTED));
                         ui.label(
-                            RichText::new(format!("{direction} · {}", human_size(item.total)))
+                            RichText::new("传输开始后，进度与确认请求会显示在这里。")
                                 .small()
                                 .color(MUTED),
                         );
-                    });
-                    match item.phase {
-                        Phase::Confirm => {
+                        ui.add_space(17.0);
+                    }
+                    for item in &items {
+                        let direction = if item.dir == Dir::Send {
+                            "发送"
+                        } else {
+                            "接收"
+                        };
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new(&item.name).strong());
                             ui.label(
-                                RichText::new("大于 1 GB，确认后开始发送。")
-                                    .small()
-                                    .color(AMBER),
-                            );
-                            ui.horizontal(|ui| {
-                                if primary_button(ui, "确认发送").clicked() {
-                                    transfers::center().decide(item.id, true);
-                                }
-                                if secondary_button(ui, "取消").clicked() {
-                                    transfers::center().decide(item.id, false);
-                                }
-                            });
-                        }
-                        Phase::Active => {
-                            let fraction = if item.total == 0 {
-                                0.0
-                            } else {
-                                (item.transferred as f32 / item.total as f32).clamp(0.0, 1.0)
-                            };
-                            let mut text = format!(
-                                "{} / {}",
-                                human_size(item.transferred),
-                                human_size(item.total)
-                            );
-                            if item.rate_bps > 0.0 {
-                                text.push_str(&format!(
-                                    " · {}/s",
-                                    human_size(item.rate_bps as u64)
-                                ));
-                            }
-                            if let Some(eta) = item.eta_secs {
-                                text.push_str(&format!(" · 剩余{}", human_secs(eta)));
-                            }
-                            ui.add(egui::ProgressBar::new(fraction).fill(PURPLE).text(text));
-                            if ui.small_button("取消传输").clicked() {
-                                transfers::center().cancel(item.id);
-                            }
-                        }
-                        Phase::Done => {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(RichText::new("已完成").small().color(GREEN));
-                                if item.dir == Dir::Recv
-                                    && ui.small_button("打开所在位置").clicked()
-                                {
-                                    self.open_receive_directory();
-                                }
-                            });
-                        }
-                        Phase::Failed => {
-                            if let Some(error) = &item.error {
-                                ui.label(RichText::new(error).small().color(ERROR));
-                            }
-                            ui.label(
-                                RichText::new("检查连接后，重新复制文件并粘贴以重试。")
+                                RichText::new(format!("{direction} · {}", human_size(item.total)))
                                     .small()
                                     .color(MUTED),
                             );
-                        }
-                        Phase::Cancelled => {
-                            ui.label(RichText::new("已取消").small().color(MUTED));
-                        }
-                    }
-                    ui.add_space(8.0);
-                }
-                let history = transfers::center().history();
-                if !history.is_empty() {
-                    ui.separator();
-                    egui::CollapsingHeader::new(format!("最近传输 · {} 条", history.len())).show(
-                        ui,
-                        |ui| {
-                            for item in history {
-                                let outcome = match item.outcome {
-                                    Phase::Done => "完成",
-                                    Phase::Failed => "失败",
-                                    _ => "取消",
-                                };
-                                let direction = if item.dir == Dir::Send {
-                                    "发送"
+                        });
+                        match item.phase {
+                            Phase::Confirm => {
+                                ui.label(
+                                    RichText::new("大于 1 GB，确认后开始发送。")
+                                        .small()
+                                        .color(AMBER),
+                                );
+                                ui.horizontal(|ui| {
+                                    if primary_button(ui, "确认发送").clicked() {
+                                        transfers::center().decide(item.id, true);
+                                    }
+                                    if secondary_button(ui, "取消").clicked() {
+                                        transfers::center().decide(item.id, false);
+                                    }
+                                });
+                            }
+                            Phase::Active => {
+                                let fraction = if item.total == 0 {
+                                    0.0
                                 } else {
-                                    "接收"
+                                    (item.transferred as f32 / item.total as f32).clamp(0.0, 1.0)
                                 };
+                                let (smooth_fraction, anim) = self.motion.progress.update_item(
+                                    item.id,
+                                    fraction,
+                                    now,
+                                    reduced_motion,
+                                );
+                                transfer_anim |= anim;
+                                let mut text = format!(
+                                    "{} / {}",
+                                    human_size(item.transferred),
+                                    human_size(item.total)
+                                );
+                                if item.rate_bps > 0.0 {
+                                    text.push_str(&format!(
+                                        " · {}/s",
+                                        human_size(item.rate_bps as u64)
+                                    ));
+                                }
+                                if let Some(eta) = item.eta_secs {
+                                    text.push_str(&format!(" · 剩余{}", human_secs(eta)));
+                                }
+                                ui.add(
+                                    egui::ProgressBar::new(smooth_fraction)
+                                        .fill(PURPLE)
+                                        .text(text),
+                                );
+                                if ui.small_button("取消传输").clicked() {
+                                    transfers::center().cancel(item.id);
+                                }
+                            }
+                            Phase::Done => {
                                 ui.horizontal_wrapped(|ui| {
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "{} · {direction} · {} · {} · {outcome}",
-                                            item.name,
-                                            human_size(item.bytes),
-                                            human_secs(item.secs)
-                                        ))
-                                        .small(),
-                                    );
+                                    ui.label(RichText::new("已完成").small().color(GREEN));
                                     if item.dir == Dir::Recv
-                                        && item.outcome == Phase::Done
-                                        && ui.small_button("所在位置").clicked()
+                                        && ui.small_button("打开所在位置").clicked()
                                     {
                                         self.open_receive_directory();
                                     }
                                 });
+                            }
+                            Phase::Failed => {
                                 if let Some(error) = &item.error {
                                     ui.label(RichText::new(error).small().color(ERROR));
                                 }
+                                ui.label(
+                                    RichText::new("检查连接后，重新复制文件并粘贴以重试。")
+                                        .small()
+                                        .color(MUTED),
+                                );
                             }
-                        },
-                    );
-                }
-            },
-        );
+                            Phase::Cancelled => {
+                                ui.label(RichText::new("已取消").small().color(MUTED));
+                            }
+                        }
+                        ui.add_space(8.0);
+                    }
+                    let history = transfers::center().history();
+                    if !history.is_empty() {
+                        ui.separator();
+                        motion::animated_collapsing(
+                            ui,
+                            ui.id().with("recent_transfers_history"),
+                            &format!("最近传输 · {} 条", history.len()),
+                            false,
+                            None,
+                            reduced_motion,
+                            |ui| {
+                                for item in history {
+                                    let outcome = match item.outcome {
+                                        Phase::Done => "完成",
+                                        Phase::Failed => "失败",
+                                        _ => "取消",
+                                    };
+                                    let direction = if item.dir == Dir::Send {
+                                        "发送"
+                                    } else {
+                                        "接收"
+                                    };
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{} · {direction} · {} · {} · {outcome}",
+                                                item.name,
+                                                human_size(item.bytes),
+                                                human_secs(item.secs)
+                                            ))
+                                            .small(),
+                                        );
+                                        if item.dir == Dir::Recv
+                                            && item.outcome == Phase::Done
+                                            && ui.small_button("所在位置").clicked()
+                                        {
+                                            self.open_receive_directory();
+                                        }
+                                    });
+                                    if let Some(error) = &item.error {
+                                        ui.label(RichText::new(error).small().color(ERROR));
+                                    }
+                                }
+                            },
+                        );
+                    }
+                },
+            );
+        });
+        if highlight_alpha > 0.01 {
+            ui.painter().rect_stroke(
+                card_resp.response.rect,
+                22,
+                Stroke::new(2.0_f32, PURPLE.gamma_multiply(highlight_alpha * 0.7)),
+                egui::StrokeKind::Inside,
+            );
+        }
+        if transfer_anim {
+            ui.ctx().request_repaint();
+        }
     }
 
     fn open_receive_directory(&mut self) {
@@ -1453,6 +2065,8 @@ impl App {
                             .color(AMBER),
                     );
                 }
+                let now = ui.ctx().input(|input| input.time);
+                let reduced_motion = self.motion.prefers_reduced_motion(now);
                 let clips = cliphist::snapshot();
                 ui.add_space(9.0);
                 ui.horizontal(|ui| {
@@ -1466,43 +2080,90 @@ impl App {
                         self.clip_result = None;
                     }
                 });
+                let list_origin_y = ui.cursor().min.y;
+                self.motion
+                    .clip_list
+                    .begin_frame(ui.available_width(), clips.is_empty(), now);
                 if clips.is_empty() {
+                    let empty_alpha = self.motion.clip_list.empty_alpha(now, reduced_motion);
                     ui.label(
                         RichText::new("暂无共享内容。连接设备后，跨机复制的内容会出现在这里。")
                             .small()
-                            .color(MUTED),
+                            .color(MUTED.gamma_multiply(empty_alpha)),
                     );
                 }
-                for entry in clips {
-                    ui.separator();
-                    ui.label(
-                        RichText::new(if entry.from_peer {
-                            "来自对端"
-                        } else {
-                            "本机发出"
-                        })
-                        .small()
-                        .color(PURPLE),
+                let mut seen_counts: std::collections::HashMap<String, usize> =
+                    std::collections::HashMap::new();
+                let mut active_keys = Vec::with_capacity(clips.len());
+                for (row_idx, entry) in clips.into_iter().enumerate() {
+                    let base = format!(
+                        "{}:{}:{}",
+                        entry.from_peer as u8, entry.bytes, entry.preview
                     );
-                    ui.label(&entry.preview);
-                    if let Some(content) = &entry.refill {
-                        if ui.small_button("复制到本机").clicked() {
-                            self.clip_result = Some(if self.ui_preview {
-                                "预览模式：未写入系统剪贴板。".into()
-                            } else {
-                                match daemon::write_clipboard(content) {
-                                    Ok(()) => "已复制到本机剪贴板，可以粘贴。".into(),
-                                    Err(error) => format!("复制失败：{error}"),
+                    let count = seen_counts.entry(base.clone()).or_insert(0);
+                    *count += 1;
+                    let key = format!("{base}#{count}");
+                    let rel_y = ui.cursor().min.y - list_origin_y;
+                    let item_frame =
+                        self.motion
+                            .clip_list
+                            .item_frame(&key, rel_y, row_idx, now, reduced_motion);
+                    active_keys.push(key);
+                    ui.with_visual_transform(
+                        egui::emath::TSTransform::from_translation(Vec2::new(
+                            0.0,
+                            item_frame.offset_y,
+                        )),
+                        |ui| {
+                            if item_frame.alpha < 0.999 {
+                                ui.multiply_opacity(item_frame.alpha);
+                            }
+                            ui.separator();
+                            ui.label(
+                                RichText::new(if entry.from_peer {
+                                    "来自对端"
+                                } else {
+                                    "本机发出"
+                                })
+                                .small()
+                                .color(PURPLE),
+                            );
+                            ui.label(&entry.preview);
+                            if let Some(content) = &entry.refill {
+                                if ui.small_button("复制到本机").clicked() {
+                                    self.clip_result = Some(if self.ui_preview {
+                                        "预览模式：未写入系统剪贴板。".into()
+                                    } else {
+                                        match daemon::write_clipboard(content) {
+                                            Ok(()) => "已复制到本机剪贴板，可以粘贴。".into(),
+                                            Err(error) => format!("复制失败：{error}"),
+                                        }
+                                    });
                                 }
-                            });
+                            } else {
+                                ui.label(
+                                    RichText::new("内容较大，仅显示预览").small().color(MUTED),
+                                );
+                            }
+                        },
+                    );
+                }
+                if self.motion.clip_list.end_frame(&active_keys) {
+                    ui.ctx().request_repaint();
+                }
+                let clip_notice = self.clip_result.clone();
+                motion::animated_reveal(
+                    ui,
+                    ui.id().with("clip_result_notice"),
+                    clip_notice.is_some(),
+                    reduced_motion,
+                    |ui| {
+                        if let Some(result) = &clip_notice {
+                            ui.add_space(4.0);
+                            ui.label(RichText::new(result).small().color(PURPLE));
                         }
-                    } else {
-                        ui.label(RichText::new("内容较大，仅显示预览").small().color(MUTED));
-                    }
-                }
-                if let Some(result) = &self.clip_result {
-                    ui.label(RichText::new(result).small().color(PURPLE));
-                }
+                    },
+                );
             },
         );
     }
@@ -1561,82 +2222,220 @@ impl App {
     }
 
     fn draw_pairing_dialog(&mut self, ctx: &egui::Context) {
-        if let Some(request) = self.handle.status.pending_pairing() {
-            egui::Window::new("确认新设备")
-                .id(egui::Id::new("confirm_peer_pairing"))
-                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-                .collapsible(false)
-                .resizable(false)
-                .default_width(350.0)
-                .show(ctx, |ui| {
-                    eyebrow(ui, "PAIR YOUR DEVICES");
-                    ui.label("请核对两台电脑上的配对码是否一致。");
-                    ui.label(
-                        RichText::new(&request.address)
-                            .small()
-                            .monospace()
-                            .color(MUTED),
-                    );
-                    ui.add_space(12.0);
-                    ui.label(
-                        RichText::new(&request.sas)
-                            .monospace()
-                            .size(34.0)
-                            .color(PURPLE),
-                    );
-                    ui.add_space(12.0);
-                    ui.horizontal(|ui| {
-                        if primary_button(ui, "一致，确认配对").clicked() {
-                            self.handle.status.decide_pairing(true);
-                        }
-                        if secondary_button(ui, "拒绝").clicked() {
-                            self.handle.status.decide_pairing(false);
-                        }
-                    });
+        let now = ctx.input(|input| input.time);
+        let reduced_motion = self.motion.prefers_reduced_motion(now);
+        let pending = self.handle.status.pending_pairing();
+        let cache_id = egui::Id::new("pairing_modal_cache");
+        if let Some(request) = &pending {
+            ctx.data_mut(|data| {
+                data.insert_temp(cache_id, (request.address.clone(), request.sas.clone()))
+            });
+        }
+        let open = pending.is_some();
+        let screen = ctx.screen_rect();
+        let frame = self
+            .motion
+            .pairing_modal
+            .update(open, screen.center(), now, reduced_motion);
+        if !frame.visible {
+            ctx.data_mut(|data| data.remove::<(String, String)>(cache_id));
+            return;
+        }
+        let Some((address, sas)) = ctx.data(|data| data.get_temp::<(String, String)>(cache_id))
+        else {
+            return;
+        };
+
+        egui::Area::new(egui::Id::new("confirm_peer_pairing_backdrop"))
+            .order(egui::Order::Middle)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let (rect, _) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
+                ui.painter().rect_filled(
+                    rect,
+                    0.0,
+                    Color32::from_rgba_unmultiplied(
+                        24,
+                        21,
+                        34,
+                        (74.0 * frame.backdrop_alpha).round() as u8,
+                    ),
+                );
+            });
+
+        egui::Area::new(egui::Id::new("confirm_peer_pairing"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_CENTER, frame.offset)
+            .show(ctx, |ui| {
+                let resp = ui.scope(|ui| {
+                    if frame.content_alpha < 0.999 {
+                        ui.multiply_opacity(frame.content_alpha);
+                    }
+                    egui::Frame::new()
+                        .fill(Color32::WHITE)
+                        .stroke(Stroke::new(1.0_f32, BORDER))
+                        .corner_radius(22)
+                        .inner_margin(22)
+                        .shadow(egui::epaint::Shadow {
+                            offset: [0, 12],
+                            blur: 28,
+                            spread: 0,
+                            color: Color32::from_rgba_unmultiplied(
+                                24,
+                                21,
+                                34,
+                                (36.0 * frame.backdrop_alpha).round() as u8,
+                            ),
+                        })
+                        .show(ui, |ui| {
+                            ui.set_width(350.0);
+                            eyebrow(ui, "PAIR YOUR DEVICES");
+                            ui.label(RichText::new("确认新设备").size(19.0).strong());
+                            ui.add_space(4.0);
+                            ui.label("请核对两台电脑上的配对码是否一致。");
+                            ui.label(RichText::new(&address).small().monospace().color(MUTED));
+                            ui.add_space(12.0);
+                            ui.label(RichText::new(&sas).monospace().size(34.0).color(PURPLE));
+                            ui.add_space(12.0);
+                            ui.add_enabled_ui(open, |ui| {
+                                ui.horizontal(|ui| {
+                                    if primary_button(ui, "一致，确认配对").clicked() {
+                                        self.handle.status.decide_pairing(true);
+                                    }
+                                    if secondary_button(ui, "拒绝").clicked() {
+                                        self.handle.status.decide_pairing(false);
+                                    }
+                                });
+                            });
+                        });
                 });
+                let panel_rect = resp.response.rect;
+                if (frame.scale - 1.0).abs() > 1e-3 && panel_rect.is_finite() {
+                    let center = panel_rect.center().to_vec2();
+                    let transform =
+                        egui::emath::TSTransform::from_translation(center * (1.0 - frame.scale))
+                            * egui::emath::TSTransform::from_scaling(frame.scale);
+                    ctx.transform_layer_shapes(ui.layer_id(), transform);
+                }
+            });
+
+        if frame.animating {
+            ctx.request_repaint();
         }
     }
 
     fn draw_forget_confirmation(&mut self, ctx: &egui::Context) {
-        if !self.confirm_forget_devices {
+        let now = ctx.input(|input| input.time);
+        let reduced_motion = self.motion.prefers_reduced_motion(now);
+        if self.confirm_forget_devices
+            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.confirm_forget_devices = false;
+        }
+        let open = self.confirm_forget_devices;
+        let screen = ctx.screen_rect();
+        let frame = self
+            .motion
+            .forget_modal
+            .update(open, screen.center(), now, reduced_motion);
+        if !frame.visible {
             return;
         }
-        egui::Window::new("忘记已配对设备？")
-            .id(egui::Id::new("forget_paired_devices"))
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .collapsible(false)
-            .resizable(false)
-            .default_width(350.0)
+
+        egui::Area::new(egui::Id::new("forget_paired_devices_backdrop"))
+            .order(egui::Order::Middle)
+            .fixed_pos(screen.min)
             .show(ctx, |ui| {
-                ui.label(
-                    "当前连接会停止。请在两台电脑上都先忘记已配对设备，再重新连接并核对配对码。",
+                let (rect, resp) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
+                ui.painter().rect_filled(
+                    rect,
+                    0.0,
+                    Color32::from_rgba_unmultiplied(
+                        24,
+                        21,
+                        34,
+                        (74.0 * frame.backdrop_alpha).round() as u8,
+                    ),
                 );
-                ui.label(
-                    RichText::new("本机身份与其他设置会保留。")
-                        .small()
-                        .color(MUTED),
-                );
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    if primary_button(ui, "忘记并断开").clicked() {
-                        self.confirm_forget_devices = false;
-                        if self.ui_preview {
-                            self.connection_notice = Some("预览模式：未修改已配对设备。".into());
-                        } else {
-                            self.pending_forget_device = None;
-                            self.forget_all_pending = true;
-                            self.handle.forget_devices();
-                            self.connection_notice = Some(
-                                "正在清除本机配对记录；请在另一台电脑上也先忘记设备，再重新连接。"
-                                    .into(),
-                            );
-                        }
-                    }
-                    if secondary_button(ui, "取消").clicked() {
-                        self.confirm_forget_devices = false;
-                    }
-                });
+                if open && resp.clicked() {
+                    self.confirm_forget_devices = false;
+                }
             });
+
+        egui::Area::new(egui::Id::new("forget_paired_devices"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_CENTER, frame.offset)
+            .show(ctx, |ui| {
+                let resp = ui.scope(|ui| {
+                    if frame.content_alpha < 0.999 {
+                        ui.multiply_opacity(frame.content_alpha);
+                    }
+                    egui::Frame::new()
+                        .fill(Color32::WHITE)
+                        .stroke(Stroke::new(1.0_f32, BORDER))
+                        .corner_radius(22)
+                        .inner_margin(22)
+                        .shadow(egui::epaint::Shadow {
+                            offset: [0, 12],
+                            blur: 28,
+                            spread: 0,
+                            color: Color32::from_rgba_unmultiplied(
+                                24,
+                                21,
+                                34,
+                                (36.0 * frame.backdrop_alpha).round() as u8,
+                            ),
+                        })
+                        .show(ui, |ui| {
+                            ui.set_width(350.0);
+                            ui.label(RichText::new("忘记已配对设备？").size(18.0).strong());
+                            ui.add_space(6.0);
+                            ui.label(
+                                "当前连接会停止。请在两台电脑上都先忘记已配对设备，再重新连接并核对配对码。",
+                            );
+                            ui.label(
+                                RichText::new("本机身份与其他设置会保留。")
+                                    .small()
+                                    .color(MUTED),
+                            );
+                            ui.add_space(12.0);
+                            ui.add_enabled_ui(open, |ui| {
+                                ui.horizontal(|ui| {
+                                    if primary_button(ui, "忘记并断开").clicked() {
+                                        self.confirm_forget_devices = false;
+                                        if self.ui_preview {
+                                            self.connection_notice =
+                                                Some("预览模式：未修改已配对设备。".into());
+                                        } else {
+                                            self.pending_forget_device = None;
+                                            self.forget_all_pending = true;
+                                            self.handle.forget_devices();
+                                            self.connection_notice = Some(
+                                                "正在清除本机配对记录；请在另一台电脑上也先忘记设备，再重新连接。"
+                                                    .into(),
+                                            );
+                                        }
+                                    }
+                                    if secondary_button(ui, "取消").clicked() {
+                                        self.confirm_forget_devices = false;
+                                    }
+                                });
+                            });
+                        });
+                });
+                let panel_rect = resp.response.rect;
+                if (frame.scale - 1.0).abs() > 1e-3 && panel_rect.is_finite() {
+                    let center = panel_rect.center().to_vec2();
+                    let transform = egui::emath::TSTransform::from_translation(
+                        center * (1.0 - frame.scale),
+                    ) * egui::emath::TSTransform::from_scaling(frame.scale);
+                    ctx.transform_layer_shapes(ui.layer_id(), transform);
+                }
+            });
+
+        if frame.animating {
+            ctx.request_repaint();
+        }
     }
 }
 
@@ -1703,85 +2502,101 @@ fn draw_screen(
     rect: egui::Rect,
     name: &str,
     role: &str,
-    active: bool,
+    active_weight: f32,
     mac: bool,
 ) {
+    let active_weight = active_weight.clamp(0.0, 1.0);
+    // 柔和多层硬件投影 + 激活态淡靛紫光圈
     painter.rect_filled(
-        rect.expand(5.0),
-        17,
-        Color32::from_rgba_unmultiplied(34, 27, 60, 5),
+        rect.translate(Vec2::new(0.0, 5.0)).expand(2.0),
+        14,
+        Color32::from_rgba_unmultiplied(15, 23, 42, (12.0 + 12.0 * active_weight) as u8),
     );
-    painter.rect_filled(
-        rect,
-        13,
-        if mac {
-            Color32::from_rgb(246, 241, 254)
-        } else {
-            Color32::from_rgb(248, 248, 251)
-        },
-    );
-    glow(
-        &painter.with_clip_rect(rect.shrink(1.0)),
-        rect.right_bottom() - Vec2::new(25.0, 20.0),
-        105.0,
-        if mac {
-            Color32::from_rgba_unmultiplied(190, 184, 255, 135)
-        } else {
-            Color32::from_rgba_unmultiplied(146, 213, 255, 85)
-        },
-    );
-    glow(
-        &painter.with_clip_rect(rect.shrink(1.0)),
-        rect.right_bottom() - Vec2::new(55.0, 3.0),
-        75.0,
-        Color32::from_rgba_unmultiplied(255, 205, 216, 110),
-    );
+    if active_weight > 0.01 {
+        painter.rect_filled(
+            rect.expand(3.5 + 2.0 * active_weight),
+            16,
+            PURPLE.gamma_multiply(0.09 * active_weight),
+        );
+    }
+    // 纯白精致机身屏幕面板
+    painter.rect_filled(rect, 13, Color32::WHITE);
+    // 顶部极淡内高光线
+    let bezel = rect.shrink(3.5);
+    painter.rect_filled(bezel, 9.5, SURFACE_SUBTLE);
     painter.rect_stroke(
         rect,
         13,
         Stroke::new(
-            if active { 2.0_f32 } else { 1.0_f32 },
-            if active {
-                PURPLE
-            } else {
-                Color32::from_rgb(216, 208, 231)
-            },
+            motion::lerp_f32(1.15, 1.85, active_weight),
+            motion::lerp_color(Color32::from_rgb(208, 213, 224), PRIMARY, active_weight),
         ),
         egui::StrokeKind::Inside,
     );
+
+    // 居中主标题：设备名称（PingFang SC Medium）
     painter.text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
-        if active { "正在使用" } else { name },
-        FontId::proportional(if active { 13.0 } else { 17.0 }),
-        if active { PURPLE } else { INK },
-    );
-    painter.line_segment(
-        [
-            rect.center_bottom() + Vec2::new(0.0, 1.0),
-            rect.center_bottom() + Vec2::new(0.0, 8.0),
-        ],
-        Stroke::new(2.0_f32, Color32::from_rgb(211, 203, 224)),
-    );
-    painter.line_segment(
-        [
-            rect.center_bottom() + Vec2::new(-17.0, 8.0),
-            rect.center_bottom() + Vec2::new(17.0, 8.0),
-        ],
-        Stroke::new(2.0_f32, Color32::from_rgb(211, 203, 224)),
-    );
-    painter.text(
-        rect.center_bottom() + Vec2::new(0.0, 27.0),
+        rect.center() - Vec2::new(0.0, 12.0),
         egui::Align2::CENTER_CENTER,
         name,
-        FontId::proportional(14.0),
+        medium_font(15.0),
         INK,
     );
+
+    // 内部状态药丸（防重影：激活态“正在使用”与常规态系统标签错峰切换）
+    let badge_center = rect.center() + Vec2::new(0.0, 15.0);
+    let badge_rect = egui::Rect::from_center_size(badge_center, Vec2::new(76.0, 22.0));
+    let badge_fill = motion::lerp_color(TRACK, PURPLE_WASH, active_weight);
+    painter.rect_filled(badge_rect, 11.0, badge_fill);
+    let idle_alpha = 1.0 - (active_weight / 0.45).clamp(0.0, 1.0);
+    let active_alpha = ((active_weight - 0.55) / 0.45).clamp(0.0, 1.0);
+    if idle_alpha > 0.01 {
+        let short_role = if mac { "Mac" } else { "Windows" };
+        painter.text(
+            badge_center,
+            egui::Align2::CENTER_CENTER,
+            short_role,
+            medium_font(11.5),
+            MUTED.gamma_multiply(idle_alpha),
+        );
+    }
+    if active_alpha > 0.01 {
+        painter.text(
+            badge_center,
+            egui::Align2::CENTER_CENTER,
+            "正在使用",
+            medium_font(11.5),
+            PURPLE.gamma_multiply(active_alpha),
+        );
+    }
+
+    // 硬件底座剪影：Mac 为宽机身铝条，Windows 为居中显示器支架
+    let stand_color = Color32::from_rgb(212, 217, 227);
+    if mac {
+        let base = egui::Rect::from_center_size(
+            rect.center_bottom() + Vec2::new(0.0, 7.0),
+            Vec2::new(rect.width() * 0.52, 4.5),
+        );
+        painter.rect_filled(base, 2.5, stand_color);
+    } else {
+        let neck = egui::Rect::from_center_size(
+            rect.center_bottom() + Vec2::new(0.0, 4.5),
+            Vec2::new(14.0, 7.0),
+        );
+        painter.rect_filled(neck, 1.5, stand_color);
+        let foot = egui::Rect::from_center_size(
+            rect.center_bottom() + Vec2::new(0.0, 9.5),
+            Vec2::new(42.0, 4.0),
+        );
+        painter.rect_filled(foot, 2.0, stand_color);
+    }
+
+    // 底部仅保留角色说明，避免与屏内设备名重复堆叠
     painter.text(
-        rect.center_bottom() + Vec2::new(0.0, 47.0),
+        rect.center_bottom() + Vec2::new(0.0, 26.0),
         egui::Align2::CENTER_CENTER,
         role,
-        FontId::proportional(11.0),
+        FontId::proportional(12.5),
         MUTED,
     );
 }

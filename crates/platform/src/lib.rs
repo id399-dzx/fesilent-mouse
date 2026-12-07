@@ -180,6 +180,10 @@ pub trait InputInject: Send {
     fn key(&mut self, key: HidKey, down: bool) -> Result<()>;
     /// 绝对移动（本机虚拟屏幕坐标，物理像素）。
     fn mouse_move_to(&mut self, x: f64, y: f64) -> Result<()>;
+    /// 切屏入口/返回的显式定位，与连续移动分开，平台可保留必要的warp事务。
+    fn mouse_warp_to(&mut self, x: f64, y: f64) -> Result<()> {
+        self.mouse_move_to(x, y)
+    }
     fn mouse_button(&mut self, btn: Button, down: bool) -> Result<()>;
     fn scroll(&mut self, dx: f64, dy: f64, precise: bool) -> Result<()>;
     /// 释放所有按下状态。断连/切换/权限回退的安全事务成员（FR-305），

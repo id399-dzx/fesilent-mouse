@@ -94,8 +94,8 @@ impl GlutinWindowContext {
     unsafe fn new(event_loop: &ActiveEventLoop) -> Self {
         let mut win_attrs = Window::default_attributes()
             .with_resizable(true)
-            .with_inner_size(winit::dpi::LogicalSize::new(1040.0, 760.0))
-            .with_min_inner_size(winit::dpi::LogicalSize::new(680.0, 560.0))
+            .with_inner_size(winit::dpi::LogicalSize::new(920.0, 700.0))
+            .with_min_inner_size(winit::dpi::LogicalSize::new(640.0, 540.0))
             .with_title("Fesilent Mouse")
             .with_window_icon(load_window_icon())
             .with_visible(false);
@@ -345,55 +345,197 @@ impl DaemonHandle {
 
 // ===================== 辅助 =====================
 
-/// 注入系统 CJK 字体（egui 内置字体无中文）。
+/// 动态查找新版 macOS 迁移到 AssetsV2 的苹方字库，兼容旧路径。
+#[cfg(target_os = "macos")]
+fn find_macos_pingfang() -> Option<std::path::PathBuf> {
+    let direct = std::path::PathBuf::from("/System/Library/Fonts/PingFang.ttc");
+    if direct.exists() {
+        return Some(direct);
+    }
+    let assets_root = std::path::Path::new("/System/Library/AssetsV2");
+    let entries = std::fs::read_dir(assets_root).ok()?;
+    let mut font_dirs: Vec<std::path::PathBuf> = entries
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("com_apple_MobileAsset_Font"))
+        })
+        .collect();
+    font_dirs.sort();
+    font_dirs.reverse();
+    for dir in font_dirs {
+        let Ok(assets) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for asset in assets.filter_map(|entry| entry.ok().map(|entry| entry.path())) {
+            let candidate = asset.join("AssetData/PingFang.ttc");
+            if candidate.exists() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+/// 注入系统 CJK 字体（方案 1：PingFang SC Regular/Medium + SF Pro + SF Mono；Windows 使用微软雅黑 + Segoe UI + Consolas）。
 fn install_cjk_font(ctx: &egui::Context) {
-    let mut candidates: Vec<&str> = Vec::new();
+    let mut fonts = egui::FontDefinitions::default();
+    let medium_family = egui::FontFamily::Name("medium".into());
+    let mut medium_list = fonts
+        .families
+        .get(&egui::FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
+
+    // 1. 优先加载系统西文 UI 字体与等宽字体
     #[cfg(target_os = "macos")]
     {
-        candidates.push("/System/Library/Fonts/PingFang.ttc");
-        candidates.push("/System/Library/Fonts/STHeiti Medium.ttc");
-        candidates.push("/System/Library/Fonts/Hiragino Sans GB.ttc");
-    }
-    #[cfg(target_os = "windows")]
-    {
-        candidates.push("C:\\Windows\\Fonts\\msyh.ttc");
-        candidates.push("C:\\Windows\\Fonts\\simhei.ttf");
-        candidates.push("C:\\Windows\\Fonts\\simsun.ttc");
-    }
-    for path in candidates {
-        if let Ok(bytes) = std::fs::read(path) {
-            let mut fonts = egui::FontDefinitions::default();
+        if let Ok(bytes) = std::fs::read("/System/Library/Fonts/SFNS.ttf") {
             fonts.font_data.insert(
-                "cjk".to_owned(),
+                "system-ui".to_owned(),
                 Arc::new(egui::FontData::from_owned(bytes)),
             );
             if let Some(f) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
-                // 中文字体作为回退，避免旧系统黑体的拉丁字形覆盖原生界面字体。
-                f.push("cjk".to_owned());
+                f.insert(0, "system-ui".to_owned());
             }
+            medium_list.insert(0, "system-ui".to_owned());
+        }
+        if let Ok(bytes) = std::fs::read("/System/Library/Fonts/SFNSMono.ttf") {
+            fonts.font_data.insert(
+                "system-mono".to_owned(),
+                Arc::new(egui::FontData::from_owned(bytes)),
+            );
             if let Some(f) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
-                f.push("cjk".to_owned());
+                f.insert(0, "system-mono".to_owned());
             }
-            let system_font = if cfg!(target_os = "macos") {
-                "/System/Library/Fonts/SFNS.ttf"
-            } else {
-                "C:\\Windows\\Fonts\\segoeui.ttf"
-            };
-            if let Ok(bytes) = std::fs::read(system_font) {
-                fonts.font_data.insert(
-                    "system-ui".to_owned(),
-                    Arc::new(egui::FontData::from_owned(bytes)),
-                );
-                if let Some(f) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
-                    f.insert(0, "system-ui".to_owned());
-                }
-            }
-            ctx.set_fonts(fonts);
-            tracing::info!(target: "mouseshare::ui", font = path, "已加载中文字体");
-            return;
         }
     }
-    tracing::warn!(target: "mouseshare::ui", "未找到系统中文字体，界面中文可能为方块");
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(bytes) = std::fs::read("C:\\Windows\\Fonts\\segoeui.ttf") {
+            fonts.font_data.insert(
+                "system-ui".to_owned(),
+                Arc::new(egui::FontData::from_owned(bytes)),
+            );
+            if let Some(f) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+                f.insert(0, "system-ui".to_owned());
+            }
+        }
+        if let Ok(bytes) = std::fs::read("C:\\Windows\\Fonts\\segoeuib.ttf") {
+            fonts.font_data.insert(
+                "system-ui-medium".to_owned(),
+                Arc::new(egui::FontData::from_owned(bytes)),
+            );
+            medium_list.insert(0, "system-ui-medium".to_owned());
+        } else if fonts.font_data.contains_key("system-ui") {
+            medium_list.insert(0, "system-ui".to_owned());
+        }
+        if let Ok(bytes) = std::fs::read("C:\\Windows\\Fonts\\consola.ttf") {
+            fonts.font_data.insert(
+                "system-mono".to_owned(),
+                Arc::new(egui::FontData::from_owned(bytes)),
+            );
+            if let Some(f) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
+                f.insert(0, "system-mono".to_owned());
+            }
+        }
+    }
+
+    // 2. 加载精确字重的系统中文字体（Regular 用于正文，Medium 用于标题与主操作）
+    type FontFace = (std::path::PathBuf, u32);
+    let mut cjk_candidates: Vec<(FontFace, Option<FontFace>)> = Vec::new();
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(pingfang) = find_macos_pingfang() {
+            // PingFang.ttc: [3]=PingFangSC-Regular, [7]=PingFangSC-Medium
+            cjk_candidates.push(((pingfang.clone(), 3), Some((pingfang, 7))));
+        }
+        let hiragino = std::path::PathBuf::from("/System/Library/Fonts/Hiragino Sans GB.ttc");
+        cjk_candidates.push(((hiragino.clone(), 0), Some((hiragino, 2))));
+        cjk_candidates.push((
+            (
+                std::path::PathBuf::from("/System/Library/Fonts/STHeiti Light.ttc"),
+                1,
+            ),
+            Some((
+                std::path::PathBuf::from("/System/Library/Fonts/STHeiti Medium.ttc"),
+                1,
+            )),
+        ));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        cjk_candidates.push((
+            (std::path::PathBuf::from("C:\\Windows\\Fonts\\msyh.ttc"), 0),
+            Some((
+                std::path::PathBuf::from("C:\\Windows\\Fonts\\msyhbd.ttc"),
+                0,
+            )),
+        ));
+        cjk_candidates.push((
+            (
+                std::path::PathBuf::from("C:\\Windows\\Fonts\\simhei.ttf"),
+                0,
+            ),
+            None,
+        ));
+    }
+
+    let mut loaded_path = None;
+    for ((regular_path, regular_index), medium_spec) in cjk_candidates {
+        let Ok(regular_bytes) = std::fs::read(&regular_path) else {
+            continue;
+        };
+        let mut regular_font = egui::FontData::from_owned(regular_bytes);
+        regular_font.index = regular_index;
+        let regular_arc = Arc::new(regular_font);
+        fonts
+            .font_data
+            .insert("cjk-regular".to_owned(), Arc::clone(&regular_arc));
+        if let Some(f) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+            f.push("cjk-regular".to_owned());
+        }
+        if let Some(f) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
+            f.push("cjk-regular".to_owned());
+        }
+
+        let mut medium_loaded = false;
+        if let Some((medium_path, medium_index)) = medium_spec {
+            let medium_bytes = if medium_path == regular_path {
+                Some(regular_arc.font.clone().into_owned())
+            } else {
+                std::fs::read(&medium_path).ok()
+            };
+            if let Some(bytes) = medium_bytes {
+                let mut medium_font = egui::FontData::from_owned(bytes);
+                medium_font.index = medium_index;
+                fonts
+                    .font_data
+                    .insert("cjk-medium".to_owned(), Arc::new(medium_font));
+                medium_list.push("cjk-medium".to_owned());
+                medium_loaded = true;
+            }
+        }
+        if !medium_loaded {
+            medium_list.push("cjk-regular".to_owned());
+        }
+        loaded_path = Some((regular_path, regular_index));
+        break;
+    }
+
+    fonts.families.insert(medium_family, medium_list);
+    ctx.set_fonts(fonts);
+    if let Some((path, index)) = loaded_path {
+        tracing::info!(
+            target: "mouseshare::ui",
+            font = %path.display(),
+            face_index = index,
+            "已加载方案 1 系统字体"
+        );
+    } else {
+        tracing::warn!(target: "mouseshare::ui", "未找到系统中文字体，界面中文可能为方块");
+    }
 }
 
 /// 主窗口与托盘共用 RGBA 解码，展开调色板和透明色，兼容不同 PNG 导出格式。
@@ -516,6 +658,7 @@ struct App {
     /// 最近一次剪贴板历史回填的结果提示（T-808）。
     clip_result: Option<String>,
     section: views::Section,
+    motion: views::MotionState,
     manual_connection: bool,
     connection_notice: Option<String>,
     form_error: Option<String>,
@@ -602,6 +745,7 @@ impl App {
             diag_result: None,
             clip_result: None,
             section: views::Section::Connection,
+            motion: views::MotionState::new(),
             manual_connection,
             connection_notice: None,
             form_error: None,
@@ -782,7 +926,7 @@ impl App {
             use egui_glow::glow::HasContext as _;
             // SAFETY: gl 由 resumed 初始化，当前上下文有效
             unsafe {
-                gl.clear_color(0.973, 0.969, 0.976, 1.0);
+                gl.clear_color(0.961, 0.965, 0.973, 1.0);
                 gl.clear(egui_glow::glow::COLOR_BUFFER_BIT);
             }
         }

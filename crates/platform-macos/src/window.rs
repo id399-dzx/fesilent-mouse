@@ -24,3 +24,22 @@ pub fn order_front_without_focus(ns_view: *mut c_void) {
         w.orderFrontRegardless();
     }
 }
+
+/// 查询 macOS 系统“减弱动态效果”（辅助功能 → 显示 → 减弱动态效果）。
+///
+/// 须在主线程调用（GUI 渲染线程即主线程）。
+pub fn prefers_reduced_motion() -> bool {
+    use objc2::runtime::{AnyObject, Bool};
+    use objc2::{class, msg_send};
+
+    // SAFETY: AppKit 已由进程链接，NSWorkspace.sharedWorkspace 返回进程生命周期内有效的单例，
+    // accessibilityDisplayShouldReduceMotion 为只读 BOOL 属性（macOS 10.12+，本项目最低 11.0）。
+    unsafe {
+        let workspace: *mut AnyObject = msg_send![class!(NSWorkspace), sharedWorkspace];
+        if workspace.is_null() {
+            return false;
+        }
+        let reduce: Bool = msg_send![workspace, accessibilityDisplayShouldReduceMotion];
+        reduce.as_bool()
+    }
+}

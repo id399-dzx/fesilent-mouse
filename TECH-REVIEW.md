@@ -97,6 +97,12 @@
 
 ## C. 低危问题与确认项
 
+### 2026-11-09 Mac普通移动与过渡定位的区分（F-1027）
+
+旧Mac注入每个移动先CGEventPost再CGWarpMouseCursorPosition。0.2.4-dev只对普通移动省去额外warp；拖动保持旧路径，切屏入口/返回改用明确的内部WarpTo/mouse_warp_to，避免全局替换MoveTo时连带破坏过渡定位。屏内w-1/h-1钳制、delta、合成事件标记与拖动类型保留。纯回调回归可证明调用次数/顺序，但不能证明主观卡顿已消失；Dock/全屏菜单、点击、拖动仍须H-5。
+
+内存CGEvent实验中，小数delta经setter后两个getter都读到整数，不能用它证明换Double getter就能改善鼠标精度，因此本批未改捕获getter。未向用户桌面发送该试验事件。
+
 | 编号 | 内容 | 处理 |
 |---|---|---|
 | C-1 | 技术选型表列了 tray-icon crate，实际 [Tauri 2 已内建跨平台托盘 API](https://v2.tauri.app/learn/system-tray/)，无需额外依赖 | 已修正选型表 |

@@ -2,7 +2,7 @@
 # macOS 构建 Mac 包，并通过 Zig 交叉构建 Windows GNU 版本。
 set -euo pipefail
 cd "$(dirname "$0")/.."
-VERSION="${1:-0.2.3}"
+VERSION="${1:-0.2.4-dev}"
 MACOS_APP=""
 if [[ "$#" -gt 1 ]]; then
   if [[ "$#" -ne 3 || "$2" != "--macos-app" ]]; then

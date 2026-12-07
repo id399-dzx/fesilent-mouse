@@ -1,4 +1,5 @@
-//! 本机设备布局预设；身份只用于匹配当前清单，不能新增设备或授予信任。
+//! 本机设备布局预设；保留数据结构以兼容历史 config.json 与后端单测，界面层已精简移除。
+#![allow(dead_code)]
 
 use std::collections::BTreeSet;
 

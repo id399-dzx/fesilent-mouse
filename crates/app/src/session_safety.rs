@@ -33,6 +33,7 @@ pub fn apply_platform(
     for cmd in &out.inject {
         match *cmd {
             Inject::MoveTo { x, y } => inject.mouse_move_to(x, y),
+            Inject::WarpTo { x, y } => inject.mouse_warp_to(x, y),
             Inject::Key { hid, down } => {
                 let result = inject.key(HidKey(hid), down);
                 if result.is_ok() {

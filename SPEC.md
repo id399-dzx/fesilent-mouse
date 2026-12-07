@@ -1,6 +1,6 @@
 # Fesilent Mouse 工程契约（SPEC）
 
-> **Fork 修订（2026-10-19，用户要求更名与 UI 优化）**：下文保留上游历史契约便于溯源。当前显示名为 `Fesilent Mouse`，可执行文件名为 `fesilent-mouse`，版本 `0.2.3`，macOS bundle id 为 `com.fesilent.mouse`。配置、设备身份、日志、接收文件与开机自启标识使用 `FesilentMouse`，不覆盖上游目录。Windows 默认用户安装位置为 `%LOCALAPPDATA%\Programs\FesilentMouse\`，也可直接运行免安装 EXE。crate 名、协议版本、UDP 53728、mDNS 类型和消息格式沿用上游。手动连接只接受局域网 IPv4 或 `IPv4:端口`，裸 IPv4 自动补 53728；非法地址在启动前拒绝。当前目录与 UI 设计详见 `docs/FESILENT-UI.md`。
+> **Fork 修订（2026-10-19，用户要求更名与 UI 优化）**：下文保留上游历史契约便于溯源。当前显示名为 `Fesilent Mouse`，可执行文件名为 `fesilent-mouse`，版本 `0.2.4-dev`（本地候选；GitHub仍为0.2.3），macOS bundle id 为 `com.fesilent.mouse`。配置、设备身份、日志、接收文件与开机自启标识使用 `FesilentMouse`，不覆盖上游目录。Windows 默认用户安装位置为 `%LOCALAPPDATA%\Programs\FesilentMouse\`，也可直接运行免安装 EXE。crate 名、协议版本、UDP 53728、mDNS 类型和消息格式沿用上游。手动连接只接受局域网 IPv4 或 `IPv4:端口`，裸 IPv4 自动补 53728；非法地址在启动前拒绝。当前目录与 UI 设计详见 `docs/FESILENT-UI.md`。
 
 > 本文件固化所有跨会话必须一致的命名、常量与接口契约。
 >
@@ -18,6 +18,8 @@
 > **v0.2.3预览分发与本机更新（2026-11-09，用户明确要求更新GitHub及本地）**：当前版本更新为`0.2.3`。公开Windows包未作Authenticode签名，公开Mac包继续使用ad-hoc且未公证，不称正式签名发行；正式Developer ID/公证门禁保持启用条件不变。本机安装同源代码的独立包，固定当前已授权安装的签名证书，并验证满足旧designated requirement，避免换成公开ad-hoc包导致本机授权身份变化。保留旧包备份、用户配置/身份和旧GitHub资产；不自动重置TCC或代授予权限。
 
 ## 1. 命名与标识
+
+> **Mac鼠标跟手修复候选（2026-11-09，用户报告Mac移动卡顿并授权优化）**：当前本地版本`0.2.4-dev`，GitHub公开版仍为0.2.3。普通移动与切屏/返回定位分为内部`Inject::MoveTo`和`WarpTo`，平台新增有默认实现的`mouse_warp_to`，不改任何wire消息。Mac普通移动只post，显式定位及拖动保留原post→warp；保留屏内最后像素钳制。可靠接收流只在被控且无鼠标按住时合并已到达、有限坐标、严格连续序号的绝对移动，首序号须与引擎门相接（首次无基准除外），每批至多64帧；按键/点击/控制/异常/EOF是边界，不等待凑帧，不合并原始捕获delta。只记录本机单调时钟阶段耗时的分桶上界和合并计数，不宣称完整跨机延迟。本机安装固定旧签名，用户配置/身份和旧包备份保留，不自动重置TCC；用户已确认本机明显更顺滑、点击和拖动正常，本轮H-5通过，不扩展为其它平台/场景验收。
 
 | 项 | 值 |
 |---|---|

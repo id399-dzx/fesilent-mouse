@@ -163,6 +163,30 @@ const EV_LEFT_DRAGGED: u32 = 6;
 const EV_RIGHT_DRAGGED: u32 = 7;
 const EV_OTHER_DRAGGED: u32 = 27;
 
+/// T-616 / TECH-REVIEW B-11：合法光标落点包含屏内最后一个像素，不能落到w/h边界之外。
+fn clamp_move_position(x: f64, y: f64, bounds: CGRect) -> CGPoint {
+    CGPoint {
+        x: x.clamp(bounds.origin.x, bounds.origin.x + bounds.size.w - 1.0),
+        y: y.clamp(bounds.origin.y, bounds.origin.y + bounds.size.h - 1.0),
+    }
+}
+
+/// 移动操作的唯一分发点；回调便于验证调用次数/顺序而不向用户桌面发送事件。
+fn dispatch_move(
+    drag: Option<(u32, u32, Option<i64>)>,
+    explicit_warp: bool,
+    post: impl FnOnce(u32, u32, Option<i64>),
+    warp: impl FnOnce(),
+) {
+    let (etype, button, number) = drag.unwrap_or((EV_MOUSE_MOVED, MOUSE_BTN_LEFT, None));
+    post(etype, button, number);
+    // 普通CGEventPost已负责移动光标，不逐帧追加另一条定位操作。
+    // 拖动暂保留旧post→warp路径，避免同时改变选区/原生拖拽的行为。
+    if drag.is_some() || explicit_warp {
+        warp();
+    }
+}
+
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
     fn CGEventSourceCreate(state_id: u32) -> CGEventSourceRef;
@@ -296,6 +320,34 @@ impl MacInject {
         self.last_click = Some((btn, now, pos));
         self.click_count
     }
+
+    /// 高频普通移动只post一次；显式切屏/返回定位或拖动维持原post→warp路径。
+    fn move_pointer(&mut self, x: f64, y: f64, explicit_warp: bool) {
+        // SAFETY: 查询主屏边界，纯标量返回。
+        let bounds = unsafe { CGDisplayBounds(CGMainDisplayID()) };
+        let pos = clamp_move_position(x, y, bounds);
+        let prev = self.last_pos;
+        self.last_pos = pos;
+        let delta = move_deltas(
+            (prev.x, prev.y),
+            (pos.x, pos.y),
+            (
+                bounds.origin.x,
+                bounds.origin.y,
+                bounds.size.w,
+                bounds.size.h,
+            ),
+        );
+        dispatch_move(
+            self.drag,
+            explicit_warp,
+            |etype, cg_btn, bn| self.post_mouse(etype, pos, cg_btn, bn, 0, delta),
+            || {
+                // SAFETY: pos已经钳到有效屏内位置，标量入参无别名要求。
+                unsafe { CGWarpMouseCursorPosition(pos) };
+            },
+        );
+    }
 }
 
 /// 纯函数：根据上次点击 (按钮,时刻,位置)、之前计数、本次点击与当前时刻推导连击计数。
@@ -354,27 +406,12 @@ impl InputInject for MacInject {
     }
 
     fn mouse_move_to(&mut self, x: f64, y: f64) -> Result<()> {
-        // SAFETY: 查询主屏边界，纯标量返回
-        let b = unsafe { CGDisplayBounds(CGMainDisplayID()) };
-        // 防御性钳回屏内（T-616）：旧版对端的影子坐标会差一越界（y=h），WindowServer
-        // 对越界坐标的事件不做边缘判定，自动隐藏的程序坞唤不出。屏内最后像素是 w-1/h-1。
-        let x = x.clamp(b.origin.x, b.origin.x + b.size.w - 1.0);
-        let y = y.clamp(b.origin.y, b.origin.y + b.size.h - 1.0);
-        let pos = CGPoint { x, y };
-        let prev = self.last_pos;
-        self.last_pos = pos;
-        let delta = move_deltas(
-            (prev.x, prev.y),
-            (x, y),
-            (b.origin.x, b.origin.y, b.size.w, b.size.h),
-        );
-        // 按住键时发 *MouseDragged（否则 macOS 不识别为拖拽，拖文件失败）；否则普通移动。
-        match self.drag {
-            Some((etype, cg_btn, bn)) => self.post_mouse(etype, pos, cg_btn, bn, 0, delta),
-            None => self.post_mouse(EV_MOUSE_MOVED, pos, MOUSE_BTN_LEFT, None, 0, delta),
-        }
-        // SAFETY: 标量入参，无别名要求
-        unsafe { CGWarpMouseCursorPosition(pos) };
+        self.move_pointer(x, y, false);
+        Ok(())
+    }
+
+    fn mouse_warp_to(&mut self, x: f64, y: f64) -> Result<()> {
+        self.move_pointer(x, y, true);
         Ok(())
     }
 
@@ -485,6 +522,90 @@ impl InputInject for MacInject {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 普通移动只发一次事件且不额外warp() {
+        let posted = std::cell::Cell::new(0);
+        let warped = std::cell::Cell::new(0);
+        dispatch_move(
+            None,
+            false,
+            |etype, button, number| {
+                posted.set(posted.get() + 1);
+                assert_eq!(
+                    (etype, button, number),
+                    (EV_MOUSE_MOVED, MOUSE_BTN_LEFT, None)
+                );
+            },
+            || warped.set(warped.get() + 1),
+        );
+        assert_eq!(posted.get(), 1);
+        assert_eq!(warped.get(), 0, "普通移动不得在post后重复定位");
+    }
+
+    #[test]
+    fn 拖动保留事件类型按钮及post后warp顺序() {
+        for drag in [
+            (EV_LEFT_DRAGGED, MOUSE_BTN_LEFT, None),
+            (EV_RIGHT_DRAGGED, MOUSE_BTN_RIGHT, None),
+            (EV_OTHER_DRAGGED, MOUSE_BTN_CENTER, Some(2)),
+            (EV_OTHER_DRAGGED, 4, Some(4)),
+        ] {
+            let operations = std::cell::RefCell::new(Vec::new());
+            dispatch_move(
+                Some(drag),
+                false,
+                |etype, button, number| {
+                    assert_eq!((etype, button, number), drag);
+                    operations.borrow_mut().push("post");
+                },
+                || operations.borrow_mut().push("warp"),
+            );
+            assert_eq!(*operations.borrow(), ["post", "warp"]);
+        }
+    }
+
+    #[test]
+    fn 显式过渡定位保留post后warp且拖动时不重复warp() {
+        for drag in [None, Some((EV_LEFT_DRAGGED, MOUSE_BTN_LEFT, None))] {
+            let operations = std::cell::RefCell::new(Vec::new());
+            dispatch_move(
+                drag,
+                true,
+                |_, _, _| operations.borrow_mut().push("post"),
+                || operations.borrow_mut().push("warp"),
+            );
+            assert_eq!(*operations.borrow(), ["post", "warp"]);
+        }
+    }
+
+    #[test]
+    fn 普通移动仍钳在屏内且保留屏内小数坐标() {
+        let bounds = CGRect {
+            origin: CGPoint {
+                x: -100.0,
+                y: -50.0,
+            },
+            size: CGSize {
+                w: 1440.0,
+                h: 900.0,
+            },
+        };
+        let pos = clamp_move_position(1340.0, 850.0, bounds);
+        assert_eq!((pos.x, pos.y), (1339.0, 849.0));
+        assert_eq!(
+            move_deltas(
+                (1339.0, 849.0),
+                (pos.x, pos.y),
+                (-100.0, -50.0, 1440.0, 900.0)
+            ),
+            (EDGE_NUDGE, EDGE_NUDGE)
+        );
+        let pos = clamp_move_position(-200.0, -100.0, bounds);
+        assert_eq!((pos.x, pos.y), (-100.0, -50.0));
+        let pos = clamp_move_position(0.25, 100.375, bounds);
+        assert_eq!((pos.x, pos.y), (0.25, 100.375));
+    }
 
     #[test]
     fn 修饰键hid映射到cgevent_flags() {

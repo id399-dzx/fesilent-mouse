@@ -296,7 +296,7 @@ fn 非零偏移按物理像素映射四边且只在共同边穿越() {
         let mut b = engine(peer, own, target_side);
         let injections = deliver(&mut b, &entered);
         assert!(injections.iter().any(|injection| match injection {
-            Inject::MoveTo { x, y } => match side {
+            Inject::WarpTo { x, y } => match side {
                 Edge::Left | Edge::Right => (*y - 500.0).abs() < 0.001,
                 Edge::Top | Edge::Bottom => (*x - 700.0).abs() < 0.001,
             },
