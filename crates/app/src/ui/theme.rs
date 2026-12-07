@@ -214,3 +214,131 @@ pub(super) fn notice(ui: &mut egui::Ui, text: &str, color: Color32) {
             ui.label(RichText::new(text).small().color(color));
         });
 }
+
+/// 方案 A 胶囊开关：与 macOS 系统设置一致的 38×22 圆角滑块开关。
+pub(super) fn toggle_switch(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
+    let desired = Vec2::new(38.0, 22.0);
+    let (rect, mut response) = ui.allocate_exact_size(desired, egui::Sense::click());
+    if response.clicked() {
+        *on = !*on;
+        response.mark_changed();
+    }
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, ui.is_enabled(), *on, "")
+    });
+    if ui.is_rect_visible(rect) {
+        let t = ui.ctx().animate_bool_with_time(response.id, *on, 0.14);
+        let enabled = ui.is_enabled();
+        let off_fill = Color32::from_rgb(212, 216, 226);
+        let on_fill = PURPLE;
+        let track_color = Color32::from_rgb(
+            (off_fill.r() as f32 + (on_fill.r() as f32 - off_fill.r() as f32) * t).round() as u8,
+            (off_fill.g() as f32 + (on_fill.g() as f32 - off_fill.g() as f32) * t).round() as u8,
+            (off_fill.b() as f32 + (on_fill.b() as f32 - off_fill.b() as f32) * t).round() as u8,
+        );
+        let track_fill = if enabled {
+            track_color
+        } else {
+            track_color.gamma_multiply(0.55)
+        };
+        let radius = rect.height() * 0.5;
+        let painter = ui.painter();
+        painter.rect_filled(rect, radius, track_fill);
+        if response.hovered() && enabled {
+            painter.rect_stroke(
+                rect,
+                radius,
+                Stroke::new(1.0_f32, PURPLE_BORDER),
+                egui::StrokeKind::Outside,
+            );
+        }
+        let knob_r = radius - 2.5;
+        let cx = egui::lerp((rect.left() + radius)..=(rect.right() - radius), t);
+        let center = egui::pos2(cx, rect.center().y);
+        painter.circle_filled(
+            center,
+            knob_r,
+            if enabled {
+                Color32::WHITE
+            } else {
+                Color32::from_rgb(246, 247, 250)
+            },
+        );
+        painter.circle_stroke(
+            center,
+            knob_r,
+            Stroke::new(0.6_f32, Color32::from_rgba_unmultiplied(15, 23, 42, 28)),
+        );
+    }
+    if ui.is_enabled() {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    }
+}
+
+/// 统一设置项行：浅灰圆角槽内顶部标题与右侧开关严格居中，下方整宽说明文字。
+pub(super) fn setting_toggle_row(
+    ui: &mut egui::Ui,
+    title: &str,
+    subtitle: &str,
+    value: &mut bool,
+) -> bool {
+    let mut changed = false;
+    surface_well(ui, |ui| {
+        ui.allocate_ui_with_layout(
+            Vec2::new(ui.available_width(), 24.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.label(medium_text(title, 13.5));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if toggle_switch(ui, value).changed() {
+                        changed = true;
+                    }
+                });
+            },
+        );
+        if !subtitle.is_empty() {
+            ui.add_space(3.0);
+            ui.label(RichText::new(subtitle).size(12.0).color(MUTED));
+        }
+    });
+    changed
+}
+
+/// 6px 纤细圆角进度条（用于文件传输进度）。
+pub(super) fn progress_bar_sleek(ui: &mut egui::Ui, fraction: f32) {
+    let fraction = fraction.clamp(0.0, 1.0);
+    let desired = Vec2::new(ui.available_width(), 6.0);
+    let (rect, _) = ui.allocate_exact_size(desired, egui::Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        painter.rect_filled(rect, 3.0, TRACK);
+        let fill_w = (rect.width() * fraction).max(if fraction > 0.0 { 6.0 } else { 0.0 });
+        if fill_w > 0.0 {
+            let fill_rect = egui::Rect::from_min_size(rect.min, Vec2::new(fill_w, rect.height()));
+            painter.rect_filled(fill_rect, 3.0, PURPLE);
+        }
+    }
+}
+
+/// 胶囊外链按钮（用于关于页项目链接）。
+pub(super) fn link_pill(ui: &mut egui::Ui, label: &str, url: &str) {
+    let resp = ui
+        .add(
+            egui::Button::new(
+                RichText::new(format!("{label} ↗"))
+                    .font(medium_font(12.5))
+                    .color(PURPLE),
+            )
+            .fill(SURFACE_SUBTLE)
+            .stroke(Stroke::new(1.0_f32, BORDER))
+            .corner_radius(16)
+            .min_size(Vec2::new(84.0, 30.0)),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(url);
+    if resp.clicked() {
+        ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+    }
+}
