@@ -89,9 +89,8 @@ impl GlutinWindowContext {
     ///
     /// # Safety
     /// 调用 glutin 的 GL 上下文/表面创建 FFI；入参均由本函数构造的合法句柄。
-    // GUI 初始化失败即程序不可用，此处 unwrap/expect 直接 panic 可接受
-    #[allow(clippy::unwrap_used, clippy::expect_used)]
-    unsafe fn new(event_loop: &ActiveEventLoop) -> Self {
+    /// 任一步失败返回错误：调用方改为仅托盘运行，互控照常可用，不再直接崩溃。
+    unsafe fn new(event_loop: &ActiveEventLoop) -> Result<Self, String> {
         let mut win_attrs = Window::default_attributes()
             .with_resizable(true)
             .with_inner_size(winit::dpi::LogicalSize::new(920.0, 700.0))
@@ -117,14 +116,21 @@ impl GlutinWindowContext {
             .with_preference(glutin_winit::ApiPreference::FallbackEgl)
             .with_window_attributes(Some(win_attrs.clone()))
             .build(event_loop, template, |mut it| {
+                // glutin 保证候选迭代器非空；无候选时 build 本身已返回错误。
+                #[allow(clippy::expect_used)]
                 it.next().expect("无可用 GL 配置")
             })
-            .expect("创建 GL 配置失败");
+            .map_err(|e| format!("创建 GL 配置失败：{e}"))?;
 
         let gl_display = gl_config.display();
-        let raw = window
-            .as_ref()
-            .map(|w| w.window_handle().expect("取窗口句柄失败").as_raw());
+        let raw = match window.as_ref() {
+            Some(w) => Some(
+                w.window_handle()
+                    .map_err(|e| format!("取窗口句柄失败：{e}"))?
+                    .as_raw(),
+            ),
+            None => None,
+        };
         let ctx_attrs = glutin::context::ContextAttributesBuilder::new().build(raw);
         let fallback_attrs = glutin::context::ContextAttributesBuilder::new()
             .with_context_api(glutin::context::ContextApi::Gles(None))
@@ -134,19 +140,23 @@ impl GlutinWindowContext {
             gl_display
                 .create_context(&gl_config, &ctx_attrs)
                 .or_else(|_| gl_display.create_context(&gl_config, &fallback_attrs))
-                .expect("创建 GL 上下文失败")
+                .map_err(|e| format!("创建 GL 上下文失败：{e}"))?
         };
 
-        let window = window.take().unwrap_or_else(|| {
-            glutin_winit::finalize_window(event_loop, win_attrs.clone(), &gl_config)
-                .expect("finalize_window 失败")
-        });
+        let window = match window.take() {
+            Some(window) => window,
+            None => glutin_winit::finalize_window(event_loop, win_attrs.clone(), &gl_config)
+                .map_err(|e| format!("创建窗口失败：{e}"))?,
+        };
 
         let (w, h): (u32, u32) = window.inner_size().into();
         let surf_attrs =
             glutin::surface::SurfaceAttributesBuilder::<glutin::surface::WindowSurface>::new()
                 .build(
-                    window.window_handle().expect("取窗口句柄失败").as_raw(),
+                    window
+                        .window_handle()
+                        .map_err(|e| format!("取窗口句柄失败：{e}"))?
+                        .as_raw(),
                     NonZeroU32::new(w).unwrap_or(NonZeroU32::MIN),
                     NonZeroU32::new(h).unwrap_or(NonZeroU32::MIN),
                 );
@@ -154,22 +164,22 @@ impl GlutinWindowContext {
         let gl_surface = unsafe {
             gl_display
                 .create_window_surface(&gl_config, &surf_attrs)
-                .expect("创建 GL 表面失败")
+                .map_err(|e| format!("创建 GL 表面失败：{e}"))?
         };
         let gl_context = not_current
             .make_current(&gl_surface)
-            .expect("make_current 失败");
+            .map_err(|e| format!("激活 GL 上下文失败：{e}"))?;
         let _ = gl_surface.set_swap_interval(
             &gl_context,
             glutin::surface::SwapInterval::Wait(NonZeroU32::MIN),
         );
 
-        Self {
+        Ok(Self {
             window,
             gl_context,
             gl_display,
             gl_surface,
-        }
+        })
     }
 
     fn window(&self) -> &Window {
@@ -571,8 +581,77 @@ fn load_window_icon() -> Option<winit::window::Icon> {
 }
 
 fn load_tray_icon() -> Option<Icon> {
-    let (rgba, width, height) = load_icon_rgba(include_bytes!("../icons/tray.png"))?;
+    tray_icon_for(TrayActivity::Idle)
+}
+
+/// 菜单栏/托盘图标所表达的连接与控制状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrayActivity {
+    Idle,
+    Connected,
+    Controlling,
+    Controlled,
+}
+
+impl TrayActivity {
+    fn from_status(connected: bool, state: ms_core::control::ControlState) -> Self {
+        use ms_core::control::ControlState;
+        match (connected, state) {
+            (false, _) => Self::Idle,
+            (true, ControlState::Remote) => Self::Controlling,
+            (true, ControlState::Controlled) => Self::Controlled,
+            (true, ControlState::Local) => Self::Connected,
+        }
+    }
+
+    fn tooltip(self) -> &'static str {
+        match self {
+            Self::Idle => "Fesilent Mouse · 未连接",
+            Self::Connected => "Fesilent Mouse · 已连接，键鼠在本机",
+            Self::Controlling => "Fesilent Mouse · 正在控制对端电脑",
+            Self::Controlled => "Fesilent Mouse · 正被对端电脑控制",
+        }
+    }
+
+    /// 键鼠正在跨机使用时图标右下角亮一个小圆点，一眼可见当前输入落在哪台电脑。
+    fn shows_dot(self) -> bool {
+        matches!(self, Self::Controlling | Self::Controlled)
+    }
+}
+
+fn tray_icon_for(activity: TrayActivity) -> Option<Icon> {
+    let (mut rgba, width, height) = load_icon_rgba(include_bytes!("../icons/tray.png"))?;
+    if activity.shows_dot() {
+        draw_activity_dot(&mut rgba, width, height);
+    }
     Icon::from_rgba(rgba, width, height).ok()
+}
+
+/// 在图标右下角画实心圆点，外圈留透明间隙与原图形分开（mac 模板图标只用 alpha）。
+fn draw_activity_dot(rgba: &mut [u8], width: u32, height: u32) {
+    let size = width.min(height) as f32;
+    let radius = size * 0.13;
+    let gap = size * 0.06;
+    let cx = width as f32 - radius - 1.0;
+    let cy = height as f32 - radius - 1.0;
+    for y in 0..height {
+        for x in 0..width {
+            let dx = x as f32 + 0.5 - cx;
+            let dy = y as f32 + 0.5 - cy;
+            let distance = (dx * dx + dy * dy).sqrt();
+            let index = ((y * width + x) * 4) as usize;
+            let Some(pixel) = rgba.get_mut(index..index + 4) else {
+                continue;
+            };
+            if distance <= radius {
+                // 抗锯齿边缘：最外 1px 按覆盖比例过渡。
+                let alpha = ((radius - distance + 0.5).clamp(0.0, 1.0) * 255.0) as u8;
+                pixel.copy_from_slice(&[52, 199, 89, alpha.max(pixel[3].min(alpha))]);
+            } else if distance <= radius + gap {
+                pixel[3] = 0;
+            }
+        }
+    }
 }
 
 /// 构建一份托盘菜单（toggle 文字随 running 变）。
@@ -632,6 +711,8 @@ enum UserEvent {
     LocalAddressesChanged(Vec<String>),
     /// 首次配对需核对短认证串，窗口隐藏时也必须能发现请求。
     PairingRequested,
+    /// 连接或控制方向变化：更新菜单栏/托盘图标与提示。
+    TrayActivity(TrayActivity),
     QuitReady,
 }
 
@@ -964,13 +1045,31 @@ impl App {
     }
 }
 
-impl ApplicationHandler<UserEvent> for App {
-    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.egui_glow.is_some() {
-            return;
+/// 托盘菜单（初始「启用互控」；切换时整体重建，见 set_toggle_text）。
+fn build_tray() -> Option<TrayIcon> {
+    let mut tb = TrayIconBuilder::new()
+        .with_menu(Box::new(build_tray_menu(false)))
+        .with_tooltip("Fesilent Mouse");
+    if let Some(ic) = load_tray_icon() {
+        tb = tb.with_icon(ic);
+    }
+    match tb.build() {
+        Ok(t) => {
+            // mac 菜单栏：模板图标，系统按深/浅色模式自动反色（只用 alpha 形状）
+            #[cfg(target_os = "macos")]
+            t.set_icon_as_template(true);
+            Some(t)
         }
-        // SAFETY: 在 resumed（事件循环活跃）中创建 GL 上下文
-        let gl_window = unsafe { GlutinWindowContext::new(event_loop) };
+        Err(e) => {
+            tracing::error!(target: "mouseshare::ui", error = %e, "托盘创建失败");
+            None
+        }
+    }
+}
+
+impl App {
+    /// 用已创建的 GL 窗口初始化 egui；返回是否需要立即显示设置窗口。
+    fn init_gui(&mut self, event_loop: &ActiveEventLoop, gl_window: GlutinWindowContext) -> bool {
         // SAFETY: 用 glutin 的 proc 加载器构造 glow 上下文
         let gl = unsafe {
             egui_glow::glow::Context::from_loader_function(|s| {
@@ -992,26 +1091,6 @@ impl ApplicationHandler<UserEvent> for App {
                 let _ = proxy.send_event(UserEvent::Repaint(info.delay));
             });
 
-        // 托盘菜单（初始「启用互控」；切换时整体重建，见 set_toggle_text）
-        let mut tb = TrayIconBuilder::new()
-            .with_menu(Box::new(build_tray_menu(false)))
-            .with_tooltip("Fesilent Mouse");
-        if let Some(ic) = load_tray_icon() {
-            tb = tb.with_icon(ic);
-        }
-        let tray = match tb.build() {
-            Ok(t) => {
-                // mac 菜单栏：模板图标，系统按深/浅色模式自动反色（只用 alpha 形状）
-                #[cfg(target_os = "macos")]
-                t.set_icon_as_template(true);
-                Some(t)
-            }
-            Err(e) => {
-                tracing::error!(target: "mouseshare::ui", error = %e, "托盘创建失败");
-                None
-            }
-        };
-
         let show_window = self.ui_preview
             || self.first_run
             || std::env::var("FESILENT_SHOW_WINDOW").is_ok_and(|value| value == "1");
@@ -1023,8 +1102,26 @@ impl ApplicationHandler<UserEvent> for App {
         self.gl_window = Some(gl_window);
         self.gl = Some(gl);
         self.egui_glow = Some(egui_glow);
-        self.tray = tray;
-        if self.activation_pending {
+        show_window
+    }
+}
+
+impl ApplicationHandler<UserEvent> for App {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.egui_glow.is_some() || self.tray.is_some() {
+            return;
+        }
+        // SAFETY: 在 resumed（事件循环活跃）中创建 GL 上下文
+        let show_window = match unsafe { GlutinWindowContext::new(event_loop) } {
+            Ok(gl_window) => self.init_gui(event_loop, gl_window),
+            Err(error) => {
+                // 显卡驱动/远程桌面等环境下 GL 不可用：保留托盘与互控，不崩溃。
+                tracing::error!(target: "mouseshare::ui", %error, "设置窗口无法创建，继续以托盘运行");
+                false
+            }
+        };
+        self.tray = build_tray();
+        if self.activation_pending && self.gl_window.is_some() {
             self.activate_window();
         }
         // args 已用于首启 config，之后不再需要
@@ -1096,6 +1193,14 @@ impl ApplicationHandler<UserEvent> for App {
                     && let Some(w) = &self.gl_window
                 {
                     w.window().request_redraw();
+                }
+            }
+            UserEvent::TrayActivity(activity) => {
+                if let Some(tray) = &self.tray {
+                    let _ = tray.set_icon(tray_icon_for(activity));
+                    #[cfg(target_os = "macos")]
+                    tray.set_icon_as_template(true);
+                    let _ = tray.set_tooltip(Some(activity.tooltip()));
                 }
             }
             UserEvent::ShowWindow => {
@@ -1289,8 +1394,16 @@ pub fn run(
 fn spawn_transfer_watcher(proxy: EventLoopProxy<UserEvent>, status: Arc<ConnStatus>) {
     std::thread::spawn(move || {
         let mut pairing_shown = None;
+        let mut activity_shown = TrayActivity::Idle;
         loop {
             std::thread::sleep(Duration::from_millis(200));
+            let activity = TrayActivity::from_status(status.connected(), status.control_state());
+            if activity != activity_shown {
+                if proxy.send_event(UserEvent::TrayActivity(activity)).is_err() {
+                    return;
+                }
+                activity_shown = activity;
+            }
             let center = crate::transfers::center();
             let pairing_pending = status.pending_pairing();
             if pairing_pending.is_some()
@@ -1317,6 +1430,35 @@ fn spawn_transfer_watcher(proxy: EventLoopProxy<UserEvent>, status: Arc<ConnStat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn 托盘状态_跨机使用时亮点_其余不变() {
+        use ms_core::control::ControlState;
+        assert_eq!(
+            TrayActivity::from_status(false, ControlState::Remote),
+            TrayActivity::Idle
+        );
+        assert_eq!(
+            TrayActivity::from_status(true, ControlState::Controlled),
+            TrayActivity::Controlled
+        );
+        assert!(TrayActivity::Controlling.shows_dot() && TrayActivity::Controlled.shows_dot());
+        assert!(!TrayActivity::Connected.shows_dot() && !TrayActivity::Idle.shows_dot());
+
+        let (plain, width, height) = load_icon_rgba(include_bytes!("../icons/tray.png")).unwrap();
+        let mut dotted = plain.clone();
+        draw_activity_dot(&mut dotted, width, height);
+        assert_eq!(dotted.len(), plain.len());
+        let alpha = |rgba: &[u8], x: u32, y: u32| rgba[((y * width + x) * 4 + 3) as usize];
+        let (cx, cy) = (width - 1 - width * 13 / 100, height - 1 - height * 13 / 100);
+        assert_eq!(alpha(&dotted, cx, cy), 255, "右下角圆点不透明");
+        assert_eq!(
+            alpha(&dotted, 1, 1),
+            alpha(&plain, 1, 1),
+            "其余区域保持原图"
+        );
+    }
 
     #[test]
     fn 预览必须显式选择且启停和解除配对不创建真实后台线程() {
