@@ -963,6 +963,12 @@ fn feed_captured(
     engine.feed_local(ev)
 }
 
+/// 捕获队列满时丢弃该事件是否必须重建会话：按键/点击丢失会卡键或卡按钮，
+/// 移动与滚轮只损失少量位移。
+fn drop_breaks_session(ev: &InputEvent) -> bool {
+    matches!(ev, InputEvent::Key { .. } | InputEvent::Button { .. })
+}
+
 /// 跑一次会话：捕获→engine→网络→注入，直到断连或用户暂停（running=false）返回。
 async fn run_session<P: Platform>(
     conn: &Conn,
@@ -1128,15 +1134,24 @@ async fn run_session<P: Platform>(
 
     // 捕获 → tokio 通道。丢弃计数（T-613 取证）：通道满时 try_send 静默丢事件，
     // 原子自增无堆分配无锁，符合热路径红线（DEVELOPMENT §6.2）。
+    // 只有按键/点击丢失才会造成卡键，必须重建会话；移动与滚轮丢帧只少一点位移，
+    // 单独计数告警即可，不能让一次短暂拥塞升级为数秒断线。
     let cap_dropped = Arc::new(AtomicU64::new(0));
+    let motion_dropped = Arc::new(AtomicU64::new(0));
     let (tx, mut rx) = tokio::sync::mpsc::channel::<(std::time::Instant, InputEvent)>(2048);
     capture
         .start(
             Box::new({
                 let dropped = Arc::clone(&cap_dropped);
+                let motion = Arc::clone(&motion_dropped);
                 move |ev| {
                     if tx.try_send((std::time::Instant::now(), ev)).is_err() {
-                        dropped.fetch_add(1, Ordering::Relaxed);
+                        let counter = if drop_breaks_session(&ev) {
+                            &dropped
+                        } else {
+                            &motion
+                        };
+                        counter.fetch_add(1, Ordering::Relaxed);
                     }
                 }
             }),
@@ -1168,6 +1183,7 @@ async fn run_session<P: Platform>(
     let mut heartbeat = HeartbeatTracker::new();
     let mut control_poll = tokio::time::interval(std::time::Duration::from_millis(50));
     let mut previous_drops = 0;
+    let mut previous_motion_drops = 0;
     let mut screen_tick = 0u32;
     #[cfg(target_os = "macos")]
     let power_state = Arc::new(std::sync::atomic::AtomicU8::new(0));
@@ -1256,6 +1272,15 @@ async fn run_session<P: Platform>(
                         edge_push = live.edge_push, return_push = live.return_push,
                         "设置已即时更新"
                     );
+                }
+                let motion_drops = motion_dropped.load(Ordering::Relaxed);
+                if motion_drops != previous_motion_drops {
+                    tracing::warn!(
+                        target: "mouseshare::app",
+                        dropped = motion_drops - previous_motion_drops,
+                        "本机输入队列短暂拥塞，已丢弃部分移动/滚轮事件（未丢按键，会话保持）"
+                    );
+                    previous_motion_drops = motion_drops;
                 }
                 // T-613 取证：键盘链路计数有变化才打一行（最多 1 行/秒），
                 // 两端日志按时间对齐即可定位断链发生在哪一段。
@@ -1417,6 +1442,29 @@ mod tests {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../target/ui-status-tests")
             .join(uuid::Uuid::new_v4().to_string())
+    }
+
+    #[test]
+    fn 队列丢弃_仅按键点击需重建会话_移动滚轮只计数() {
+        assert!(drop_breaks_session(&InputEvent::Key {
+            key: ms_platform::HidKey(4),
+            down: false,
+        }));
+        assert!(drop_breaks_session(&InputEvent::Button {
+            btn: ms_platform::Button::Left,
+            down: false,
+        }));
+        assert!(!drop_breaks_session(&InputEvent::MouseMove {
+            dx: 1.0,
+            dy: 0.0,
+            ax: 0.0,
+            ay: 0.0,
+        }));
+        assert!(!drop_breaks_session(&InputEvent::Scroll {
+            dx: 0.0,
+            dy: 1.0,
+            precise: false,
+        }));
     }
 
     fn motion_out(seq: u32) -> EngineOut {
