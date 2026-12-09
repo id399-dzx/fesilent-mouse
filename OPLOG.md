@@ -233,3 +233,4 @@
 | 2026-12-09 | F-1035 鼠标悬停移动改走QUIC数据报（ALPN v2协商兼容旧版） | 悬停移动经ALPN v2协商走数据报，可靠流兜底最终位置；任一端旧版回落v1。 | 待人工 | 本次提交 |
 | 2026-12-09 | F-1036 菜单栏跨机状态圆点与GL失败不崩溃 | 菜单栏图标随跨机控制亮点并显示方向；GL初始化失败降级为仅托盘运行。 | 待人工 | 本次提交 |
 | 2026-12-09 | F-1037 补充liquid-glass的MIT许可声明 | NOTICE补充第三方MIT版权与许可全文。 | 已完成 | 本次提交 |
+| 2026-12-09 | F-1031~F-1037 本机安装 | 原Apple Development证书构建，满足旧DR；确认Mac未被控后替换，旧App/数据备份于dist/install-backups/2026-12-09-before-F-1037。新进程trusted=true、已信任对端自动重连；对端仍为旧版Windows，实测协商回落v1（motion_datagrams=false、peer_scale=1.0）且连接正常；cert/key/trust不变。Windows需更新后数据报/DPI换算/发送优先级才在Windows→Mac方向生效。 | 安装完成；待人工 | 本次提交 |
