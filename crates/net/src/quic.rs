@@ -20,8 +20,15 @@ use crate::cert::{Identity, fingerprint_of};
 use crate::qos::{DSCP_EF, DscpUdpSocket};
 use crate::verify::{AnyClientCert, AnyServerCert};
 
-/// ALPN 协议标识。
-const ALPN: &[u8] = b"mouseshare/1";
+/// ALPN 协议标识。v1：全部输入走可靠流（旧版本仅支持此项）；v2：线路格式与消息
+/// 编号完全相同，另约定鼠标移动可走不可靠数据报（SPEC §3）。两端按 TLS ALPN
+/// 协商，任一端为旧版即落到 v1，保持兼容。
+const ALPN_V1: &[u8] = b"mouseshare/1";
+const ALPN_V2: &[u8] = b"mouseshare/2";
+/// 数据报发送缓冲（字节）：约百余帧移动，覆盖 1kHz 鼠标约 0.1 秒。
+const MOTION_DATAGRAM_SEND_BUFFER: usize = 4 * 1024;
+/// 本版本支持的 ALPN，优先级从高到低。
+const SUPPORTED_ALPN: &[&[u8]] = &[ALPN_V2, ALPN_V1];
 /// QUIC idle timeout（SPEC §2：8s）。
 const IDLE_TIMEOUT: Duration = Duration::from_secs(8);
 /// QUIC keep-alive（小于 idle 的一半，维持连接迁移）。
@@ -55,10 +62,13 @@ fn transport_config() -> Arc<TransportConfig> {
         tc.max_idle_timeout(Some(t));
     }
     tc.keep_alive_interval(Some(KEEPALIVE));
+    // 移动数据报只关心最新位置：发送缓冲很小，拥塞时由 quinn 丢弃最旧的帧，
+    // 避免过时轨迹排队（默认 1MiB 在 1kHz 鼠标下可积压数十秒）。
+    tc.datagram_send_buffer_size(MOTION_DATAGRAM_SEND_BUFFER);
     Arc::new(tc)
 }
 
-fn server_config(identity: &Identity) -> Result<ServerConfig> {
+fn server_config(identity: &Identity, alpn: &[&[u8]]) -> Result<ServerConfig> {
     let provider = crypto_provider();
     let verifier = Arc::new(AnyClientCert::new(Arc::clone(&provider)));
     let mut tls = rustls::ServerConfig::builder_with_provider(provider)
@@ -67,14 +77,14 @@ fn server_config(identity: &Identity) -> Result<ServerConfig> {
         .with_client_cert_verifier(verifier)
         .with_single_cert(identity.rustls_cert_chain(), identity.rustls_key())
         .map_err(|e| NetError::Tls(e.to_string()))?;
-    tls.alpn_protocols = vec![ALPN.to_vec()];
+    tls.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
     let qsc = QuicServerConfig::try_from(tls).map_err(|e| NetError::Tls(e.to_string()))?;
     let mut sc = ServerConfig::with_crypto(Arc::new(qsc));
     sc.transport_config(transport_config());
     Ok(sc)
 }
 
-fn client_config(identity: &Identity) -> Result<ClientConfig> {
+fn client_config(identity: &Identity, alpn: &[&[u8]]) -> Result<ClientConfig> {
     let provider = crypto_provider();
     let verifier = Arc::new(AnyServerCert::new(Arc::clone(&provider)));
     let tls = rustls::ClientConfig::builder_with_provider(provider)
@@ -85,7 +95,7 @@ fn client_config(identity: &Identity) -> Result<ClientConfig> {
         .with_client_auth_cert(identity.rustls_cert_chain(), identity.rustls_key())
         .map_err(|e| NetError::Tls(e.to_string()))?;
     let mut tls = tls;
-    tls.alpn_protocols = vec![ALPN.to_vec()];
+    tls.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
     let qcc = QuicClientConfig::try_from(tls).map_err(|e| NetError::Tls(e.to_string()))?;
     let mut cc = ClientConfig::new(Arc::new(qcc));
     cc.transport_config(transport_config());
@@ -108,15 +118,25 @@ impl Endpoint {
     /// 流量标记为 EF，便于路由器 QoS / Wi-Fi WMM 优先调度，缓解网络拥塞时的鼠标卡顿。
     /// macOS/Linux 上即时生效；Windows 的 DSCP 由 qWAVE 在连接后补（T-708）。
     pub fn new(bind: SocketAddr, identity: &Identity) -> Result<Self> {
+        Self::with_alpn(bind, identity, SUPPORTED_ALPN)
+    }
+
+    /// 模拟只支持 v1 的旧版本端点，仅供兼容性测试。
+    #[doc(hidden)]
+    pub fn new_legacy_v1(bind: SocketAddr, identity: &Identity) -> Result<Self> {
+        Self::with_alpn(bind, identity, &[ALPN_V1])
+    }
+
+    fn with_alpn(bind: SocketAddr, identity: &Identity, alpn: &[&[u8]]) -> Result<Self> {
         let socket = DscpUdpSocket::bind(bind, DSCP_EF)?;
         let mut ep = QuinnEndpoint::new_with_abstract_socket(
             EndpointConfig::default(),
-            Some(server_config(identity)?),
+            Some(server_config(identity, alpn)?),
             socket.clone(),
             Arc::new(TokioRuntime),
         )
         .map_err(|e| NetError::Connect(e.to_string()))?;
-        ep.set_default_client_config(client_config(identity)?);
+        ep.set_default_client_config(client_config(identity, alpn)?);
         Ok(Self { ep, socket })
     }
 
@@ -176,6 +196,17 @@ impl Conn {
 
     pub fn remote_addr(&self) -> SocketAddr {
         self.conn.remote_address()
+    }
+
+    /// 两端是否协商了 v2（鼠标移动可走数据报）且连接允许发送数据报。
+    pub fn motion_datagrams(&self) -> bool {
+        let negotiated = self
+            .conn
+            .handshake_data()
+            .and_then(|data| data.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
+            .and_then(|data| data.protocol)
+            .is_some_and(|protocol| protocol == ALPN_V2);
+        negotiated && self.conn.max_datagram_size().is_some()
     }
 
     /// 当前平滑 RTT 估计（毫秒，饱和到 u32），用于连接质量显示（FR-606）。

@@ -145,3 +145,51 @@ async fn 输入流可设发送优先级且消息照常送达() {
     let mut recv = server_conn.accept_msg_stream().await.unwrap();
     assert_eq!(recv.recv().await.unwrap(), Some(message));
 }
+
+async fn pair_with(server: Endpoint, client: Endpoint) -> (ms_net::Conn, ms_net::Conn) {
+    let server_addr = server.local_addr().unwrap();
+    let accept = tokio::spawn(async move {
+        let conn = server.accept().await.unwrap().unwrap();
+        std::mem::forget(server);
+        conn
+    });
+    let client_conn = client.connect(server_addr).await.unwrap();
+    std::mem::forget(client);
+    (client_conn, accept.await.unwrap())
+}
+
+#[tokio::test]
+async fn 新版两端协商移动数据报_数据报可达() {
+    let server = Endpoint::new(loopback(), &Identity::generate().unwrap()).unwrap();
+    let client = Endpoint::new(loopback(), &Identity::generate().unwrap()).unwrap();
+    let (client_conn, server_conn) = pair_with(server, client).await;
+    assert!(client_conn.motion_datagrams() && server_conn.motion_datagrams());
+    let message = Msg::MouseMove(MouseMove {
+        seq: 7,
+        x: 1.0,
+        y: 2.0,
+    });
+    client_conn.send_datagram(&message).unwrap();
+    let received = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        server_conn.recv_datagram(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(received, message);
+}
+
+#[tokio::test]
+async fn 任一端为旧版时回落可靠流且仍能连接() {
+    // 旧版服务端 + 新版客户端
+    let server = Endpoint::new_legacy_v1(loopback(), &Identity::generate().unwrap()).unwrap();
+    let client = Endpoint::new(loopback(), &Identity::generate().unwrap()).unwrap();
+    let (client_conn, server_conn) = pair_with(server, client).await;
+    assert!(!client_conn.motion_datagrams() && !server_conn.motion_datagrams());
+    // 新版服务端 + 旧版客户端
+    let server = Endpoint::new(loopback(), &Identity::generate().unwrap()).unwrap();
+    let client = Endpoint::new_legacy_v1(loopback(), &Identity::generate().unwrap()).unwrap();
+    let (client_conn, server_conn) = pair_with(server, client).await;
+    assert!(!client_conn.motion_datagrams() && !server_conn.motion_datagrams());
+}

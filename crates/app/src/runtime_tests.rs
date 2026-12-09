@@ -201,16 +201,24 @@ struct Session {
 }
 
 impl Session {
+    /// 对端为旧版（ALPN v1）：全部输入走可靠流、每轮序号从 1 开始。
     async fn start() -> Self {
+        Self::start_with(false).await
+    }
+
+    /// `datagrams`：对端为新版，协商移动数据报（序号跨轮次连续）。
+    async fn start_with(datagrams: bool) -> Self {
         let own_ep = Endpoint::new(
             "127.0.0.1:0".parse().unwrap(),
             &Identity::generate().unwrap(),
         )
         .unwrap();
-        let peer_ep = Endpoint::new(
-            "127.0.0.1:0".parse().unwrap(),
-            &Identity::generate().unwrap(),
-        )
+        let peer_identity = Identity::generate().unwrap();
+        let peer_ep = if datagrams {
+            Endpoint::new("127.0.0.1:0".parse().unwrap(), &peer_identity)
+        } else {
+            Endpoint::new_legacy_v1("127.0.0.1:0".parse().unwrap(), &peer_identity)
+        }
         .unwrap();
         let (own, peer) = tokio::join!(
             own_ep.connect(peer_ep.local_addr().unwrap()),
@@ -491,6 +499,78 @@ async fn 会话_移动洪流保持点击落点且不穿越离开与重入边界(
             .count(),
         2,
         "每次入屏保持显式定位"
+    );
+    session.running.store(false, Ordering::Release);
+    session.finish(None).await;
+}
+
+#[tokio::test]
+async fn 会话_新版对端移动走数据报_点击落点正确且迟到旧帧被丢弃() {
+    let session = Session::start_with(true).await;
+    assert!(session.own.motion_datagrams() && session.peer.motion_datagrams());
+    let enter = Msg::EnterScreen(ms_proto::EnterScreen {
+        entry_edge: Edge::Left,
+        ratio: 0.5,
+    });
+    session.commands.send(enter.clone()).unwrap();
+    until(|| session.status.control_state() == ms_core::control::ControlState::Controlled).await;
+    let datagram = |seq: u32, x: f32, y: f32| {
+        session
+            .peer
+            .send_datagram(&Msg::MouseMove(ms_proto::MouseMove { seq, x, y }))
+            .unwrap();
+    };
+    for seq in 1..=40 {
+        datagram(seq, seq as f32, 40.0);
+    }
+    until(|| session.state.pointer.lock().unwrap().last() == Some(&PointerCall::Move(40.0, 40.0)))
+        .await;
+    // 点击经可靠流到达：注入前先移到影子位置。
+    for down in [true, false] {
+        session
+            .commands
+            .send(Msg::MouseButton(ms_proto::MouseButton {
+                btn: 0,
+                down,
+                shadow: (55.0, 41.0),
+            }))
+            .unwrap();
+    }
+    session
+        .commands
+        .send(Msg::LeaveScreen(ms_proto::LeaveScreen {}))
+        .unwrap();
+    session.commands.send(enter).unwrap();
+    // 等第二次入屏定位真正执行（数据报可能先于可靠流上的 EnterScreen 到达而被忽略）。
+    until(|| {
+        session
+            .state
+            .pointer
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|call| matches!(call, PointerCall::Warp(..)))
+            .count()
+            == 2
+    })
+    .await;
+    // 新一轮序号延续（41 起）；随后迟到的上一轮旧帧必须丢弃。
+    datagram(41, 300.0, 300.0);
+    until(|| {
+        session.state.pointer.lock().unwrap().last() == Some(&PointerCall::Move(300.0, 300.0))
+    })
+    .await;
+    datagram(39, 700.0, 40.0);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let calls = session.state.pointer.lock().unwrap().clone();
+    let down = calls
+        .iter()
+        .position(|call| *call == PointerCall::Button(true))
+        .unwrap();
+    assert_eq!(calls[down - 1], PointerCall::Move(55.0, 41.0));
+    assert!(
+        !calls.contains(&PointerCall::Move(700.0, 40.0)),
+        "迟到的上一轮数据报不得把光标拉回"
     );
     session.running.store(false, Ordering::Release);
     session.finish(None).await;

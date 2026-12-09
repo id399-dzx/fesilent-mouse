@@ -1023,6 +1023,100 @@ impl Drop for SessionChecker {
     }
 }
 
+/// 数据报移动静止多久后经可靠流补发最后位置，保证最终落点不因丢包偏差。
+const MOTION_SETTLE: std::time::Duration = std::time::Duration::from_millis(40);
+
+async fn sleep_until_opt(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// 环形序号比较（与核心序号门一致）：`a` 是否比 `b` 新。
+fn seq_newer(a: u32, b: u32) -> bool {
+    a != b && a.wrapping_sub(b) < 0x8000_0000
+}
+
+/// 键鼠发送端：可靠流为主；两端协商后，未按住按键的悬停移动改走数据报。
+struct InputSender {
+    stream: MsgSendStream,
+    conn: Conn,
+    datagrams: bool,
+    /// 本端发出且尚未抬起的鼠标按键位图：拖动期间移动保持可靠有序。
+    buttons: u8,
+    /// 只经数据报发出、尚未经可靠流兜底的最后一帧移动。
+    unsettled: Option<Msg>,
+    settle_at: Option<tokio::time::Instant>,
+}
+
+/// 发送路由：数据报还是可靠流。纯函数便于测试。
+fn motion_via_datagram(datagrams: bool, buttons: u8, msg: &Msg) -> bool {
+    datagrams && buttons == 0 && matches!(msg, Msg::MouseMove(_))
+}
+
+fn track_buttons(buttons: u8, msg: &Msg) -> u8 {
+    match msg {
+        Msg::MouseButton(button) => {
+            let bit = 1u8 << button.btn.min(7);
+            if button.down {
+                buttons | bit
+            } else {
+                buttons & !bit
+            }
+        }
+        Msg::ReleaseAll(_) | Msg::LeaveScreen(_) | Msg::Suspend(_) => 0,
+        _ => buttons,
+    }
+}
+
+impl InputSender {
+    fn new(stream: MsgSendStream, conn: Conn, datagrams: bool) -> Self {
+        Self {
+            stream,
+            conn,
+            datagrams,
+            buttons: 0,
+            unsettled: None,
+            settle_at: None,
+        }
+    }
+
+    async fn send(&mut self, msg: &Msg, stats: &mut InputPerformance) -> Result<(), String> {
+        if motion_via_datagram(self.datagrams, self.buttons, msg) {
+            match self.conn.send_datagram(msg) {
+                Ok(()) => {
+                    self.unsettled = Some(msg.clone());
+                    self.settle_at = Some(tokio::time::Instant::now() + MOTION_SETTLE);
+                    return Ok(());
+                }
+                Err(error) => {
+                    tracing::debug!(target: "mouseshare::app", %error, "移动数据报发送失败，本帧改走可靠流");
+                }
+            }
+        }
+        if matches!(msg, Msg::MouseMove(_)) {
+            // 可靠流上的更新移动已覆盖数据报兜底帧。
+            self.unsettled = None;
+            self.settle_at = None;
+        } else {
+            // 点击/按键/切屏前先确保对端光标已到最后位置（对端按序号去重）。
+            self.settle(stats).await?;
+        }
+        self.buttons = track_buttons(self.buttons, msg);
+        send_measured(&mut self.stream, msg, stats).await
+    }
+
+    /// 经可靠流补发最后一帧数据报移动（若有）。
+    async fn settle(&mut self, stats: &mut InputPerformance) -> Result<(), String> {
+        self.settle_at = None;
+        match self.unsettled.take() {
+            Some(last) => send_measured(&mut self.stream, &last, stats).await,
+            None => Ok(()),
+        }
+    }
+}
+
 /// 捕获队列满时丢弃该事件是否必须重建会话：按键/点击丢失会卡键或卡按钮，
 /// 移动与滚轮只损失少量位移。
 fn drop_breaks_session(ev: &InputEvent) -> bool {
@@ -1167,6 +1261,13 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
     live.apply(&mut engine);
     engine.set_collision_priority(collision_priority);
     engine.set_motion_scale(ms_core::engine::cross_scale(own_scale, peer_scale));
+    // 两端均为新版（ALPN v2）时，悬停移动走不可靠数据报：Wi-Fi 丢包只丢中间轨迹点，
+    // 不再因可靠流重传阻塞后续移动；拖动与其他消息仍走可靠流。
+    let motion_datagrams = conn.motion_datagrams();
+    engine.set_datagram_motion(motion_datagrams);
+    let mut datagrams_open = motion_datagrams;
+    let mut sender = InputSender::new(send_stream, conn.clone(), motion_datagrams);
+    tracing::info!(target: "mouseshare::app", motion_datagrams, "鼠标移动通道");
     tracing::info!(
         target: "mouseshare::app",
         own_scale, peer_scale, motion_scale = engine.motion_scale(),
@@ -1281,13 +1382,47 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
 
     let session_result: Result<(), String> = async {
     while running.load(Ordering::Acquire) {
+        let settle_at = sender.settle_at;
         tokio::select! {
+            _ = sleep_until_opt(settle_at) => {
+                sender.settle(&mut input_stats).await?;
+            }
+            r = conn.recv_datagram(), if datagrams_open => {
+                match r {
+                    Ok(Msg::MouseMove(first)) => {
+                        // 只注入已到达移动中的最新一帧，丢弃排队的过时轨迹点。
+                        let mut latest = first;
+                        let mut drained = 0u64;
+                        while drained < MAX_SEND_COALESCE as u64 {
+                            match tokio::time::timeout(std::time::Duration::ZERO, conn.recv_datagram()).await {
+                                Ok(Ok(Msg::MouseMove(next))) => {
+                                    if seq_newer(next.seq, latest.seq) {
+                                        latest = next;
+                                    }
+                                    drained += 1;
+                                }
+                                Ok(Ok(_)) => drained += 1,
+                                _ => break,
+                            }
+                        }
+                        input_stats.merged = input_stats.merged.saturating_add(drained);
+                        input_stats.received_moves = input_stats.received_moves.saturating_add(drained + 1);
+                        let out = engine.feed_peer(Msg::MouseMove(latest));
+                        apply(out, &mut capture, &mut inject, &mut sender, &mut key_stats, &mut input_stats).await?;
+                    }
+                    Ok(other) => {
+                        tracing::debug!(target: "mouseshare::app", ?other, "忽略非移动数据报");
+                    }
+                    // 连接关闭时数据报读取失败；断连由 wait_closed 分支统一处理。
+                    Err(_) => datagrams_open = false,
+                }
+            }
             _ = control_poll.tick() => {
                 if !running.load(Ordering::Acquire) { break; }
                 capture.check_health().map_err(|e| format!("捕获已停止（TapDisabledLoop/HookLost）：{e}"))?;
                 if let Some(locked) = status.take_lock_request() {
                     let out = engine.set_local_lock(locked);
-                    apply(out, &mut capture, &mut inject, &mut send_stream, &mut key_stats, &mut input_stats).await?;
+                    apply(out, &mut capture, &mut inject, &mut sender, &mut key_stats, &mut input_stats).await?;
                     status.set_local_locked(engine.local_locked());
                     status.set_control_state(engine.state());
                 }
@@ -1306,7 +1441,7 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
                 }
                 #[cfg(target_os = "macos")]
                 if power_state.load(Ordering::Acquire) != 0 {
-                    let _ = tokio::time::timeout(std::time::Duration::from_millis(100), send_stream.send(&Msg::from(ms_proto::Suspend {}))).await;
+                    let _ = tokio::time::timeout(std::time::Duration::from_millis(100), sender.stream.send(&Msg::from(ms_proto::Suspend {}))).await;
                     tracing::info!(target: "mouseshare::app", reason = ?DisconnectReason::PeerSuspend, "本机睡眠或唤醒，释放输入并重建会话");
                     break;
                 }
@@ -1322,7 +1457,7 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
                     return Err("对端未响应心跳，已释放输入并准备重连。".into());
                 }
                 seq = seq.wrapping_add(1);
-                send_measured(&mut send_stream, &Msg::from(Ping { seq, t0: 0 }), &mut input_stats).await?;
+                sender.send(&Msg::from(Ping { seq, t0: 0 }), &mut input_stats).await?;
                 screen_tick += 1;
                 if screen_tick.is_multiple_of(5) { input_stats.report(); }
                 status.set_rtt_ms(conn.rtt_ms());
@@ -1332,7 +1467,7 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
                     // 布局/主控角色变化先安全返回，再热应用，避免旧影子坐标继续注入。
                     if cur.side != live.side || cur.display_offset != live.display_offset || cur.no_takeover != live.no_takeover {
                         let out = engine.set_local_lock(true);
-                        apply(out, &mut capture, &mut inject, &mut send_stream, &mut key_stats, &mut input_stats).await?;
+                        apply(out, &mut capture, &mut inject, &mut sender, &mut key_stats, &mut input_stats).await?;
                         engine.set_local_lock(status.local_locked());
                     }
                     cur.apply(&mut engine);
@@ -1386,13 +1521,13 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
                             input_stats.send_coalesced = input_stats.send_coalesced.saturating_add(dropped);
                         }
                         Coalesced::Boundary(earlier) => {
-                            apply(earlier, &mut capture, &mut inject, &mut send_stream, &mut key_stats, &mut input_stats).await?;
+                            apply(earlier, &mut capture, &mut inject, &mut sender, &mut key_stats, &mut input_stats).await?;
                             break;
                         }
                     }
                 }
                 let now = engine.state();
-                apply(out, &mut capture, &mut inject, &mut send_stream, &mut key_stats, &mut input_stats).await?;
+                apply(out, &mut capture, &mut inject, &mut sender, &mut key_stats, &mut input_stats).await?;
                 status.set_local_locked(engine.local_locked());
                 if prev != now {
                     status.set_control_state(now);
@@ -1409,7 +1544,7 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
                 }));
                 match r {
                     Ok(Some(Msg::Ping(p))) => {
-                        send_measured(&mut send_stream, &Msg::from(Pong { seq: p.seq, t0: p.t0 }), &mut input_stats).await?;
+                        sender.send(&Msg::from(Pong { seq: p.seq, t0: p.t0 }), &mut input_stats).await?;
                     }
                     Ok(Some(Msg::Pong(_))) => heartbeat.on_pong(),
                     Ok(Some(Msg::Suspend(_))) => {
@@ -1424,7 +1559,7 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
                         let prev = engine.state();
                         let out = engine.feed_peer(msg);
                         let now = engine.state();
-                        apply(out, &mut capture, &mut inject, &mut send_stream, &mut key_stats, &mut input_stats).await?;
+                        apply(out, &mut capture, &mut inject, &mut sender, &mut key_stats, &mut input_stats).await?;
                 status.set_local_locked(engine.local_locked());
                         if prev != now {
                             status.set_control_state(now);
@@ -1488,7 +1623,7 @@ async fn apply(
     out: EngineOut,
     capture: &mut Box<dyn InputCapture>,
     inject: &mut Box<dyn InputInject>,
-    send_stream: &mut MsgSendStream,
+    sender: &mut InputSender,
     key_stats: &mut KeyLinkStats,
     input_stats: &mut InputPerformance,
 ) -> Result<(), String> {
@@ -1499,7 +1634,7 @@ async fn apply(
     }
     key_stats.inj += result?;
     for msg in out.to_peer {
-        send_measured(send_stream, &msg, input_stats).await?;
+        sender.send(&msg, input_stats).await?;
         if matches!(msg, Msg::KeyEvent(_)) {
             key_stats.fwd += 1;
         }
@@ -1539,6 +1674,44 @@ mod tests {
             dy: 1.0,
             precise: false,
         }));
+    }
+
+    #[test]
+    fn 移动路由_仅悬停移动走数据报_拖动与其他消息走可靠流() {
+        let mv = Msg::MouseMove(ms_proto::MouseMove {
+            seq: 1,
+            x: 0.0,
+            y: 0.0,
+        });
+        let down = Msg::MouseButton(ms_proto::MouseButton {
+            btn: 0,
+            down: true,
+            shadow: (0.0, 0.0),
+        });
+        let up = Msg::MouseButton(ms_proto::MouseButton {
+            btn: 0,
+            down: false,
+            shadow: (0.0, 0.0),
+        });
+        assert!(motion_via_datagram(true, 0, &mv));
+        assert!(!motion_via_datagram(false, 0, &mv), "旧版对端只走可靠流");
+        assert!(!motion_via_datagram(true, 0, &down));
+        let held = track_buttons(0, &down);
+        assert_ne!(held, 0);
+        assert!(
+            !motion_via_datagram(true, held, &mv),
+            "拖动期间保持有序可靠"
+        );
+        assert_eq!(track_buttons(held, &up), 0);
+        assert_eq!(
+            track_buttons(held, &Msg::ReleaseAll(ms_proto::ReleaseAll {})),
+            0
+        );
+        assert_eq!(
+            track_buttons(held, &Msg::LeaveScreen(ms_proto::LeaveScreen {})),
+            0
+        );
+        assert!(seq_newer(2, 1) && !seq_newer(1, 2) && seq_newer(0, u32::MAX));
     }
 
     fn motion_out(seq: u32) -> EngineOut {
