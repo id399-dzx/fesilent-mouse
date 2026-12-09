@@ -498,9 +498,11 @@ void main() {
     float shadowAmt = clamp((sh1 + sh2) * shDir * shOutside, 0.0, 0.82) * borderFade * uAlpha;
     float keep = pow(clamp(1.0 - shadowAmt, 0.0, 1.0), 0.45454545);
 
+    // 预乘 alpha 输出：玻璃体不透明，画布其余部分保留底图原有透明度，
+    // 使窗口下方的系统原生材质在玻璃周围照常透出（不再留下不透明方框）。
     vec3 shadowedBase = base.rgb * keep;
     vec3 finalRgb = mix(shadowedBase, clamp(glass, vec3(0.0), vec3(1.0)), mask);
-    outColor = vec4(finalRgb, 1.0);
+    outColor = vec4(finalRgb, mix(base.a, 1.0, mask));
 }
 "#;
 
@@ -936,6 +938,8 @@ fn paint_lens_gl(
         gl.uniform_1_f32(pipe.u.alpha.as_ref(), params.alpha.clamp(0.0, 1.0));
         gl.uniform_1_i32(pipe.u.back.as_ref(), 0);
 
+        // 着色器已把底图合成进输出（预乘），覆盖写入即可；egui 在回调后会重设混合状态。
+        gl.disable(glow::BLEND);
         gl.bind_vertex_array(Some(pipe.vao));
         gl.draw_arrays(glow::TRIANGLES, 0, 6);
         gl.bind_vertex_array(None);

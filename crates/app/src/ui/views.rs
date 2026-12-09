@@ -47,7 +47,8 @@ impl Section {
     }
 }
 
-pub(super) fn install_theme(ctx: &egui::Context) {
+pub(super) fn install_theme(ctx: &egui::Context, native_material: bool) {
+    theme::set_native_material(native_material);
     theme::install(ctx);
 }
 

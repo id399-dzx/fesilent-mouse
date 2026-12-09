@@ -28,11 +28,30 @@ pub(super) const GREEN: Color32 = Color32::from_rgb(22, 163, 74);
 pub(super) const ERROR: Color32 = Color32::from_rgb(220, 38, 38);
 pub(super) const AMBER: Color32 = Color32::from_rgb(217, 119, 6);
 
+/// 窗口背后是否已铺系统原生毛玻璃（macOS `NSVisualEffectView`）。开启后应用背景
+/// 只画一层半透明浅色薄雾，让材质与桌面色彩透出；关闭时保持原不透明底色。
+static NATIVE_MATERIAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(super) fn set_native_material(enabled: bool) {
+    NATIVE_MATERIAL.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(super) fn native_material() -> bool {
+    NATIVE_MATERIAL.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// 原生材质上的浅色薄雾：保证文字对比度，同时保留材质的通透感。
+const MATERIAL_HAZE: Color32 = rgba(245, 247, 252, 118);
+
 pub(super) fn install(ctx: &egui::Context) {
     let mut style = (*ctx.style()).clone();
     style.visuals = egui::Visuals::light();
     style.visuals.override_text_color = Some(INK);
-    style.visuals.panel_fill = BACKGROUND;
+    style.visuals.panel_fill = if native_material() {
+        Color32::TRANSPARENT
+    } else {
+        BACKGROUND
+    };
     style.visuals.window_fill = Color32::WHITE;
     style.visuals.faint_bg_color = SURFACE_SUBTLE;
     style.visuals.extreme_bg_color = Color32::WHITE;
@@ -290,7 +309,8 @@ pub(super) fn paint_window_backdrop(ctx: &egui::Context) {
         return;
     }
     let painter = ctx.layer_painter(egui::LayerId::background());
-    painter.rect_filled(screen, 0.0, BACKGROUND);
+    let native = native_material();
+    painter.rect_filled(screen, 0.0, if native { MATERIAL_HAZE } else { BACKGROUND });
 
     let draw_orb = |center: Pos2, max_r: f32, rgb: [u8; 3], peak_alpha: f32| {
         let rings = 10;
@@ -308,26 +328,29 @@ pub(super) fn paint_window_backdrop(ctx: &egui::Context) {
         }
     };
 
-    let w = screen.width();
-    let h = screen.height();
-    draw_orb(
-        screen.min + Vec2::new(w * 0.16, h * 0.14),
-        w.max(h) * 0.44,
-        [99, 102, 241],
-        20.0,
-    );
-    draw_orb(
-        screen.min + Vec2::new(w * 0.84, h * 0.18),
-        w.max(h) * 0.40,
-        [56, 189, 248],
-        18.0,
-    );
-    draw_orb(
-        screen.min + Vec2::new(w * 0.62, h * 0.86),
-        w.max(h) * 0.42,
-        [168, 85, 247],
-        13.0,
-    );
+    // 原生材质已带来桌面透色，不再叠加自绘光晕。
+    if !native {
+        let w = screen.width();
+        let h = screen.height();
+        draw_orb(
+            screen.min + Vec2::new(w * 0.16, h * 0.14),
+            w.max(h) * 0.44,
+            [99, 102, 241],
+            20.0,
+        );
+        draw_orb(
+            screen.min + Vec2::new(w * 0.84, h * 0.18),
+            w.max(h) * 0.40,
+            [56, 189, 248],
+            18.0,
+        );
+        draw_orb(
+            screen.min + Vec2::new(w * 0.62, h * 0.86),
+            w.max(h) * 0.42,
+            [168, 85, 247],
+            13.0,
+        );
+    }
 
     // 细腻建筑感微点阵（间距 26pt），让滑动透镜经过时产生肉眼可见的光学放大与边缘折射弯曲
     let step = 26.0;

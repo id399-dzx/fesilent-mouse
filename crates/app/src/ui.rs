@@ -9,6 +9,8 @@
 //! 启动注入系统 CJK 字体（mac PingFang / Windows 雅黑），否则中文显示为豆腐块。
 
 use std::num::NonZeroU32;
+
+use glutin::config::GlConfig as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -82,6 +84,27 @@ struct GlutinWindowContext {
     gl_context: glutin::context::PossiblyCurrentContext,
     gl_display: glutin::display::Display,
     gl_surface: glutin::surface::Surface<glutin::surface::WindowSurface>,
+    /// 窗口背后已铺系统原生材质：清屏为全透明。
+    native_material: bool,
+}
+
+/// 在 macOS 窗口内容之下铺系统原生毛玻璃；其他平台或失败时返回 false。
+fn install_native_material(window: &Window) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        use winit::raw_window_handle::RawWindowHandle;
+        if let Ok(handle) = window.window_handle()
+            && let RawWindowHandle::AppKit(appkit) = handle.as_raw()
+        {
+            return ms_platform_macos::window::install_window_material(appkit.ns_view.as_ptr());
+        }
+        false
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = window;
+        false
+    }
 }
 
 impl GlutinWindowContext {
@@ -98,6 +121,11 @@ impl GlutinWindowContext {
             .with_title("Fesilent Mouse")
             .with_window_icon(load_window_icon())
             .with_visible(false);
+        // macOS：透明窗口 + 透明 GL 表面，内容之下再铺系统原生毛玻璃。
+        let want_material = cfg!(target_os = "macos");
+        if want_material {
+            win_attrs = win_attrs.with_transparent(true);
+        }
         // 自测用：MS_UI_POS="x,y" 指定窗口位置（避开遮挡好截图）；发布无此 env 不生效
         if let Some(p) = std::env::var_os("MS_UI_POS").and_then(|s| s.into_string().ok()) {
             let mut it = p.split(',').filter_map(|x| x.trim().parse::<f64>().ok());
@@ -110,7 +138,8 @@ impl GlutinWindowContext {
             .prefer_hardware_accelerated(None)
             .with_depth_size(0)
             .with_stencil_size(0)
-            .with_transparency(false);
+            .with_alpha_size(if want_material { 8 } else { 0 })
+            .with_transparency(want_material);
 
         let (mut window, gl_config) = glutin_winit::DisplayBuilder::new()
             .with_preference(glutin_winit::ApiPreference::FallbackEgl)
@@ -118,7 +147,14 @@ impl GlutinWindowContext {
             .build(event_loop, template, |mut it| {
                 // glutin 保证候选迭代器非空；无候选时 build 本身已返回错误。
                 #[allow(clippy::expect_used)]
-                it.next().expect("无可用 GL 配置")
+                let first = it.next().expect("无可用 GL 配置");
+                // 需要原生材质时优先选支持透明的配置；没有则用第一个（保持不透明）。
+                if want_material && first.supports_transparency() != Some(true) {
+                    it.find(|config| config.supports_transparency() == Some(true))
+                        .unwrap_or(first)
+                } else {
+                    first
+                }
             })
             .map_err(|e| format!("创建 GL 配置失败：{e}"))?;
 
@@ -174,11 +210,18 @@ impl GlutinWindowContext {
             glutin::surface::SwapInterval::Wait(NonZeroU32::MIN),
         );
 
+        let native_material = want_material
+            && gl_config.supports_transparency() == Some(true)
+            && install_native_material(&window);
+        if want_material && !native_material {
+            tracing::info!(target: "mouseshare::ui", "原生材质不可用，使用不透明背景");
+        }
         Ok(Self {
             window,
             gl_context,
             gl_display,
             gl_surface,
+            native_material,
         })
     }
 
@@ -1028,7 +1071,11 @@ impl App {
             use egui_glow::glow::HasContext as _;
             // SAFETY: gl 由 resumed 初始化，当前上下文有效
             unsafe {
-                gl.clear_color(0.961, 0.965, 0.973, 1.0);
+                if gl_window.native_material {
+                    gl.clear_color(0.0, 0.0, 0.0, 0.0);
+                } else {
+                    gl.clear_color(0.961, 0.965, 0.973, 1.0);
+                }
                 gl.clear(egui_glow::glow::COLOR_BUFFER_BIT);
             }
         }
@@ -1081,7 +1128,7 @@ impl App {
         let gl = Arc::new(gl);
         let egui_glow = egui_glow::EguiGlow::new(event_loop, gl.clone(), None, None, true);
         install_cjk_font(&egui_glow.egui_ctx);
-        views::install_theme(&egui_glow.egui_ctx);
+        views::install_theme(&egui_glow.egui_ctx, gl_window.native_material);
 
         // egui 请求重绘 → 经 proxy 转成 UserEvent::Repaint
         let proxy = self.proxy.clone();
