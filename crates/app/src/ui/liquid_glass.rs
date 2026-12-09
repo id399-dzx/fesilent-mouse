@@ -13,9 +13,7 @@ use std::ops::RangeInclusive;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use egui::{
-    Align2, Color32, CursorIcon, FontId, Id, Pos2, Rect, Response, Sense, Stroke, Ui, Vec2,
-};
+use egui::{Align2, Color32, CursorIcon, FontId, Id, Pos2, Rect, Response, Sense, Ui, Vec2};
 use egui_glow::glow::{self, HasContext as _};
 
 /// 一维二阶阻尼弹簧状态 (`omega` = 自然角频率, `zeta` = 阻尼比；`1.0` 为临界阻尼)。
@@ -76,10 +74,6 @@ pub(super) const HOVER_X_OMEGA: f32 = 17.0;
 pub(super) const HOVER_X_ZETA: f32 = 0.42;
 pub(super) const HOVER_Y_OMEGA: f32 = 12.0;
 pub(super) const HOVER_Y_ZETA: f32 = 0.34;
-pub(super) const DROPLET_OUT_OMEGA: f32 = 6.5;
-pub(super) const DROPLET_OUT_ZETA: f32 = 0.72;
-pub(super) const DROPLET_IN_OMEGA: f32 = 13.5;
-pub(super) const DROPLET_IN_ZETA: f32 = 0.70;
 
 /// 橡皮筋阻尼映射：短距离近似 1:1 跟随，长距离渐近 `limit` 永不越界。
 pub(super) fn rubber_band(offset: f32, limit: f32, resistance: f32) -> f32 {
@@ -959,10 +953,8 @@ struct ButtonSim {
     pull_x: Spring,
     pull_y: Spring,
     glow: Spring,
-    droplet_sep: Spring,
     press_origin: Option<Pos2>,
     light_offset: Vec2,
-    initialized: bool,
 }
 
 impl Default for ButtonSim {
@@ -974,10 +966,8 @@ impl Default for ButtonSim {
             pull_x: Spring::new(0.0),
             pull_y: Spring::new(0.0),
             glow: Spring::new(0.0),
-            droplet_sep: Spring::new(1.0),
             press_origin: None,
             light_offset: Vec2::ZERO,
-            initialized: false,
         }
     }
 }
@@ -1008,17 +998,19 @@ struct RegisteredButton {
 /// 液态玻璃按钮材质类别。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum GlassButtonStyle {
-    /// 深色靛青宝石着色玻璃（主操作按钮）。
+    /// 深邃黑曜晶玻（常规主操作按钮，去灰雾保高光）。
     Primary,
-    /// 带右侧液态分离水滴的主操作按钮（连接控制主角按钮，`merged = true` 时水滴融回主体）。
-    ActionDroplet { merged: bool },
-    /// 清澈透明折射玻璃（次级操作按钮）。
+    /// 翠绿液态玻璃（用于连接设备 / 重新连接 / 等待接入等正向启动操作）。
+    Success,
+    /// 绯红液态玻璃（用于暂停连接 / 取消连接等中止操作）。
+    DangerSolid,
+    /// 冰晶白玻（次级操作按钮）。
     Clear,
-    /// 紧凑清澈折射胶囊（卡片右上角与列表内操作）。
+    /// 紧凑冰晶白玻胶囊（卡片右上角与列表内操作）。
     CompactClear,
-    /// 绯红着色玻璃（危险/移除操作）。
+    /// 柔红半透玻璃（轻量危险操作，如移除配对、忘记全部设备）。
     Danger,
-    /// 靛紫文字清澈外链胶囊。
+    /// 靛紫文字冰晶外链胶囊。
     Link,
 }
 
@@ -1184,7 +1176,7 @@ impl LiquidGlassEngine {
         optics.refraction = 30.0;
         optics.rest_refraction = 7.0;
 
-        let frost_at_rest = if dark_tinted_at_rest { 0.88 } else { 0.90 };
+        let frost_at_rest = if dark_tinted_at_rest { 0.955 } else { 0.945 };
         let morphed = compute_morphed_optics(
             swell_spring.x,
             rest_size,
@@ -1194,9 +1186,9 @@ impl LiquidGlassEngine {
             unit_pt,
         );
         let (frost_center, frost_edge) = if dark_tinted_at_rest {
-            ([0.14, 0.15, 0.22], [0.22, 0.24, 0.36])
+            ([0.055, 0.065, 0.10], [0.13, 0.15, 0.23])
         } else {
-            ([1.0, 1.0, 1.0], [0.92, 0.93, 0.96])
+            ([1.0, 1.0, 1.0], [0.96, 0.975, 0.998])
         };
 
         let pad = Vec2::new(16.0, 18.0);
@@ -1216,16 +1208,16 @@ impl LiquidGlassEngine {
             frost: morphed.frost,
             frost_center,
             frost_edge,
-            surface_rgb: [0.91, 0.92, 0.95],
+            surface_rgb: [0.96, 0.97, 0.99],
             rim: if dark_tinted_at_rest {
-                morphed.rim.max(0.45)
+                morphed.rim.max(0.56)
             } else {
-                morphed.rim.max(0.32)
+                morphed.rim.max(0.30)
             },
             caustic: morphed.caustic,
-            inner: morphed.inner,
-            top_refl: morphed.top_refl,
-            shadow_opacity: morphed.shadow_op.max(0.08),
+            inner: morphed.inner * 0.65,
+            top_refl: morphed.top_refl * 0.55,
+            shadow_opacity: morphed.shadow_op.max(0.065),
             shadow_soft_pt: morphed.shadow_soft_pt,
             shadow_off_pt: morphed.shadow_off_pt,
             stretch: Vec2::splat(1.0),
@@ -1243,8 +1235,8 @@ impl LiquidGlassEngine {
         (self.make_lens_shape(canvas_rect, params), travel)
     }
 
-    /// 液态玻璃按钮 (`GlassButton` / `GlassActionButton`)：
-    /// 悬停水滴异相微颤、按压点光源、橡皮筋指针拖拽 (`PULL`)、水滴融合 (`ActionDroplet`) 与相邻按钮液态粘连 (`COHESION`)。
+    /// 液态玻璃按钮 (`GlassButton`)：
+    /// 悬停水滴异相微颤、按压点光源、橡皮筋指针拖拽 (`PULL`) 与相邻按钮液态粘连 (`COHESION`)。
     #[allow(clippy::too_many_arguments)]
     pub fn button(
         &mut self,
@@ -1262,17 +1254,17 @@ impl LiquidGlassEngine {
             GlassButtonStyle::CompactClear | GlassButtonStyle::Danger | GlassButtonStyle::Link => {
                 Vec2::new(13.0, 5.0)
             }
-            GlassButtonStyle::Primary | GlassButtonStyle::Clear => Vec2::new(16.0, 8.0),
-            GlassButtonStyle::ActionDroplet { .. } => Vec2::new(18.0, 8.0),
+            GlassButtonStyle::Clear => Vec2::new(16.0, 8.0),
+            GlassButtonStyle::Primary
+            | GlassButtonStyle::Success
+            | GlassButtonStyle::DangerSolid => Vec2::new(18.0, 8.0),
         };
         let galley = ui
             .painter()
             .layout_no_wrap(label.to_owned(), font.clone(), text_color);
 
-        let has_droplet = matches!(style, GlassButtonStyle::ActionDroplet { .. });
-        let droplet_extra_w = if has_droplet { 24.0 } else { 0.0 };
         let desired = Vec2::new(
-            (galley.size().x + pad.x * 2.0 + droplet_extra_w).max(min_size.x),
+            (galley.size().x + pad.x * 2.0).max(min_size.x),
             (galley.size().y + pad.y * 2.0).max(min_size.y),
         );
         let sense = if enabled {
@@ -1298,23 +1290,8 @@ impl LiquidGlassEngine {
         let hovered = enabled && (response.hovered() || response.has_focus());
         let held = enabled && (response.is_pointer_button_down_on() || response.dragged());
 
-        let droplet_apart_target = match style {
-            GlassButtonStyle::ActionDroplet { merged } => {
-                if merged || held {
-                    0.0
-                } else {
-                    1.0
-                }
-            }
-            _ => 0.0,
-        };
-
-        let (scale_x, scale_y, pull_vec, stretch_vec, press_val, glow_val, light_off, sep_val) = {
+        let (scale_x, scale_y, pull_vec, stretch_vec, press_val, glow_val, light_off) = {
             let sim = self.buttons.entry(id).or_default();
-            if !sim.initialized {
-                sim.droplet_sep.snap(droplet_apart_target);
-                sim.initialized = true;
-            }
             if held {
                 if sim.press_origin.is_none() {
                     sim.press_origin = pointer_pos.or(Some(rect.center()));
@@ -1348,7 +1325,6 @@ impl LiquidGlassEngine {
                 sim.pull_x.snap(0.0);
                 sim.pull_y.snap(0.0);
                 sim.glow.snap(press_target);
-                sim.droplet_sep.snap(droplet_apart_target);
             } else {
                 moving |= sim
                     .hover_x
@@ -1361,14 +1337,6 @@ impl LiquidGlassEngine {
                 moving |= sim.pull_x.step(pull_target.x, p_omega, p_zeta, dt);
                 moving |= sim.pull_y.step(pull_target.y, p_omega, p_zeta, dt);
                 moving |= sim.glow.step(press_target, 18.0, 0.85, dt);
-                let (d_omega, d_zeta) = if droplet_apart_target < 0.5 {
-                    (DROPLET_IN_OMEGA, DROPLET_IN_ZETA)
-                } else {
-                    (DROPLET_OUT_OMEGA, DROPLET_OUT_ZETA)
-                };
-                moving |= sim
-                    .droplet_sep
-                    .step(droplet_apart_target, d_omega, d_zeta, dt);
             }
             if moving {
                 self.frame_animating = true;
@@ -1391,7 +1359,6 @@ impl LiquidGlassEngine {
                 sim.press.x,
                 saturate(sim.glow.x),
                 sim.light_offset,
-                sim.droplet_sep.x.clamp(0.0, 1.15),
             )
         };
 
@@ -1412,108 +1379,108 @@ impl LiquidGlassEngine {
             let mut near_count = 0usize;
             let mut near_boxes = [[0.0f32; 4]; 2];
             let mut near_shapes = [[0.0f32; 2]; 2];
-            if !has_droplet {
-                let reach = (rect.height() * 0.22).clamp(3.0, 7.5);
-                for other in &self.prev_buttons {
-                    if other.id == id || near_count >= 2 {
-                        continue;
-                    }
-                    let gap_x = (other.rect.center().x - center.x).abs()
-                        - (other.rect.width() + active_rect.width()) * 0.5;
-                    let gap_y = (other.rect.center().y - center.y).abs()
-                        - (other.rect.height() + active_rect.height()) * 0.5;
-                    let gap = gap_x.max(gap_y);
-                    if gap < reach && gap > -active_rect.height() * 0.4 {
-                        let k = ((1.0 - (gap / reach).clamp(0.0, 1.0)) * reach * 1.15).max(0.5);
-                        let d = other.rect.center() - center;
-                        near_boxes[near_count] = [
-                            d.x,
-                            d.y,
-                            other.rect.width() * 0.5,
-                            other.rect.height() * 0.5,
-                        ];
-                        near_shapes[near_count] = [other.radius, k];
-                        near_count += 1;
-                    }
+            let reach = (rect.height() * 0.22).clamp(3.0, 7.5);
+            for other in &self.prev_buttons {
+                if other.id == id || near_count >= 2 {
+                    continue;
+                }
+                let gap_x = (other.rect.center().x - center.x).abs()
+                    - (other.rect.width() + active_rect.width()) * 0.5;
+                let gap_y = (other.rect.center().y - center.y).abs()
+                    - (other.rect.height() + active_rect.height()) * 0.5;
+                let gap = gap_x.max(gap_y);
+                if gap < reach && gap > -active_rect.height() * 0.4 {
+                    let k = ((1.0 - (gap / reach).clamp(0.0, 1.0)) * reach * 1.15).max(0.5);
+                    let d = other.rect.center() - center;
+                    near_boxes[near_count] = [
+                        d.x,
+                        d.y,
+                        other.rect.width() * 0.5,
+                        other.rect.height() * 0.5,
+                    ];
+                    near_shapes[near_count] = [other.radius, k];
+                    near_count += 1;
                 }
             }
 
-            // 计算分离水滴几何（GlassActionButton 专属液态水滴）
-            let (half_w, body_x, droplet_pt, text_shift_x) = if has_droplet {
-                let drop_r = (rect.height() * 0.34).clamp(9.0, 14.0);
-                let main_half_w = (rect.width() - sep_val * (drop_r * 1.65)) * 0.5 * scale_x;
-                let bx = -sep_val * drop_r * 0.78;
-                let drop_cx = rect.width() * 0.5 - drop_r * 1.02 + sep_val * 2.5;
-                let bridge_k = lerp(
-                    rect.height() * 0.45,
-                    rect.height() * 0.19,
-                    saturate(sep_val),
-                );
-                (
-                    main_half_w.max(drop_r),
-                    bx,
-                    [drop_cx, drop_r * scale_y, bridge_k],
-                    bx * 0.55,
-                )
-            } else {
-                (active_rect.width() * 0.5, 0.0, [0.0; 3], 0.0)
-            };
-
+            let half_w = active_rect.width() * 0.5;
             let alpha = if enabled { 1.0 } else { 0.48 };
-            let (frost, frost_center, frost_edge, rim, refract_pt) = match style {
-                GlassButtonStyle::Primary => (
-                    (0.80 - 0.14 * saturate(press_val)).clamp(0.55, 0.85),
-                    [0.14, 0.15, 0.23],
-                    [0.24, 0.25, 0.39],
-                    0.78,
-                    16.0,
-                ),
-                GlassButtonStyle::ActionDroplet { merged } => {
-                    let (fc, fe) = if merged {
-                        ([0.11, 0.13, 0.20], [0.20, 0.24, 0.36])
-                    } else {
-                        ([0.26, 0.24, 0.78], [0.38, 0.36, 0.92])
-                    };
-                    (
-                        (0.78 - 0.16 * saturate(press_val)).clamp(0.52, 0.84),
-                        fc,
-                        fe,
-                        0.85,
+            let (frost, frost_center, frost_edge, rim, refract_pt, inner, top_refl, base_shadow) =
+                match style {
+                    GlassButtonStyle::Primary => (
+                        (0.94 - 0.16 * saturate(press_val)).clamp(0.72, 0.96),
+                        [0.055, 0.065, 0.10],
+                        [0.13, 0.15, 0.23],
+                        0.64,
+                        16.0,
+                        0.06,
+                        0.14,
+                        0.12,
+                    ),
+                    GlassButtonStyle::Success => (
+                        (0.90 - 0.18 * saturate(press_val)).clamp(0.64, 0.93),
+                        [0.06, 0.67, 0.41],
+                        [0.03, 0.51, 0.31],
+                        0.72,
                         18.0,
-                    )
-                }
-                GlassButtonStyle::Clear => (
-                    (0.46 - 0.24 * saturate(press_val + if hovered { 0.25 } else { 0.0 }))
-                        .clamp(0.14, 0.52),
-                    [0.99, 0.995, 1.0],
-                    [0.89, 0.91, 0.95],
-                    0.68,
-                    20.0,
-                ),
-                GlassButtonStyle::CompactClear => (
-                    (0.52 - 0.26 * saturate(press_val + if hovered { 0.25 } else { 0.0 }))
-                        .clamp(0.16, 0.56),
-                    [1.0, 1.0, 1.0],
-                    [0.90, 0.92, 0.96],
-                    0.64,
-                    17.0,
-                ),
-                GlassButtonStyle::Danger => (
-                    (0.52 - 0.18 * saturate(press_val)).clamp(0.28, 0.58),
-                    [1.0, 0.94, 0.95],
-                    [0.98, 0.84, 0.86],
-                    0.68,
-                    17.0,
-                ),
-                GlassButtonStyle::Link => (
-                    (0.42 - 0.22 * saturate(press_val + if hovered { 0.25 } else { 0.0 }))
-                        .clamp(0.14, 0.48),
-                    [0.97, 0.98, 1.0],
-                    [0.88, 0.90, 0.98],
-                    0.68,
-                    18.0,
-                ),
-            };
+                        0.06,
+                        0.14,
+                        0.13,
+                    ),
+                    GlassButtonStyle::DangerSolid => (
+                        (0.90 - 0.18 * saturate(press_val)).clamp(0.64, 0.93),
+                        [0.87, 0.16, 0.22],
+                        [0.69, 0.09, 0.16],
+                        0.72,
+                        18.0,
+                        0.06,
+                        0.14,
+                        0.13,
+                    ),
+                    GlassButtonStyle::Clear => (
+                        (0.62 - 0.24 * saturate(press_val + if hovered { 0.22 } else { 0.0 }))
+                            .clamp(0.24, 0.68),
+                        [1.0, 1.0, 1.0],
+                        [0.955, 0.97, 0.996],
+                        0.62,
+                        20.0,
+                        0.05,
+                        0.11,
+                        0.07,
+                    ),
+                    GlassButtonStyle::CompactClear => (
+                        (0.66 - 0.24 * saturate(press_val + if hovered { 0.22 } else { 0.0 }))
+                            .clamp(0.28, 0.72),
+                        [1.0, 1.0, 1.0],
+                        [0.955, 0.97, 0.996],
+                        0.60,
+                        17.0,
+                        0.05,
+                        0.11,
+                        0.07,
+                    ),
+                    GlassButtonStyle::Danger => (
+                        (0.64 - 0.20 * saturate(press_val)).clamp(0.36, 0.70),
+                        [1.0, 0.95, 0.96],
+                        [0.99, 0.87, 0.89],
+                        0.64,
+                        17.0,
+                        0.05,
+                        0.11,
+                        0.07,
+                    ),
+                    GlassButtonStyle::Link => (
+                        (0.58 - 0.22 * saturate(press_val + if hovered { 0.22 } else { 0.0 }))
+                            .clamp(0.24, 0.64),
+                        [0.99, 0.995, 1.0],
+                        [0.93, 0.95, 1.0],
+                        0.62,
+                        18.0,
+                        0.05,
+                        0.11,
+                        0.07,
+                    ),
+                };
 
             let pad_canvas = Vec2::new(18.0, 20.0);
             let canvas_rect =
@@ -1533,12 +1500,12 @@ impl LiquidGlassEngine {
                 frost,
                 frost_center,
                 frost_edge,
-                surface_rgb: [0.95, 0.955, 0.97],
+                surface_rgb: [0.96, 0.97, 0.99],
                 rim,
-                caustic: 0.09,
-                inner: 0.09,
-                top_refl: 0.24,
-                shadow_opacity: 0.11 + 0.04 * saturate(press_val),
+                caustic: 0.08,
+                inner,
+                top_refl,
+                shadow_opacity: base_shadow + 0.04 * saturate(press_val),
                 shadow_soft_pt: 9.0,
                 shadow_off_pt: 3.5,
                 stretch: stretch_vec,
@@ -1551,8 +1518,8 @@ impl LiquidGlassEngine {
                     rect.width().max(rect.height()) * 0.85,
                     glow_val * 0.28,
                 ],
-                body_x_pt: body_x,
-                droplet_pt,
+                body_x_pt: 0.0,
+                droplet_pt: [0.0; 3],
                 near_count,
                 near_boxes_pt: near_boxes,
                 near_shapes_pt: near_shapes,
@@ -1560,65 +1527,14 @@ impl LiquidGlassEngine {
             };
             ui.painter().add(self.make_lens_shape(canvas_rect, params));
 
-            // 玻璃表层清晰文字（随橡皮筋拖拽与水滴让位同步微移）
+            // 玻璃表层清晰文字（随橡皮筋拖拽同步微移）
             let final_text_color = if enabled {
                 text_color
             } else {
                 text_color.gamma_multiply(0.55)
             };
-            let text_center = center + Vec2::new(text_shift_x, 0.0);
-            ui.painter().text(
-                text_center,
-                Align2::CENTER_CENTER,
-                label,
-                font,
-                final_text_color,
-            );
-
-            // 若为带液态分离水滴的主操作按钮，在水滴中心绘制精致箭头/对勾微标
-            if let GlassButtonStyle::ActionDroplet { merged } = style {
-                let drop_center = center + Vec2::new(droplet_pt[0], 0.0);
-                let icon_col = Color32::WHITE.gamma_multiply(alpha);
-                let stroke = Stroke::new(1.6_f32, icon_col);
-                if merged {
-                    ui.painter().line_segment(
-                        [
-                            drop_center + Vec2::new(-3.8, 0.2),
-                            drop_center + Vec2::new(-1.0, 3.0),
-                        ],
-                        stroke,
-                    );
-                    ui.painter().line_segment(
-                        [
-                            drop_center + Vec2::new(-1.0, 3.0),
-                            drop_center + Vec2::new(4.2, -2.6),
-                        ],
-                        stroke,
-                    );
-                } else {
-                    ui.painter().line_segment(
-                        [
-                            drop_center + Vec2::new(-3.8, 0.0),
-                            drop_center + Vec2::new(3.4, 0.0),
-                        ],
-                        stroke,
-                    );
-                    ui.painter().line_segment(
-                        [
-                            drop_center + Vec2::new(0.6, -3.0),
-                            drop_center + Vec2::new(3.6, 0.0),
-                        ],
-                        stroke,
-                    );
-                    ui.painter().line_segment(
-                        [
-                            drop_center + Vec2::new(0.6, 3.0),
-                            drop_center + Vec2::new(3.6, 0.0),
-                        ],
-                        stroke,
-                    );
-                }
-            }
+            ui.painter()
+                .text(center, Align2::CENTER_CENTER, label, font, final_text_color);
         }
 
         if enabled {
@@ -1772,13 +1688,13 @@ impl LiquidGlassEngine {
                 blur_sigma_pt: 0.0,
                 frost: morphed.frost,
                 frost_center: [1.0, 1.0, 1.0],
-                frost_edge: [0.91, 0.92, 0.95],
-                surface_rgb: [0.95, 0.955, 0.97],
+                frost_edge: [0.96, 0.975, 0.996],
+                surface_rgb: [0.96, 0.97, 0.99],
                 rim: morphed.rim.max(0.28),
                 caustic: morphed.caustic,
-                inner: morphed.inner,
-                top_refl: morphed.top_refl,
-                shadow_opacity: morphed.shadow_op.max(0.09),
+                inner: morphed.inner * 0.68,
+                top_refl: morphed.top_refl * 0.58,
+                shadow_opacity: morphed.shadow_op.max(0.07),
                 shadow_soft_pt: morphed.shadow_soft_pt,
                 shadow_off_pt: morphed.shadow_off_pt,
                 stretch: Vec2::splat(1.0),
@@ -1931,13 +1847,13 @@ impl LiquidGlassEngine {
                 blur_sigma_pt: 0.0,
                 frost: morphed.frost,
                 frost_center: [1.0, 1.0, 1.0],
-                frost_edge: [0.91, 0.92, 0.95],
-                surface_rgb: [0.95, 0.955, 0.97],
+                frost_edge: [0.96, 0.975, 0.996],
+                surface_rgb: [0.96, 0.97, 0.99],
                 rim: morphed.rim.max(0.28),
                 caustic: morphed.caustic,
-                inner: morphed.inner,
-                top_refl: morphed.top_refl,
-                shadow_opacity: morphed.shadow_op.max(0.09),
+                inner: morphed.inner * 0.68,
+                top_refl: morphed.top_refl * 0.58,
+                shadow_opacity: morphed.shadow_op.max(0.07),
                 shadow_soft_pt: morphed.shadow_soft_pt,
                 shadow_off_pt: morphed.shadow_off_pt,
                 stretch: Vec2::new(1.0 + stretch_val.abs(), 1.0 - stretch_val.abs() * 0.45),

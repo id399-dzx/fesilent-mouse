@@ -13,17 +13,17 @@ const fn rgba(r: u8, g: u8, b: u8, a: u8) -> Color32 {
     Color32::from_rgba_premultiplied(pr, pg, pb, a)
 }
 
-pub(super) const INK: Color32 = Color32::from_rgb(20, 22, 28);
-pub(super) const MUTED: Color32 = Color32::from_rgb(104, 110, 126);
+pub(super) const INK: Color32 = Color32::from_rgb(18, 21, 31);
+pub(super) const MUTED: Color32 = Color32::from_rgb(102, 109, 128);
 pub(super) const PURPLE: Color32 = Color32::from_rgb(79, 70, 229);
-pub(super) const PURPLE_WASH: Color32 = rgba(235, 239, 255, 225);
-pub(super) const PURPLE_BORDER: Color32 = Color32::from_rgb(192, 204, 254);
-pub(super) const BORDER: Color32 = rgba(214, 220, 234, 215);
-pub(super) const BORDER_SUBTLE: Color32 = rgba(228, 232, 242, 195);
-pub(super) const BACKGROUND: Color32 = Color32::from_rgb(237, 240, 247);
-pub(super) const SURFACE_SUBTLE: Color32 = rgba(244, 246, 252, 195);
-pub(super) const TRACK: Color32 = rgba(217, 222, 235, 178);
-pub(super) const PRIMARY: Color32 = Color32::from_rgb(22, 24, 35);
+pub(super) const PURPLE_WASH: Color32 = rgba(236, 240, 255, 236);
+pub(super) const PURPLE_BORDER: Color32 = Color32::from_rgb(197, 208, 254);
+pub(super) const BORDER: Color32 = rgba(214, 221, 236, 220);
+pub(super) const BORDER_SUBTLE: Color32 = rgba(226, 232, 244, 220);
+pub(super) const BACKGROUND: Color32 = Color32::from_rgb(245, 247, 252);
+pub(super) const SURFACE_SUBTLE: Color32 = rgba(246, 248, 253, 235);
+pub(super) const TRACK: Color32 = rgba(229, 234, 246, 215);
+pub(super) const PRIMARY: Color32 = Color32::from_rgb(16, 19, 28);
 pub(super) const GREEN: Color32 = Color32::from_rgb(22, 163, 74);
 pub(super) const ERROR: Color32 = Color32::from_rgb(220, 38, 38);
 pub(super) const AMBER: Color32 = Color32::from_rgb(217, 119, 6);
@@ -110,13 +110,9 @@ pub(super) fn primary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     )
 }
 
-/// 带右侧分离/融合液态水滴的主操作按钮（对应 `GlassActionButton`）。
-pub(super) fn action_droplet_button(
-    ui: &mut egui::Ui,
-    label: &str,
-    merged: bool,
-) -> egui::Response {
-    let id = ui.make_persistent_id("glass_hero_action_droplet_btn");
+/// 翠绿液态玻璃主操作按钮（用于连接设备、重新连接、等待对端接入）。
+pub(super) fn success_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    let id = ui.make_persistent_id(("glass_success_btn", label));
     let glass = context_glass(ui.ctx());
     let Ok(mut engine) = glass.lock() else {
         return ui.button(label);
@@ -125,8 +121,26 @@ pub(super) fn action_droplet_button(
         ui,
         id,
         label,
-        GlassButtonStyle::ActionDroplet { merged },
-        Vec2::new(132.0, 38.0),
+        GlassButtonStyle::Success,
+        Vec2::new(112.0, 37.0),
+        medium_font(13.5),
+        Color32::WHITE,
+    )
+}
+
+/// 绯红液态玻璃主操作按钮（用于暂停连接、取消连接）。
+pub(super) fn danger_solid_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    let id = ui.make_persistent_id(("glass_danger_solid_btn", label));
+    let glass = context_glass(ui.ctx());
+    let Ok(mut engine) = glass.lock() else {
+        return ui.button(label);
+    };
+    engine.button(
+        ui,
+        id,
+        label,
+        GlassButtonStyle::DangerSolid,
+        Vec2::new(112.0, 37.0),
         medium_font(13.5),
         Color32::WHITE,
     )
@@ -198,10 +212,10 @@ pub(super) fn tag_pill(ui: &mut egui::Ui, label: &str, fg: Color32, bg: Color32)
 
 fn card_frame(margin: egui::Margin) -> egui::Frame {
     egui::Frame::new()
-        .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 214))
+        .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 238))
         .stroke(Stroke::new(
             1.0_f32,
-            Color32::from_rgba_unmultiplied(255, 255, 255, 240),
+            Color32::from_rgba_unmultiplied(255, 255, 255, 250),
         ))
         .corner_radius(18)
         .inner_margin(margin)
@@ -209,7 +223,7 @@ fn card_frame(margin: egui::Margin) -> egui::Frame {
             offset: [0, 4],
             blur: 16,
             spread: 0,
-            color: Color32::from_rgba_unmultiplied(30, 41, 72, 14),
+            color: Color32::from_rgba_unmultiplied(15, 23, 42, 11),
         })
 }
 
@@ -300,24 +314,24 @@ pub(super) fn paint_window_backdrop(ctx: &egui::Context) {
         screen.min + Vec2::new(w * 0.16, h * 0.14),
         w.max(h) * 0.44,
         [99, 102, 241],
-        30.0,
+        20.0,
     );
     draw_orb(
         screen.min + Vec2::new(w * 0.84, h * 0.18),
         w.max(h) * 0.40,
         [56, 189, 248],
-        26.0,
+        18.0,
     );
     draw_orb(
         screen.min + Vec2::new(w * 0.62, h * 0.86),
         w.max(h) * 0.42,
         [168, 85, 247],
-        20.0,
+        13.0,
     );
 
     // 细腻建筑感微点阵（间距 26pt），让滑动透镜经过时产生肉眼可见的光学放大与边缘折射弯曲
     let step = 26.0;
-    let dot_col = Color32::from_rgba_unmultiplied(99, 108, 145, 22);
+    let dot_col = Color32::from_rgba_unmultiplied(112, 124, 162, 17);
     let mut y = (screen.top() / step).ceil() * step;
     while y < screen.bottom() {
         let mut x = (screen.left() / step).ceil() * step;

@@ -308,10 +308,10 @@ impl App {
         egui::TopBottomPanel::top("workspace_header")
             .frame(
                 egui::Frame::new()
-                    .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 200))
+                    .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 228))
                     .stroke(Stroke::new(
                         1.0_f32,
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 235),
+                        Color32::from_rgba_unmultiplied(226, 231, 242, 235),
                     ))
                     .inner_margin(egui::Margin::symmetric(20, 10)),
             )
@@ -505,7 +505,7 @@ impl App {
             let pad = Vec2::new(14.0, 14.0);
             let pr = resp.rect;
             let canvas_rect = egui::Rect::from_min_max(pr.min - pad, pr.max + pad);
-            let hover_clear = if resp.hovered() { 0.24 } else { 0.48 };
+            let hover_clear = if resp.hovered() { 0.36 } else { 0.68 };
             let params = liquid_glass::LensDrawParams {
                 center_pt: pr.center() - canvas_rect.min,
                 half_pt: pr.size() * 0.5,
@@ -519,13 +519,13 @@ impl App {
                 blur_sigma_pt: 0.0,
                 frost: hover_clear,
                 frost_center: [1.0, 1.0, 1.0],
-                frost_edge: [0.91, 0.93, 0.97],
-                surface_rgb: [0.95, 0.96, 0.98],
-                rim: 0.65,
-                caustic: 0.08,
-                inner: 0.08,
-                top_refl: 0.22,
-                shadow_opacity: 0.10,
+                frost_edge: [0.955, 0.97, 0.996],
+                surface_rgb: [0.96, 0.97, 0.99],
+                rim: 0.60,
+                caustic: 0.07,
+                inner: 0.05,
+                top_refl: 0.11,
+                shadow_opacity: 0.07,
                 shadow_soft_pt: 8.0,
                 shadow_off_pt: 2.5,
                 stretch: Vec2::splat(1.0),
@@ -689,10 +689,10 @@ impl App {
         egui::TopBottomPanel::bottom("workspace_footer")
             .frame(
                 egui::Frame::new()
-                    .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 200))
+                    .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 228))
                     .stroke(Stroke::new(
                         1.0_f32,
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 235),
+                        Color32::from_rgba_unmultiplied(226, 231, 242, 235),
                     ))
                     .inner_margin(egui::Margin::symmetric(20, 8)),
             )
@@ -1118,10 +1118,13 @@ impl App {
                         "连接设备"
                     };
                     let enabled = running || !transfers::center().has_active();
-                    let droplet_merged = running && self.handle.status.connected();
                     if ui
                         .add_enabled_ui(enabled, |ui| {
-                            action_droplet_button(ui, label, droplet_merged)
+                            if running {
+                                danger_solid_button(ui, label)
+                            } else {
+                                success_button(ui, label)
+                            }
                         })
                         .inner
                         .clicked()
