@@ -37,6 +37,7 @@ use crate::diag;
 use crate::status::{ConnStatus, ConnectionPhase};
 use crate::transfers::{self, Dir, Phase};
 
+mod crossing_overlay;
 mod views;
 
 /// 独立 UI 预览不读取用户设置、不发起连接，也不申请输入权限。
@@ -239,6 +240,12 @@ impl GlutinWindowContext {
 
     fn swap_buffers(&self) {
         let _ = self.gl_surface.swap_buffers(&self.gl_context);
+    }
+
+    /// 穿越浮层有自己的 GL 上下文；主窗口每次绘制前切回自己的上下文。
+    fn make_current(&self) {
+        use glutin::context::PossiblyCurrentGlContext as _;
+        let _ = self.gl_context.make_current(&self.gl_surface);
     }
 
     fn get_proc_address(&self, addr: &std::ffi::CStr) -> *const std::ffi::c_void {
@@ -794,6 +801,8 @@ enum UserEvent {
     PairingRequested,
     /// 连接或控制方向变化：更新菜单栏/托盘图标与提示。
     TrayActivity(TrayActivity),
+    /// 光标刚穿过屏幕边界，落点为本机平台坐标：播放穿越提示。
+    Crossing(f64, f64),
     QuitReady,
 }
 
@@ -803,6 +812,9 @@ struct App {
     first_run: bool,
     // GUI（resumed 时创建）
     gl_window: Option<GlutinWindowContext>,
+    /// 穿越提示浮层（首次穿越时创建）；创建失败后不再重试。
+    crossing_overlay: Option<crossing_overlay::CrossingOverlay>,
+    crossing_overlay_failed: bool,
     gl: Option<Arc<egui_glow::glow::Context>>,
     egui_glow: Option<egui_glow::EguiGlow>,
     tray: Option<TrayIcon>,
@@ -898,6 +910,8 @@ impl App {
             args,
             first_run,
             gl_window: None,
+            crossing_overlay: None,
+            crossing_overlay_failed: false,
             gl: None,
             egui_glow: None,
             tray: None,
@@ -1104,6 +1118,7 @@ impl App {
         else {
             return;
         };
+        gl_window.make_current();
         egui_glow.run(gl_window.window(), |ctx| self.draw(ctx));
         if let Some(gl) = &self.gl {
             use egui_glow::glow::HasContext as _;
@@ -1191,6 +1206,49 @@ impl App {
     }
 }
 
+impl App {
+    fn play_crossing(&mut self, event_loop: &ActiveEventLoop, x: f64, y: f64) {
+        let enabled = self
+            .config
+            .lock()
+            .map(|c| c.crossing_effect)
+            .unwrap_or(true);
+        if !enabled || self.crossing_overlay_failed {
+            return;
+        }
+        if self.crossing_overlay.is_none() {
+            // SAFETY: 在事件循环回调（主线程、循环活跃）中创建浮层 GL 上下文。
+            match unsafe { crossing_overlay::CrossingOverlay::new(event_loop) } {
+                Ok(overlay) => self.crossing_overlay = Some(overlay),
+                Err(error) => {
+                    tracing::warn!(target: "mouseshare::ui", %error, "穿越提示浮层不可用，本次运行不再尝试");
+                    self.crossing_overlay_failed = true;
+                    return;
+                }
+            }
+        }
+        let reduced = prefers_reduced_motion_now();
+        if let Some(overlay) = self.crossing_overlay.as_mut() {
+            overlay.trigger(x, y, reduced);
+        }
+    }
+}
+
+fn prefers_reduced_motion_now() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        ms_platform_macos::window::prefers_reduced_motion()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        ms_platform_windows::window::prefers_reduced_motion()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        false
+    }
+}
+
 impl ApplicationHandler<UserEvent> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.egui_glow.is_some() || self.tray.is_some() {
@@ -1228,7 +1286,17 @@ impl ApplicationHandler<UserEvent> for App {
         }
     }
 
-    fn window_event(&mut self, _event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+    fn window_event(&mut self, _event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        if let Some(overlay) = self.crossing_overlay.as_mut()
+            && overlay.id() == id
+        {
+            match event {
+                WindowEvent::RedrawRequested => overlay.draw(),
+                WindowEvent::Resized(size) => overlay.resized(size),
+                _ => {}
+            }
+            return;
+        }
         match event {
             // 关窗 = 隐藏到托盘（不退出）
             WindowEvent::CloseRequested => {
@@ -1280,6 +1348,7 @@ impl ApplicationHandler<UserEvent> for App {
                     w.window().request_redraw();
                 }
             }
+            UserEvent::Crossing(x, y) => self.play_crossing(event_loop, x, y),
             UserEvent::TrayActivity(activity) => {
                 if let Some(tray) = &self.tray {
                     let _ = tray.set_icon(tray_icon_for(activity));
@@ -1468,6 +1537,32 @@ pub fn run(
     }
     let mut app = App::new(args, first_run, proxy.clone());
     app.instance_accepting = instance_accepting;
+    {
+        // 守护线程在光标穿越时回调；EventLoopProxy 经互斥锁共享给回调。
+        let crossing_proxy = std::sync::Mutex::new(proxy.clone());
+        app.handle
+            .status
+            .set_crossing_listener(Some(Box::new(move |x, y| {
+                if let Ok(proxy) = crossing_proxy.lock() {
+                    let _ = proxy.send_event(UserEvent::Crossing(x, y));
+                }
+            })));
+    }
+    // 演示用：FESILENT_DEMO_CROSSING="x,y" 每 2.5 秒在该点播放一次穿越提示（单机检查效果）。
+    if let Some((x, y)) = std::env::var("FESILENT_DEMO_CROSSING").ok().and_then(|v| {
+        let mut it = v.split(',').filter_map(|x| x.trim().parse::<f64>().ok());
+        Some((it.next()?, it.next()?))
+    }) {
+        let demo_proxy = proxy.clone();
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(Duration::from_millis(2500));
+                if demo_proxy.send_event(UserEvent::Crossing(x, y)).is_err() {
+                    return;
+                }
+            }
+        });
+    }
     if !app.ui_preview {
         spawn_transfer_watcher(proxy, Arc::clone(&app.handle.status));
     }

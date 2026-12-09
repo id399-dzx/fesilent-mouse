@@ -49,3 +49,75 @@ pub fn prefers_reduced_motion() -> bool {
     };
     ok.is_ok() && enabled == 0
 }
+
+/// 把穿越提示浮层设为：置顶、工具窗口（不进任务栏/Alt-Tab）、永不激活。
+/// 鼠标穿透由 winit `set_cursor_hittest(false)` 负责（它同时设置分层窗口所需的
+/// 透明度属性；这里不手动加 WS_EX_LAYERED，否则未设属性的分层窗口不会显示）。
+/// `hwnd` 为 winit 窗口句柄（`Win32WindowHandle::hwnd`），须在创建它的 UI 线程调用。
+pub fn configure_overlay(hwnd: isize) -> bool {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GWL_EXSTYLE, GetWindowLongPtrW, SetWindowLongPtrW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        WS_EX_TOPMOST,
+    };
+    if hwnd == 0 {
+        return false;
+    }
+    let hwnd = HWND(hwnd as *mut core::ffi::c_void);
+    // SAFETY: hwnd 为本进程 UI 线程上存活的窗口句柄；只读写其扩展样式位。
+    unsafe {
+        let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let extra = (WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST).0 as isize;
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style | extra);
+    }
+    true
+}
+
+/// 不激活地显示浮层并置于最顶层（不抢走用户当前窗口的焦点）。
+pub fn show_overlay(hwnd: isize) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        HWND_TOPMOST, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos,
+        ShowWindow,
+    };
+    if hwnd == 0 {
+        return;
+    }
+    let hwnd = HWND(hwnd as *mut core::ffi::c_void);
+    // SAFETY: hwnd 为本进程 UI 线程上存活的窗口句柄；仅改变显示状态与 Z 序。
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+}
+
+/// 隐藏浮层。
+pub fn hide_overlay(hwnd: isize) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, ShowWindow};
+    if hwnd == 0 {
+        return;
+    }
+    // SAFETY: hwnd 为本进程 UI 线程上存活的窗口句柄；仅隐藏。
+    unsafe {
+        let _ = ShowWindow(HWND(hwnd as *mut core::ffi::c_void), SW_HIDE);
+    }
+}
+
+/// 当前光标位置（物理像素；进程已声明 Per-Monitor v2 DPI 感知）。
+pub fn cursor_position() -> Option<(f64, f64)> {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+    let mut point = POINT::default();
+    // SAFETY: 传入栈上 POINT 的可变引用，由系统填充。
+    unsafe { GetCursorPos(&mut point) }.ok()?;
+    Some((f64::from(point.x), f64::from(point.y)))
+}

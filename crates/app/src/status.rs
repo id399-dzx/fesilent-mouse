@@ -65,7 +65,12 @@ pub struct ConnStatus {
     nearby: Mutex<std::collections::BTreeMap<String, ms_net::PeerInfo>>,
     /// 用户在「附近的设备」里点了配对的目标；添加模式下只连它。
     pair_target: Mutex<Option<String>>,
+    /// 光标穿过屏幕边界（入屏/交还）时的回调，界面据此播放穿越提示。
+    crossing_listener: Mutex<Option<CrossingListener>>,
 }
+
+/// 穿越回调：参数为本机落点（平台全局坐标：macOS 点、Windows 物理像素）。
+pub type CrossingListener = Box<dyn Fn(f64, f64) + Send + Sync>;
 
 /// 本机与对端屏幕尺寸。
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -96,6 +101,7 @@ impl ConnStatus {
             peer_model: Mutex::new(None),
             nearby: Mutex::new(std::collections::BTreeMap::new()),
             pair_target: Mutex::new(None),
+            crossing_listener: Mutex::new(None),
         }
     }
 
@@ -241,6 +247,25 @@ impl ConnStatus {
         self.add_device.store(allowed, Ordering::Release);
         if !allowed {
             self.set_pair_target(None);
+        }
+    }
+
+    pub fn set_crossing_listener(&self, listener: Option<CrossingListener>) {
+        *self
+            .crossing_listener
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = listener;
+    }
+
+    /// 仅在穿越时调用（每次跨屏一次），不在移动热路径上。
+    pub fn notify_crossing(&self, x: f64, y: f64) {
+        if let Some(listener) = self
+            .crossing_listener
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            listener(x, y);
         }
     }
 

@@ -111,3 +111,78 @@ pub fn prefers_reduced_transparency() -> bool {
         reduce.as_bool()
     }
 }
+
+/// 把 `ns_view` 所在窗口设为穿越提示浮层：最高显示层级（屏保层，盖过菜单栏、Dock
+/// 与全屏应用）、出现在所有桌面空间、鼠标事件完全穿透、无阴影、透明。成功返回 `true`。
+///
+/// 调用方约定同 [`install_window_material`]：主线程、`ns_view` 为有效内容视图，
+/// 窗口已按透明创建。
+pub fn configure_overlay(ns_view: *mut c_void) -> bool {
+    use objc2_app_kit::{NSColor, NSWindowCollectionBehavior};
+
+    if ns_view.is_null() {
+        return false;
+    }
+    // SAFETY: 按约定，ns_view 为主线程上有效的 NSView*；仅借用不转移所有权。
+    let view = unsafe { &*(ns_view as *const NSView) };
+    let Some(window) = view.window() else {
+        return false;
+    };
+    /// `NSScreenSaverWindowLevel`（= kCGScreenSaverWindowLevel）。
+    const SCREEN_SAVER_LEVEL: isize = 1000;
+    window.setLevel(SCREEN_SAVER_LEVEL);
+    window.setCollectionBehavior(
+        NSWindowCollectionBehavior::CanJoinAllSpaces
+            | NSWindowCollectionBehavior::Stationary
+            | NSWindowCollectionBehavior::FullScreenAuxiliary
+            | NSWindowCollectionBehavior::IgnoresCycle,
+    );
+    window.setIgnoresMouseEvents(true);
+    window.setHasShadow(false);
+    window.setOpaque(false);
+    window.setBackgroundColor(Some(&NSColor::clearColor()));
+    true
+}
+
+/// 隐藏浮层（`orderOut`），不影响其他窗口与焦点。主线程调用，约定同上。
+pub fn order_out(ns_view: *mut c_void) {
+    if ns_view.is_null() {
+        return;
+    }
+    // SAFETY: 按约定，ns_view 为主线程上有效的 NSView*；仅借用不转移所有权。
+    let view = unsafe { &*(ns_view as *const NSView) };
+    if let Some(window) = view.window() {
+        window.orderOut(None);
+    }
+}
+
+/// 当前鼠标光标位置（全局点坐标，左上原点，与 winit 逻辑坐标一致）。
+pub fn cursor_position() -> Option<(f64, f64)> {
+    use std::ffi::c_void as Void;
+
+    #[repr(C)]
+    struct CGPoint {
+        x: f64,
+        y: f64,
+    }
+    #[link(name = "ApplicationServices", kind = "framework")]
+    unsafe extern "C" {
+        fn CGEventCreate(source: *const Void) -> *mut Void;
+        fn CGEventGetLocation(event: *mut Void) -> CGPoint;
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFRelease(cf: *const Void);
+    }
+    // SAFETY: 传空事件源创建一个空事件只用来读取当前光标位置；非空才读取，
+    // 读取后立即 CFRelease 释放本函数持有的唯一引用。
+    unsafe {
+        let event = CGEventCreate(std::ptr::null());
+        if event.is_null() {
+            return None;
+        }
+        let p = CGEventGetLocation(event);
+        CFRelease(event);
+        (p.x.is_finite() && p.y.is_finite()).then_some((p.x, p.y))
+    }
+}

@@ -1,0 +1,781 @@
+//! 光标穿越提示浮层：光标穿过屏幕边界（被控端入屏 / 交还回本机）时，在落点那条屏幕
+//! 边上播放约 1.3 秒的液态果冻「突破」动画，最后收成跟随光标的光圈，帮助用户一眼找到箭头。
+//!
+//! 浮层是独立的透明 GL 窗口：最高层级、鼠标完全穿透、从不激活（不抢焦点），
+//! 首次穿越时创建并复用。系统「减弱动态效果」开启时只淡入淡出一个光圈。
+
+use std::num::NonZeroU32;
+use std::time::Instant;
+
+use egui_glow::glow::{self, HasContext as _};
+use glutin::config::GlConfig as _;
+use glutin::context::{NotCurrentGlContext as _, PossiblyCurrentGlContext as _};
+use glutin::display::{GetGlDisplay as _, GlDisplay as _};
+use glutin::prelude::GlSurface as _;
+use winit::event_loop::ActiveEventLoop;
+use winit::raw_window_handle::HasWindowHandle as _;
+use winit::window::{Window, WindowId, WindowLevel};
+
+/// 浮层沿边方向的宽度（逻辑点）。
+const ALONG: f64 = 320.0;
+/// 浮层从边界向屏内的深度（逻辑点）。
+const DEPTH: f64 = 260.0;
+/// 完整动画时长（秒）。
+const DURATION: f32 = 1.35;
+/// 减弱动态效果时的时长（秒）。
+const REDUCED_DURATION: f32 = 0.7;
+
+/// 平台全局坐标系中的矩形：macOS 为逻辑点，Windows 为物理像素（左上原点）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct Area {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+impl Area {
+    fn contains(&self, x: f64, y: f64) -> bool {
+        x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
+    }
+
+    fn distance_sq(&self, x: f64, y: f64) -> f64 {
+        let dx = (self.x - x).max(0.0).max(x - (self.x + self.w));
+        let dy = (self.y - y).max(0.0).max(y - (self.y + self.h));
+        dx * dx + dy * dy
+    }
+}
+
+/// 光标穿过的屏幕边。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CrossedEdge {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+/// 浮层摆放结果。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct OverlayPlacement {
+    /// 浮层窗口（平台坐标）。
+    pub window: Area,
+    pub edge: CrossedEdge,
+    /// 落点所在显示器的缩放（逻辑点 → 物理像素）。
+    pub scale: f64,
+}
+
+/// 纯函数：按落点找所在显示器（不在任何显示器内时取最近的），以离落点最近的
+/// 屏幕边为穿越边，把浮层贴着这条边、沿边以落点居中并收在该显示器内。
+/// `monitors` 每项为（区域，缩放）；`along`/`depth` 为逻辑点。
+pub(super) fn place_overlay(
+    x: f64,
+    y: f64,
+    monitors: &[(Area, f64)],
+    along: f64,
+    depth: f64,
+    physical_coords: bool,
+) -> Option<OverlayPlacement> {
+    let (area, scale) = monitors
+        .iter()
+        .find(|(area, _)| area.contains(x, y))
+        .or_else(|| {
+            monitors.iter().min_by(|a, b| {
+                a.0.distance_sq(x, y)
+                    .partial_cmp(&b.0.distance_sq(x, y))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+        })
+        .copied()?;
+    let unit = if physical_coords { scale } else { 1.0 };
+    let along = (along * unit).min(area.w.max(area.h));
+    let depth = depth * unit;
+    let distances = [
+        (x - area.x, CrossedEdge::Left),
+        (area.x + area.w - x, CrossedEdge::Right),
+        (y - area.y, CrossedEdge::Top),
+        (area.y + area.h - y, CrossedEdge::Bottom),
+    ];
+    let edge = distances
+        .iter()
+        .min_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
+        .map(|(_, edge)| *edge)?;
+    let clamp_span = |center: f64, span: f64, lo: f64, len: f64| {
+        let span = span.min(len);
+        (center - span / 2.0).clamp(lo, lo + len - span)
+    };
+    let window = match edge {
+        CrossedEdge::Left | CrossedEdge::Right => {
+            let w = depth.min(area.w);
+            let h = along.min(area.h);
+            let wx = if edge == CrossedEdge::Left {
+                area.x
+            } else {
+                area.x + area.w - w
+            };
+            Area {
+                x: wx,
+                y: clamp_span(y, h, area.y, area.h),
+                w,
+                h,
+            }
+        }
+        CrossedEdge::Top | CrossedEdge::Bottom => {
+            let w = along.min(area.w);
+            let h = depth.min(area.h);
+            let wy = if edge == CrossedEdge::Top {
+                area.y
+            } else {
+                area.y + area.h - h
+            };
+            Area {
+                x: clamp_span(x, w, area.x, area.w),
+                y: wy,
+                w,
+                h,
+            }
+        }
+    };
+    Some(OverlayPlacement {
+        window,
+        edge,
+        scale,
+    })
+}
+
+const VERT_BODY: &str = r#"
+in vec2 aPos;
+void main() {
+    gl_Position = vec4(aPos, 0.0, 1.0);
+}
+"#;
+
+/// 片元着色器：全部量以物理像素计、GL 坐标（左下原点）。输出预乘 alpha。
+const FRAG_BODY: &str = r#"
+uniform vec2 uRes;
+uniform vec2 uAnchor;
+uniform vec2 uCursor;
+uniform vec2 uNormal;
+uniform float uEdgeD;
+uniform float uTime;
+uniform float uS;
+uniform float uReduced;
+out vec4 outColor;
+
+float gauss(float x, float w) { return exp(-(x * x) / (w * w)); }
+float easeOutBack(float x) {
+    float c1 = 1.70158;
+    float c3 = c1 + 1.0;
+    return 1.0 + c3 * pow(x - 1.0, 3.0) + c1 * pow(x - 1.0, 2.0);
+}
+
+void main() {
+    vec2 p = gl_FragCoord.xy;
+    vec2 n = uNormal;
+    vec2 tg = vec2(-n.y, n.x);
+    float t = uTime;
+    float depth = dot(p, n) - uEdgeD;
+    vec3 tintA = vec3(0.39, 0.40, 0.96);
+    vec3 tintB = vec3(0.24, 0.76, 0.98);
+    vec3 rgb = vec3(0.0);
+    float a = 0.0;
+
+    if (uReduced > 0.5) {
+        // 减弱动态效果：只在光标处淡入淡出一个光圈。
+        float th = smoothstep(0.0, 0.15, t) * (1.0 - smoothstep(0.45, 0.7, t));
+        float hd = length(p - uCursor) - 22.0 * uS;
+        float halo = exp(-pow(hd / (2.2 * uS), 2.0)) * th;
+        float shadow = exp(-pow((hd - 3.0 * uS) / (3.0 * uS), 2.0)) * th * 0.22;
+        rgb = mix(tintA, vec3(1.0), 0.35) * halo;
+        a = halo + shadow;
+    } else {
+        // 1. 突破：水滴自边界冲入屏内（回弹缓动），边界膜随之隆起并在 ~0.3s 处断开。
+        float tp = clamp(t / 0.30, 0.0, 1.0);
+        float punch = easeOutBack(tp);
+        float anchorDepth = max(dot(uAnchor, n) - uEdgeD, 0.0);
+        vec2 edgeP = uAnchor - n * anchorDepth;
+        vec2 c0 = edgeP + n * ((anchorDepth + 24.0 * uS) * punch);
+        // 2. 断开后水滴滑向光标并带衰减抖动（果冻感）。
+        vec2 c = mix(c0, uCursor, smoothstep(0.30, 0.70, t));
+        float ts = max(t - 0.28, 0.0);
+        float wob = exp(-6.5 * ts) * sin(24.0 * ts) * step(0.28, t);
+        float stretch = mix(1.6, 1.0, tp) * (1.0 + 0.24 * wob);
+        float r = (17.0 + 4.0 * (1.0 - tp)) * uS;
+        vec2 q = p - c;
+        float qn = dot(q, n) / stretch;
+        float qt = dot(q, tg) * stretch;
+        float fDrop = (r * r) / (qn * qn + qt * qt + 1.0);
+        float memA = 2.3 * (1.0 - smoothstep(0.14, 0.34, t));
+        float fMem = memA * gauss(dot(p - edgeP, tg), 26.0 * uS)
+            * exp(-max(depth, 0.0) / (10.0 * uS)) * step(-0.5 * uS, depth);
+        float f = fDrop + fMem;
+
+        float bodyFade = 1.0 - smoothstep(0.55, 0.85, t);
+        float cover = smoothstep(0.9, 1.1, f);
+        float rim = cover * (1.0 - smoothstep(1.0, 1.9, f));
+        vec3 tint = mix(tintA, tintB, clamp(dot(q, n) / (r * 2.0) + 0.5, 0.0, 1.0));
+        vec2 hl = c + (tg * 0.35 - n * 0.35) * r;
+        float spec = exp(-pow(length(p - hl) / (r * 0.32), 2.0)) * cover;
+        float interior = cover * 0.30 * bodyFade;
+        rgb += tint * interior + vec3(1.0) * (rim * 0.75 + spec * 0.55) * bodyFade;
+        a += interior + (rim * 0.75 + spec * 0.40) * bodyFade;
+        // 浅色背景上的轮廓对比：边界外一圈淡阴影。
+        a += (1.0 - cover) * smoothstep(0.5, 0.95, f) * 0.22 * bodyFade;
+
+        // 3. 断开瞬间的涟漪。
+        float tr = t - 0.30;
+        if (tr > 0.0) {
+            float rr = (14.0 + 150.0 * pow(tr, 0.75)) * uS;
+            float rd = length(p - c0) - rr;
+            float ra = 0.55 * (1.0 - smoothstep(0.0, 0.65, tr));
+            float ring = exp(-pow(rd / (2.0 * uS), 2.0)) * ra * step(-2.0 * uS, depth);
+            rgb += mix(tintB, vec3(1.0), 0.5) * ring;
+            a += ring;
+        }
+
+        // 4. 边界膜回弹的衰减波纹光带。
+        float wt = max(t - 0.2, 0.0);
+        float along = dot(p - edgeP, tg);
+        float wave = 5.0 * uS * exp(-5.0 * wt) * cos(along * 0.06 / uS - 16.0 * wt);
+        float glowE = exp(-pow((depth - wave - 1.5 * uS) / (2.2 * uS), 2.0))
+            * gauss(along, 110.0 * uS) * (1.0 - smoothstep(0.4, 1.0, t)) * 0.65;
+        rgb += tintA * glowE * 0.8 + vec3(1.0) * glowE * 0.2;
+        a += glowE;
+
+        // 5. 收束为跟随光标的定位光圈，随后淡出。
+        float th = smoothstep(0.45, 0.70, t) * (1.0 - smoothstep(1.05, 1.35, t));
+        float hr = mix(30.0, 15.0, smoothstep(0.5, 1.1, t)) * uS;
+        float hd = length(p - uCursor) - hr;
+        float halo = exp(-pow(hd / (2.0 * uS), 2.0)) * th;
+        float haloShadow = exp(-pow((hd - 3.0 * uS) / (3.0 * uS), 2.0)) * th * 0.25;
+        rgb += mix(tintA, vec3(1.0), 0.35) * halo;
+        a += halo + haloShadow;
+    }
+
+    // 浮层除贴边一侧外的三条边平滑淡出，避免出现方形截断。
+    float e0 = n.x > 0.5 ? 1.0e6 : p.x;
+    float e1 = n.x < -0.5 ? 1.0e6 : uRes.x - p.x;
+    float e2 = n.y > 0.5 ? 1.0e6 : p.y;
+    float e3 = n.y < -0.5 ? 1.0e6 : uRes.y - p.y;
+    float border = smoothstep(0.0, 24.0 * uS, min(min(e0, e1), min(e2, e3)));
+    a = clamp(a * border, 0.0, 1.0);
+    rgb = min(rgb * border, vec3(a));
+    outColor = vec4(rgb, a);
+}
+"#;
+
+struct Pipeline {
+    program: glow::Program,
+    vao: glow::VertexArray,
+    _vbo: glow::Buffer,
+    u_res: Option<glow::UniformLocation>,
+    u_anchor: Option<glow::UniformLocation>,
+    u_cursor: Option<glow::UniformLocation>,
+    u_normal: Option<glow::UniformLocation>,
+    u_edge_d: Option<glow::UniformLocation>,
+    u_time: Option<glow::UniformLocation>,
+    u_s: Option<glow::UniformLocation>,
+    u_reduced: Option<glow::UniformLocation>,
+}
+
+fn compile(gl: &glow::Context, kind: u32, source: &str) -> Result<glow::Shader, String> {
+    // SAFETY: 在本浮层的当前 GL 上下文内创建并编译着色器，失败即回收。
+    unsafe {
+        let shader = gl.create_shader(kind)?;
+        gl.shader_source(shader, source);
+        gl.compile_shader(shader);
+        if gl.get_shader_compile_status(shader) {
+            Ok(shader)
+        } else {
+            let log = gl.get_shader_info_log(shader);
+            gl.delete_shader(shader);
+            Err(log)
+        }
+    }
+}
+
+fn build_pipeline(gl: &glow::Context) -> Result<Pipeline, String> {
+    let version = egui_glow::ShaderVersion::get(gl);
+    if !version.is_new_shader_interface() {
+        return Err(format!("GLSL 版本过低：{version:?}"));
+    }
+    let header = if version.is_embedded() {
+        "#version 300 es\nprecision highp float;\n"
+    } else {
+        "#version 140\n"
+    };
+    let vert = compile(gl, glow::VERTEX_SHADER, &format!("{header}{VERT_BODY}"))?;
+    let frag = match compile(gl, glow::FRAGMENT_SHADER, &format!("{header}{FRAG_BODY}")) {
+        Ok(frag) => frag,
+        Err(error) => {
+            // SAFETY: vert 刚由本函数创建，链接前失败须释放。
+            unsafe { gl.delete_shader(vert) };
+            return Err(error);
+        }
+    };
+    // SAFETY: 在本浮层的当前 GL 上下文中链接程序并建立单个全屏三角形对的 VAO/VBO；
+    // 每个失败分支都回收已创建的对象。
+    unsafe {
+        let program = gl.create_program().inspect_err(|_| {
+            gl.delete_shader(vert);
+            gl.delete_shader(frag);
+        })?;
+        gl.attach_shader(program, vert);
+        gl.attach_shader(program, frag);
+        gl.link_program(program);
+        gl.detach_shader(program, vert);
+        gl.detach_shader(program, frag);
+        gl.delete_shader(vert);
+        gl.delete_shader(frag);
+        if !gl.get_program_link_status(program) {
+            let log = gl.get_program_info_log(program);
+            gl.delete_program(program);
+            return Err(log);
+        }
+        let vao = gl
+            .create_vertex_array()
+            .inspect_err(|_| gl.delete_program(program))?;
+        let vbo = gl.create_buffer().inspect_err(|_| {
+            gl.delete_vertex_array(vao);
+            gl.delete_program(program);
+        })?;
+        let quad: [f32; 12] = [
+            -1.0, -1.0, 1.0, -1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, 1.0, 1.0,
+        ];
+        let bytes: &[u8] =
+            std::slice::from_raw_parts(quad.as_ptr().cast::<u8>(), std::mem::size_of_val(&quad));
+        gl.bind_vertex_array(Some(vao));
+        gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
+        gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes, glow::STATIC_DRAW);
+        if let Some(loc) = gl.get_attrib_location(program, "aPos") {
+            gl.enable_vertex_attrib_array(loc);
+            gl.vertex_attrib_pointer_f32(loc, 2, glow::FLOAT, false, 8, 0);
+        }
+        gl.bind_vertex_array(None);
+        let u = |name: &str| gl.get_uniform_location(program, name);
+        Ok(Pipeline {
+            program,
+            vao,
+            _vbo: vbo,
+            u_res: u("uRes"),
+            u_anchor: u("uAnchor"),
+            u_cursor: u("uCursor"),
+            u_normal: u("uNormal"),
+            u_edge_d: u("uEdgeD"),
+            u_time: u("uTime"),
+            u_s: u("uS"),
+            u_reduced: u("uReduced"),
+        })
+    }
+}
+
+/// 平台坐标是否为物理像素（Windows）。macOS 为逻辑点。
+const PHYSICAL_COORDS: bool = cfg!(target_os = "windows");
+
+pub(super) struct CrossingOverlay {
+    window: Window,
+    gl_context: glutin::context::PossiblyCurrentContext,
+    gl_surface: glutin::surface::Surface<glutin::surface::WindowSurface>,
+    gl: glow::Context,
+    pipeline: Pipeline,
+    started: Option<Instant>,
+    placement: Option<OverlayPlacement>,
+    /// 落点（平台坐标）。
+    anchor: (f64, f64),
+    reduced_motion: bool,
+}
+
+impl CrossingOverlay {
+    /// 创建隐藏的透明浮层窗口与它自己的 GL 上下文。
+    ///
+    /// # Safety
+    /// 调用 glutin 的 GL 上下文/表面创建 FFI；入参均为本函数构造的合法句柄。
+    /// 返回后当前 GL 上下文是浮层的，调用方须在绘制主窗口前切回主窗口上下文。
+    pub(super) unsafe fn new(event_loop: &ActiveEventLoop) -> Result<Self, String> {
+        let attrs = Window::default_attributes()
+            .with_title("Fesilent Mouse 穿越提示")
+            .with_decorations(false)
+            .with_resizable(false)
+            .with_transparent(true)
+            .with_visible(false)
+            .with_active(false)
+            .with_window_level(WindowLevel::AlwaysOnTop)
+            .with_inner_size(winit::dpi::LogicalSize::new(DEPTH, ALONG));
+        #[cfg(target_os = "windows")]
+        let attrs = {
+            use winit::platform::windows::WindowAttributesExtWindows as _;
+            attrs.with_skip_taskbar(true)
+        };
+        let template = glutin::config::ConfigTemplateBuilder::new()
+            .with_alpha_size(8)
+            .with_depth_size(0)
+            .with_stencil_size(0)
+            .with_transparency(true);
+        let (window, config) = glutin_winit::DisplayBuilder::new()
+            .with_preference(glutin_winit::ApiPreference::FallbackEgl)
+            .with_window_attributes(Some(attrs.clone()))
+            .build(event_loop, template, |configs| {
+                let configs: Vec<_> = configs.collect();
+                let transparent = configs
+                    .iter()
+                    .position(|c| c.supports_transparency() == Some(true))
+                    .unwrap_or(0);
+                configs
+                    .into_iter()
+                    .nth(transparent)
+                    .unwrap_or_else(|| unreachable!("glutin 保证候选非空"))
+            })
+            .map_err(|e| format!("浮层 GL 配置失败：{e}"))?;
+        if config.supports_transparency() != Some(true) {
+            return Err("显卡不支持透明窗口".into());
+        }
+        let display = config.display();
+        let window = match window {
+            Some(window) => window,
+            None => glutin_winit::finalize_window(event_loop, attrs, &config)
+                .map_err(|e| format!("创建浮层窗口失败：{e}"))?,
+        };
+        let raw = window
+            .window_handle()
+            .map_err(|e| format!("取浮层句柄失败：{e}"))?
+            .as_raw();
+        let ctx_attrs = glutin::context::ContextAttributesBuilder::new().build(Some(raw));
+        let fallback = glutin::context::ContextAttributesBuilder::new()
+            .with_context_api(glutin::context::ContextApi::Gles(None))
+            .build(Some(raw));
+        // SAFETY: config/raw 句柄由上方合法构造；失败回退 GLES。
+        let not_current = unsafe {
+            display
+                .create_context(&config, &ctx_attrs)
+                .or_else(|_| display.create_context(&config, &fallback))
+                .map_err(|e| format!("创建浮层 GL 上下文失败：{e}"))?
+        };
+        let (w, h): (u32, u32) = window.inner_size().into();
+        let surf_attrs =
+            glutin::surface::SurfaceAttributesBuilder::<glutin::surface::WindowSurface>::new()
+                .build(
+                    raw,
+                    NonZeroU32::new(w).unwrap_or(NonZeroU32::MIN),
+                    NonZeroU32::new(h).unwrap_or(NonZeroU32::MIN),
+                );
+        // SAFETY: surf_attrs 引用 window 的合法句柄，window 与 surface 同生命周期（同属本结构）。
+        let gl_surface = unsafe {
+            display
+                .create_window_surface(&config, &surf_attrs)
+                .map_err(|e| format!("创建浮层 GL 表面失败：{e}"))?
+        };
+        let gl_context = not_current
+            .make_current(&gl_surface)
+            .map_err(|e| format!("激活浮层 GL 上下文失败：{e}"))?;
+        let _ = gl_surface.set_swap_interval(
+            &gl_context,
+            glutin::surface::SwapInterval::Wait(NonZeroU32::MIN),
+        );
+        // SAFETY: 用本浮层 glutin display 的 proc 加载器构造 glow 上下文（当前上下文即本浮层）。
+        let gl = unsafe {
+            glow::Context::from_loader_function(|s| {
+                std::ffi::CString::new(s)
+                    .map(|c| display.get_proc_address(&c))
+                    .unwrap_or(std::ptr::null())
+            })
+        };
+        let pipeline = build_pipeline(&gl)?;
+        let _ = window.set_cursor_hittest(false);
+        configure_native(&window);
+        Ok(Self {
+            window,
+            gl_context,
+            gl_surface,
+            gl,
+            pipeline,
+            started: None,
+            placement: None,
+            anchor: (0.0, 0.0),
+            reduced_motion: false,
+        })
+    }
+
+    pub(super) fn id(&self) -> WindowId {
+        self.window.id()
+    }
+
+    /// 在落点 `(x, y)`（平台坐标）开始一次动画。
+    pub(super) fn trigger(&mut self, x: f64, y: f64, reduced_motion: bool) {
+        let monitors: Vec<(Area, f64)> = self
+            .window
+            .available_monitors()
+            .map(|m| {
+                let sf = m.scale_factor();
+                let pos = m.position();
+                let size = m.size();
+                let unit = if PHYSICAL_COORDS { 1.0 } else { sf };
+                (
+                    Area {
+                        x: f64::from(pos.x) / unit,
+                        y: f64::from(pos.y) / unit,
+                        w: f64::from(size.width) / unit,
+                        h: f64::from(size.height) / unit,
+                    },
+                    sf,
+                )
+            })
+            .collect();
+        let Some(placement) = place_overlay(x, y, &monitors, ALONG, DEPTH, PHYSICAL_COORDS) else {
+            return;
+        };
+        let rect = placement.window;
+        if PHYSICAL_COORDS {
+            self.window
+                .set_outer_position(winit::dpi::PhysicalPosition::new(rect.x, rect.y));
+            let _ = self
+                .window
+                .request_inner_size(winit::dpi::PhysicalSize::new(rect.w, rect.h));
+        } else {
+            self.window
+                .set_outer_position(winit::dpi::LogicalPosition::new(rect.x, rect.y));
+            let _ = self
+                .window
+                .request_inner_size(winit::dpi::LogicalSize::new(rect.w, rect.h));
+        }
+        self.placement = Some(placement);
+        self.anchor = (x, y);
+        self.reduced_motion = reduced_motion;
+        self.started = Some(Instant::now());
+        show_native(&self.window);
+        self.window.request_redraw();
+    }
+
+    pub(super) fn resized(&self, size: winit::dpi::PhysicalSize<u32>) {
+        self.gl_surface.resize(
+            &self.gl_context,
+            NonZeroU32::new(size.width).unwrap_or(NonZeroU32::MIN),
+            NonZeroU32::new(size.height).unwrap_or(NonZeroU32::MIN),
+        );
+    }
+
+    /// 绘制一帧；动画结束时隐藏浮层。调用后当前 GL 上下文是浮层的。
+    pub(super) fn draw(&mut self) {
+        let (Some(started), Some(placement)) = (self.started, self.placement) else {
+            return;
+        };
+        // 演示/截图用：FESILENT_DEMO_FREEZE=秒 把动画定格在该时刻（发布环境无此变量）。
+        let t = std::env::var("FESILENT_DEMO_FREEZE")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok())
+            .unwrap_or_else(|| started.elapsed().as_secs_f32());
+        let duration = if self.reduced_motion {
+            REDUCED_DURATION
+        } else {
+            DURATION
+        };
+        if t >= duration {
+            self.started = None;
+            hide_native(&self.window);
+            return;
+        }
+        if self.gl_context.make_current(&self.gl_surface).is_err() {
+            return;
+        }
+        let size = self.window.inner_size();
+        let (w, h) = (size.width as f32, size.height as f32);
+        let scale = self.window.scale_factor();
+        let rect = placement.window;
+        // 平台坐标 → 窗口内 GL 坐标（物理像素、左下原点）。
+        let to_gl = |px: f64, py: f64| {
+            let unit = if PHYSICAL_COORDS { 1.0 } else { scale };
+            let lx = ((px - rect.x) * unit) as f32;
+            let ly = ((py - rect.y) * unit) as f32;
+            [lx, h - ly]
+        };
+        let anchor = to_gl(self.anchor.0, self.anchor.1);
+        // 演示模式下真实光标不在落点，固定为落点稍向屏内处，便于单机查看效果。
+        let demo = std::env::var_os("FESILENT_DEMO_CROSSING").is_some();
+        let cursor = if demo {
+            let inward = 30.0 * scale as f32;
+            match placement.edge {
+                CrossedEdge::Left => [anchor[0] + inward, anchor[1]],
+                CrossedEdge::Right => [anchor[0] - inward, anchor[1]],
+                CrossedEdge::Top => [anchor[0], anchor[1] - inward],
+                CrossedEdge::Bottom => [anchor[0], anchor[1] + inward],
+            }
+        } else {
+            platform_cursor()
+                .map(|(cx, cy)| to_gl(cx, cy))
+                .unwrap_or(anchor)
+        };
+        let (normal, edge_d) = match placement.edge {
+            CrossedEdge::Left => ([1.0, 0.0], 0.0),
+            CrossedEdge::Right => ([-1.0, 0.0], -w),
+            CrossedEdge::Top => ([0.0, -1.0], -h),
+            CrossedEdge::Bottom => ([0.0, 1.0], 0.0),
+        };
+        let gl = &self.gl;
+        let pipe = &self.pipeline;
+        // SAFETY: 浮层上下文已设为当前；只设置视口、清屏并用本浮层的程序/VAO 画一个全屏矩形。
+        unsafe {
+            gl.viewport(0, 0, size.width as i32, size.height as i32);
+            gl.disable(glow::BLEND);
+            gl.clear_color(0.0, 0.0, 0.0, 0.0);
+            gl.clear(glow::COLOR_BUFFER_BIT);
+            gl.use_program(Some(pipe.program));
+            gl.uniform_2_f32(pipe.u_res.as_ref(), w, h);
+            gl.uniform_2_f32(pipe.u_anchor.as_ref(), anchor[0], anchor[1]);
+            gl.uniform_2_f32(pipe.u_cursor.as_ref(), cursor[0], cursor[1]);
+            gl.uniform_2_f32(pipe.u_normal.as_ref(), normal[0], normal[1]);
+            gl.uniform_1_f32(pipe.u_edge_d.as_ref(), edge_d);
+            gl.uniform_1_f32(pipe.u_time.as_ref(), t);
+            gl.uniform_1_f32(pipe.u_s.as_ref(), scale as f32);
+            gl.uniform_1_f32(
+                pipe.u_reduced.as_ref(),
+                if self.reduced_motion { 1.0 } else { 0.0 },
+            );
+            gl.bind_vertex_array(Some(pipe.vao));
+            gl.draw_arrays(glow::TRIANGLES, 0, 6);
+            gl.bind_vertex_array(None);
+            gl.use_program(None);
+        }
+        let _ = self.gl_surface.swap_buffers(&self.gl_context);
+        self.window.request_redraw();
+    }
+}
+
+fn platform_cursor() -> Option<(f64, f64)> {
+    #[cfg(target_os = "macos")]
+    {
+        ms_platform_macos::window::cursor_position()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        ms_platform_windows::window::cursor_position()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        None
+    }
+}
+
+fn configure_native(window: &Window) {
+    use winit::raw_window_handle::RawWindowHandle;
+    let Ok(handle) = window.window_handle() else {
+        return;
+    };
+    match handle.as_raw() {
+        #[cfg(target_os = "macos")]
+        RawWindowHandle::AppKit(appkit) => {
+            ms_platform_macos::window::configure_overlay(appkit.ns_view.as_ptr());
+        }
+        #[cfg(target_os = "windows")]
+        RawWindowHandle::Win32(win) => {
+            ms_platform_windows::window::configure_overlay(win.hwnd.get());
+        }
+        _ => {}
+    }
+}
+
+/// 显示但不激活：mac 用 orderFrontRegardless，Windows 用 SW_SHOWNOACTIVATE。
+fn show_native(window: &Window) {
+    use winit::raw_window_handle::RawWindowHandle;
+    let Ok(handle) = window.window_handle() else {
+        return;
+    };
+    match handle.as_raw() {
+        #[cfg(target_os = "macos")]
+        RawWindowHandle::AppKit(appkit) => {
+            ms_platform_macos::window::order_front_without_focus(appkit.ns_view.as_ptr());
+        }
+        #[cfg(target_os = "windows")]
+        RawWindowHandle::Win32(win) => {
+            ms_platform_windows::window::show_overlay(win.hwnd.get());
+        }
+        _ => window.set_visible(true),
+    }
+}
+
+fn hide_native(window: &Window) {
+    use winit::raw_window_handle::RawWindowHandle;
+    let Ok(handle) = window.window_handle() else {
+        return;
+    };
+    match handle.as_raw() {
+        #[cfg(target_os = "macos")]
+        RawWindowHandle::AppKit(appkit) => {
+            ms_platform_macos::window::order_out(appkit.ns_view.as_ptr());
+        }
+        #[cfg(target_os = "windows")]
+        RawWindowHandle::Win32(win) => {
+            ms_platform_windows::window::hide_overlay(win.hwnd.get());
+        }
+        _ => window.set_visible(false),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    fn screens() -> Vec<(Area, f64)> {
+        vec![
+            (
+                Area {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 1920.0,
+                    h: 1080.0,
+                },
+                1.0,
+            ),
+            (
+                Area {
+                    x: 1920.0,
+                    y: 0.0,
+                    w: 1280.0,
+                    h: 800.0,
+                },
+                2.0,
+            ),
+        ]
+    }
+
+    #[test]
+    fn 左边入屏_浮层贴左边且沿边以落点居中() {
+        let p = place_overlay(4.0, 540.0, &screens(), 320.0, 260.0, false).unwrap();
+        assert_eq!(p.edge, CrossedEdge::Left);
+        assert_eq!(p.window.x, 0.0);
+        assert_eq!(p.window.w, 260.0);
+        assert_eq!(p.window.y, 540.0 - 160.0);
+    }
+
+    #[test]
+    fn 靠角落时浮层收在显示器内() {
+        let p = place_overlay(1915.0, 10.0, &screens(), 320.0, 260.0, false).unwrap();
+        assert_eq!(p.edge, CrossedEdge::Right);
+        assert_eq!(p.window.x, 1920.0 - 260.0);
+        assert_eq!(p.window.y, 0.0, "顶端不越出显示器");
+    }
+
+    #[test]
+    fn 上下边按最近的边判断() {
+        let top = place_overlay(2500.0, 3.0, &screens(), 320.0, 260.0, false).unwrap();
+        assert_eq!(top.edge, CrossedEdge::Top);
+        assert_eq!((top.window.y, top.window.h), (0.0, 260.0));
+        let bottom = place_overlay(900.0, 1078.0, &screens(), 320.0, 260.0, false).unwrap();
+        assert_eq!(bottom.edge, CrossedEdge::Bottom);
+        assert_eq!(bottom.window.y, 1080.0 - 260.0);
+    }
+
+    #[test]
+    fn 物理像素坐标按显示器缩放放大尺寸() {
+        let p = place_overlay(3199.0, 400.0, &screens(), 320.0, 260.0, true).unwrap();
+        assert_eq!(p.edge, CrossedEdge::Right);
+        assert_eq!(p.window.w, 520.0);
+        assert_eq!(p.scale, 2.0);
+    }
+
+    #[test]
+    fn 落点不在任何显示器时取最近的() {
+        let p = place_overlay(-30.0, 500.0, &screens(), 320.0, 260.0, false).unwrap();
+        assert_eq!(p.edge, CrossedEdge::Left);
+        assert!(place_overlay(0.0, 0.0, &[], 320.0, 260.0, false).is_none());
+    }
+}

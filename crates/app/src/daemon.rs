@@ -1475,7 +1475,7 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
                         input_stats.merged = input_stats.merged.saturating_add(drained);
                         input_stats.received_moves = input_stats.received_moves.saturating_add(drained + 1);
                         let out = engine.feed_peer(Msg::MouseMove(latest));
-                        apply(out, &mut capture, &mut inject, &mut sender, &mut key_stats, &mut input_stats).await?;
+                        apply(out, &mut capture, &mut inject, &mut sender, &mut key_stats, &mut input_stats, status).await?;
                     }
                     Ok(other) => {
                         tracing::debug!(target: "mouseshare::app", ?other, "忽略非移动数据报");
@@ -1489,7 +1489,7 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
                 capture.check_health().map_err(|e| format!("捕获已停止（TapDisabledLoop/HookLost）：{e}"))?;
                 if let Some(locked) = status.take_lock_request() {
                     let out = engine.set_local_lock(locked);
-                    apply(out, &mut capture, &mut inject, &mut sender, &mut key_stats, &mut input_stats).await?;
+                    apply(out, &mut capture, &mut inject, &mut sender, &mut key_stats, &mut input_stats, status).await?;
                     status.set_local_locked(engine.local_locked());
                     status.set_control_state(engine.state());
                 }
@@ -1534,7 +1534,7 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
                     // 布局/主控角色变化先安全返回，再热应用，避免旧影子坐标继续注入。
                     if cur.side != live.side || cur.display_offset != live.display_offset || cur.no_takeover != live.no_takeover {
                         let out = engine.set_local_lock(true);
-                        apply(out, &mut capture, &mut inject, &mut sender, &mut key_stats, &mut input_stats).await?;
+                        apply(out, &mut capture, &mut inject, &mut sender, &mut key_stats, &mut input_stats, status).await?;
                         engine.set_local_lock(status.local_locked());
                     }
                     cur.apply(&mut engine);
@@ -1588,13 +1588,13 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
                             input_stats.send_coalesced = input_stats.send_coalesced.saturating_add(dropped);
                         }
                         Coalesced::Boundary(earlier) => {
-                            apply(earlier, &mut capture, &mut inject, &mut sender, &mut key_stats, &mut input_stats).await?;
+                            apply(earlier, &mut capture, &mut inject, &mut sender, &mut key_stats, &mut input_stats, status).await?;
                             break;
                         }
                     }
                 }
                 let now = engine.state();
-                apply(out, &mut capture, &mut inject, &mut sender, &mut key_stats, &mut input_stats).await?;
+                apply(out, &mut capture, &mut inject, &mut sender, &mut key_stats, &mut input_stats, status).await?;
                 status.set_local_locked(engine.local_locked());
                 if prev != now {
                     status.set_control_state(now);
@@ -1633,7 +1633,7 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
                         let prev = engine.state();
                         let out = engine.feed_peer(msg);
                         let now = engine.state();
-                        apply(out, &mut capture, &mut inject, &mut sender, &mut key_stats, &mut input_stats).await?;
+                        apply(out, &mut capture, &mut inject, &mut sender, &mut key_stats, &mut input_stats, status).await?;
                 status.set_local_locked(engine.local_locked());
                         if prev != now {
                             status.set_control_state(now);
@@ -1700,6 +1700,7 @@ async fn apply(
     sender: &mut InputSender,
     key_stats: &mut KeyLinkStats,
     input_stats: &mut InputPerformance,
+    status: &ConnStatus,
 ) -> Result<(), String> {
     let started = std::time::Instant::now();
     let result = session_safety::apply_platform(&out, capture.as_mut(), inject.as_mut());
@@ -1707,6 +1708,13 @@ async fn apply(
         input_stats.platform_apply.record_since(started);
     }
     key_stats.inj += result?;
+    // 显式定位只发生在入屏（被控端入口）与交还控制（回到离开点）：光标此刻刚穿过
+    // 屏幕边界，通知界面在落点播放穿越提示。移动/按键不经过这里，热路径不受影响。
+    for cmd in &out.inject {
+        if let ms_core::engine::Inject::WarpTo { x, y } = *cmd {
+            status.notify_crossing(x, y);
+        }
+    }
     for msg in out.to_peer {
         sender.send(&msg, input_stats).await?;
         if matches!(msg, Msg::KeyEvent(_)) {

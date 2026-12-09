@@ -2206,6 +2206,15 @@ impl App {
                     *dirty = true;
                 }
             }
+            ui.add_space(10.0);
+            if setting_toggle_row(
+                ui,
+                "穿越提示",
+                "鼠标穿过屏幕边界时，在落点播放液态突破动画并短暂圈出光标，一眼找到箭头。",
+                &mut cfg.crossing_effect,
+            ) {
+                *dirty = true;
+            }
         });
     }
 
