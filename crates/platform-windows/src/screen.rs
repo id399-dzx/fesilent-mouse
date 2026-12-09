@@ -43,6 +43,12 @@ impl ScreenInfo for WinScreenInfo {
         })
     }
 
+    fn coordinate_scale(&mut self) -> f32 {
+        // SAFETY: 只读查询系统 DPI，无参数、无副作用；进程已声明 Per-Monitor V2 感知。
+        let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForSystem() };
+        if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 }
+    }
+
     fn keyboard_layout(&mut self) -> Result<String> {
         Ok(String::new()) // v1：未知
     }

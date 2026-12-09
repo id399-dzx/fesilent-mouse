@@ -80,6 +80,8 @@ pub struct Engine {
     invert_scroll: bool,
     /// 控制对端时仅缩放纵向滚轮；小数余量跨同方向事件累积。
     scroll_scaler: ScrollScaler,
+    /// 控制端位移换算到对端坐标单位的倍率（两端逻辑像素一致，见 [`cross_scale`]）。
+    motion_scale: f64,
     /// 边缘"刻意触发"推挤阈值（像素，T-511，FR-205/207）：贴住朝对端那条边后，须继续
     /// 朝该边累计推够此距离才穿越，避免一碰边就穿越（够不着菜单栏/任务栏）。
     /// `<= 0` 时退化为「贴边即穿越」（旧行为，库默认）；应用层默认设非零值。
@@ -123,6 +125,7 @@ impl Engine {
             can_initiate: true,
             invert_scroll: false,
             scroll_scaler: ScrollScaler::default(),
+            motion_scale: 1.0,
             edge_push_dist: 0.0,
             edge_push_accum: 0.0,
             return_push_dist: 0.0,
@@ -164,6 +167,19 @@ impl Engine {
     /// 设置控制 Mac 时的纵向滚轮倍率。倍率变化会清除旧倍率余量。
     pub fn set_scroll_speed(&mut self, factor: f64) {
         self.scroll_scaler.set_factor(factor);
+    }
+
+    /// 设置控制对端时的位移倍率（通常为 [`cross_scale`] 的结果）。
+    pub fn set_motion_scale(&mut self, factor: f64) {
+        self.motion_scale = if factor.is_finite() && factor > 0.0 {
+            factor.clamp(MIN_MOTION_SCALE, MAX_MOTION_SCALE)
+        } else {
+            1.0
+        };
+    }
+
+    pub fn motion_scale(&self) -> f64 {
+        self.motion_scale
     }
 
     /// 实时更新屏幕布局（对端方位），用于设置改动即时生效（不必重启互控）。
@@ -415,7 +431,8 @@ impl Engine {
         };
         match ev {
             InputEvent::MouseMove { dx, dy, .. } => {
-                let f = shadow.apply_delta(dx, dy);
+                // 按两端逻辑像素换算，跨屏后光标速度与本机一致；交还推挤仍按本机单位累计。
+                let f = shadow.apply_delta(dx * self.motion_scale, dy * self.motion_scale);
                 let sp = shadow.pos();
                 out.to_peer.push(Msg::from(proto::MouseMove {
                     seq: f.seq,
@@ -684,6 +701,22 @@ impl ScrollScaler {
         self.last_direction = direction;
         whole
     }
+}
+
+const MIN_MOTION_SCALE: f64 = 0.25;
+const MAX_MOTION_SCALE: f64 = 4.0;
+
+/// 两端坐标比例（`ScreenInfo.scale`：坐标单位/逻辑像素）→ 本机位移换算到对端的倍率。
+/// 旧版本恒发 1.0、非法值按 1.0 处理，即保持不换算的旧行为。
+pub fn cross_scale(own: f32, peer: f32) -> f64 {
+    let sane = |v: f32| {
+        if v.is_finite() && (0.5..=8.0).contains(&v) {
+            f64::from(v)
+        } else {
+            1.0
+        }
+    };
+    (sane(peer) / sane(own)).clamp(MIN_MOTION_SCALE, MAX_MOTION_SCALE)
 }
 
 fn signal_to_msg(sig: Signal) -> Msg {
@@ -1220,6 +1253,47 @@ mod tests {
         });
         assert_eq!(a.state(), ControlState::Remote);
         a
+    }
+
+    fn sent_move(out: &EngineOut) -> (f32, f32) {
+        out.to_peer
+            .iter()
+            .find_map(|m| match m {
+                Msg::MouseMove(mv) => Some((mv.x, mv.y)),
+                _ => None,
+            })
+            .expect("应发送影子移动")
+    }
+
+    #[test]
+    fn 跨屏位移按两端逻辑像素换算() {
+        // Windows 150%（坐标=物理像素）控制 Mac（坐标=逻辑点）：15 物理像素=10 点。
+        assert!((cross_scale(1.5, 1.0) - 1.0 / 1.5).abs() < 1e-9);
+        // Mac 控制 Windows 200%：10 点=20 物理像素。
+        assert!((cross_scale(1.0, 2.0) - 2.0).abs() < 1e-9);
+        // 旧版本恒发 1.0 或非法值：保持不换算。
+        assert_eq!(cross_scale(1.0, 1.0), 1.0);
+        assert_eq!(cross_scale(f32::NAN, 0.0), 1.0);
+        assert_eq!(cross_scale(1.0, 100.0), 1.0);
+
+        let mut a = remote_engine_invert(false);
+        let start = sent_move(&a.feed_local(InputEvent::MouseMove {
+            dx: 300.0,
+            dy: 0.0,
+            ax: 0.0,
+            ay: 0.0,
+        }));
+        a.set_motion_scale(cross_scale(1.5, 1.0));
+        let next = sent_move(&a.feed_local(InputEvent::MouseMove {
+            dx: 15.0,
+            dy: 30.0,
+            ax: 0.0,
+            ay: 0.0,
+        }));
+        assert!((next.0 - (start.0 + 10.0)).abs() < 1e-4);
+        assert!((next.1 - (start.1 + 20.0)).abs() < 1e-4);
+        a.set_motion_scale(f64::NAN);
+        assert_eq!(a.motion_scale(), 1.0);
     }
 
     fn sent_scroll_dy(out: &EngineOut) -> f32 {

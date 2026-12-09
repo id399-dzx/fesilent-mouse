@@ -223,6 +223,11 @@ pub trait ScreenInfo: Send {
     /// 键盘布局标识（如 "com.apple.keylayout.ABC" / KLID 字符串），
     /// 用于布局一致性检测（TECH-REVIEW B-3）。
     fn keyboard_layout(&mut self) -> Result<String>;
+    /// 本机坐标单位与逻辑像素之比：Windows 坐标为物理像素，等于 DPI/96；
+    /// macOS 坐标本身是逻辑点，为 1.0。用于两端光标速度一致的换算。
+    fn coordinate_scale(&mut self) -> f32 {
+        1.0
+    }
 }
 
 /// 开机自启。

@@ -1066,6 +1066,11 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
     )
     .await;
     tracing::info!(target: "mouseshare::app", w = own.w, h = own.h, "本机屏幕");
+    // 坐标单位/逻辑像素（Windows 为 DPI/96，Mac 为 1）。旧版本对端忽略该字段，不影响兼容。
+    let own_scale = platform
+        .screen_info()
+        .map(|mut s| s.coordinate_scale())
+        .unwrap_or(1.0);
 
     // 引擎消息流：各开一条单向流发、各收一条。
     // ⚠ QUIC 的 open_uni 在「首次写数据」前对端 accept_uni 不会返回；若双方都
@@ -1089,7 +1094,7 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
             w: own.w,
             h: own.h,
         },
-        scale: 1.0,
+        scale: own_scale,
     });
     let Some(sent) =
         handshake_step(send_bounded(&mut send_stream, &screen_message), running).await?
@@ -1111,6 +1116,7 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
     let Some(first_message) = handshake_step(recv_stream.recv(), running).await? else {
         return Ok(());
     };
+    let mut peer_scale = 1.0f32;
     let peer = match first_message.map_err(|e| e.to_string())? {
         Some(Msg::ScreenInfo(si))
             if session_safety::valid_screen(Rect {
@@ -1122,9 +1128,10 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
         {
             tracing::info!(
                 target: "mouseshare::app",
-                w = si.virtual_rect.w, h = si.virtual_rect.h,
+                w = si.virtual_rect.w, h = si.virtual_rect.h, scale = si.scale,
                 "对端屏幕尺寸"
             );
+            peer_scale = si.scale;
             Rect {
                 x: si.virtual_rect.x,
                 y: si.virtual_rect.y,
@@ -1156,6 +1163,12 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
     );
     live.apply(&mut engine);
     engine.set_collision_priority(collision_priority);
+    engine.set_motion_scale(ms_core::engine::cross_scale(own_scale, peer_scale));
+    tracing::info!(
+        target: "mouseshare::app",
+        own_scale, peer_scale, motion_scale = engine.motion_scale(),
+        "跨屏位移按两端逻辑像素换算"
+    );
     tracing::info!(
         target: "mouseshare::app",
         side = ?live.side,
