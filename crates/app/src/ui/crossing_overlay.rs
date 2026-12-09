@@ -369,6 +369,21 @@ fn build_pipeline(gl: &glow::Context) -> Result<Pipeline, String> {
     }
 }
 
+/// Windows 的透明窗口由 DWM 按帧缓冲 alpha 合成：WGL 往往不报告透明能力
+/// （`supports_transparency()` 为 None），只要像素格式带 8 位 alpha 即可。
+const COMPOSITOR_ALPHA: bool = cfg!(target_os = "windows");
+
+/// GL 配置的透明可用度：2 = 明确支持透明；1 = 未报告/不报告但有 8 位 alpha 且由
+/// 合成器按 alpha 合成（Windows），或未报告但有 alpha；0 = 不可用。
+fn transparency_rank(supports: Option<bool>, alpha_bits: u8, compositor_alpha: bool) -> u8 {
+    match supports {
+        Some(true) => 2,
+        _ if alpha_bits < 8 => 0,
+        Some(false) if !compositor_alpha => 0,
+        _ => 1,
+    }
+}
+
 /// 平台坐标是否为物理像素（Windows）。macOS 为逻辑点。
 const PHYSICAL_COORDS: bool = cfg!(target_os = "windows");
 
@@ -415,19 +430,32 @@ impl CrossingOverlay {
             .with_preference(glutin_winit::ApiPreference::FallbackEgl)
             .with_window_attributes(Some(attrs.clone()))
             .build(event_loop, template, |configs| {
+                // 选透明能力最好的配置；并列时保持 glutin 给出的顺序（max_by_key 取最后一个，故用 rev）。
                 let configs: Vec<_> = configs.collect();
-                let transparent = configs
-                    .iter()
-                    .position(|c| c.supports_transparency() == Some(true))
-                    .unwrap_or(0);
                 configs
                     .into_iter()
-                    .nth(transparent)
+                    .rev()
+                    .max_by_key(|c| {
+                        transparency_rank(
+                            c.supports_transparency(),
+                            c.alpha_size(),
+                            COMPOSITOR_ALPHA,
+                        )
+                    })
                     .unwrap_or_else(|| unreachable!("glutin 保证候选非空"))
             })
             .map_err(|e| format!("浮层 GL 配置失败：{e}"))?;
-        if config.supports_transparency() != Some(true) {
-            return Err("显卡不支持透明窗口".into());
+        if transparency_rank(
+            config.supports_transparency(),
+            config.alpha_size(),
+            COMPOSITOR_ALPHA,
+        ) == 0
+        {
+            return Err(format!(
+                "无可用的透明 GL 配置（transparency={:?}, alpha={}）",
+                config.supports_transparency(),
+                config.alpha_size()
+            ));
         }
         let display = config.display();
         let window = match window {
@@ -770,6 +798,20 @@ mod tests {
         assert_eq!(p.edge, CrossedEdge::Right);
         assert_eq!(p.window.w, 520.0);
         assert_eq!(p.scale, 2.0);
+    }
+
+    #[test]
+    fn 透明配置判定_wgl未报告但有alpha时可用() {
+        // 明确支持透明的配置最优先
+        assert_eq!(transparency_rank(Some(true), 0, false), 2);
+        // WGL：不报告透明能力，但 8 位 alpha + DWM 合成 → 可用
+        assert_eq!(transparency_rank(None, 8, true), 1);
+        assert_eq!(transparency_rank(Some(false), 8, true), 1);
+        // 没有 alpha 通道一定不可用
+        assert_eq!(transparency_rank(None, 0, true), 0);
+        // 非合成器平台明确不支持透明 → 不可用；未报告但有 alpha → 可尝试
+        assert_eq!(transparency_rank(Some(false), 8, false), 0);
+        assert_eq!(transparency_rank(None, 8, false), 1);
     }
 
     #[test]
