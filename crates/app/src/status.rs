@@ -50,6 +50,7 @@ pub struct ConnStatus {
     control_state: AtomicU8,
     peer_address: Mutex<Option<String>>,
     interactive_pairing: AtomicBool,
+    headless_first_pair: AtomicBool,
     pairing: Mutex<Option<PendingPairing>>,
     peer_fingerprint: Mutex<Option<[u8; 32]>>,
     retry_at: Mutex<Option<Instant>>,
@@ -69,6 +70,7 @@ impl ConnStatus {
             control_state: AtomicU8::new(0),
             peer_address: Mutex::new(None),
             interactive_pairing: AtomicBool::new(false),
+            headless_first_pair: AtomicBool::new(false),
             pairing: Mutex::new(None),
             peer_fingerprint: Mutex::new(None),
             retry_at: Mutex::new(None),
@@ -200,13 +202,22 @@ impl ConnStatus {
         self.add_device.load(Ordering::Acquire)
     }
 
-    /// 设置窗启用人工核对；CLI/headless 维持原有 TOFU 调试行为。
+    /// 设置窗启用人工核对；CLI/headless 默认拒绝首次自动信任（见 `allow_headless_first_pair`）。
     pub fn require_pairing_confirmation(&self, required: bool) {
         self.interactive_pairing.store(required, Ordering::Release);
     }
 
     pub(crate) fn pairing_confirmation_required(&self) -> bool {
         self.interactive_pairing.load(Ordering::Acquire)
+    }
+
+    /// 无头模式显式开启（`--trust-first-peer`）后才允许首次自动信任空信任列表下的首个对端。
+    pub fn allow_headless_first_pair(&self, allowed: bool) {
+        self.headless_first_pair.store(allowed, Ordering::Release);
+    }
+
+    pub(crate) fn headless_first_pair_allowed(&self) -> bool {
+        self.headless_first_pair.load(Ordering::Acquire)
     }
 
     pub fn pending_pairing(&self) -> Option<PairingRequest> {

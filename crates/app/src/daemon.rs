@@ -122,12 +122,9 @@ fn parse_side(s: &str) -> Result<Edge, String> {
 pub fn run(args: &Args) -> bool {
     // CLI 直跑：用 CLI 参数构一份共享配置（无设置界面，运行期不变）。
     let config = Arc::new(Mutex::new(Config::from_args(args)));
-    run_until(
-        args,
-        config,
-        Arc::new(AtomicBool::new(true)),
-        Arc::new(ConnStatus::new()),
-    )
+    let status = Arc::new(ConnStatus::new());
+    status.allow_headless_first_pair(args.trust_first_peer);
+    run_until(args, config, Arc::new(AtomicBool::new(true)), status)
 }
 
 /// 可外部停止的入口：`running` 置 false 时主循环尽快退出（托盘"暂停"用）。
@@ -234,13 +231,46 @@ fn clear_trust_file(path: &Path) -> Result<(), String> {
     }
 }
 
-/// 写文件，并在 unix 上把权限设为 0600（仅当前用户可读，保护私钥）。
+/// 原子写入私密文件：同目录临时文件在创建时即为 0600（unix），完整写入并落盘后再重命名替换。
+/// 中途失败或退出只会留下旧文件；Windows 上 `rename` 同样覆盖已有目标（MOVEFILE_REPLACE_EXISTING）。
 fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    std::fs::write(path, data)?;
+    use std::io::Write as _;
+    let Some(name) = path.file_name() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "私密文件路径缺少文件名",
+        ));
+    };
+    let mut temporary_name = name.to_os_string();
+    temporary_name.push(".tmp");
+    let temporary = path.with_file_name(temporary_name);
+    // 清掉上次残留的临时文件，确保下面以 create_new 新建、权限在创建瞬间生效。
+    match std::fs::remove_file(&temporary) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let written = options.open(&temporary).and_then(|mut file| {
+        file.write_all(data)?;
+        file.sync_all()
+    });
+    if let Err(error) = written.and_then(|()| std::fs::rename(&temporary, path)) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(error);
+    }
+    #[cfg(unix)]
+    if let Some(parent) = path.parent()
+        && let Ok(directory) = std::fs::File::open(parent)
+    {
+        // 目录项落盘为尽力而为：部分文件系统不支持对目录 fsync。
+        let _ = directory.sync_all();
     }
     Ok(())
 }
@@ -248,8 +278,12 @@ fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
 /// 从配置目录读本机身份（DER 文件）；无则生成并保存（配对持久化，T-203）。
 /// 不用钥匙串（避免密码弹窗），私钥文件设 0600 权限。无配置目录时用临时身份。
 fn load_or_create_identity() -> Result<Identity, String> {
-    let dir = data_dir();
-    if let Some(d) = &dir
+    load_or_create_identity_in(data_dir().as_deref())
+}
+
+/// 保存失败时明确报错，绝不把未落盘的身份当作已保存（否则重启后对端会把本机当陌生设备）。
+fn load_or_create_identity_in(dir: Option<&Path>) -> Result<Identity, String> {
+    if let Some(d) = dir
         && let (Ok(c), Ok(k)) = (
             std::fs::read(d.join("cert.der")),
             std::fs::read(d.join("key.der")),
@@ -261,14 +295,22 @@ fn load_or_create_identity() -> Result<Identity, String> {
         return Ok(Identity::from_der(c, k));
     }
     let id = Identity::generate().map_err(|e| e.to_string())?;
-    if let Some(d) = &dir {
-        let _ = std::fs::create_dir_all(d);
-        let _ = write_private(&d.join("cert.der"), id.cert_der());
-        let _ = write_private(&d.join("key.der"), id.key_der());
-        tracing::info!(target: "mouseshare::app", "已生成并保存本机身份");
-    } else {
+    let Some(d) = dir else {
         tracing::warn!(target: "mouseshare::app", "无法定位配置目录，使用临时身份（重连需重新核对配对码）");
+        return Ok(id);
+    };
+    std::fs::create_dir_all(d).map_err(|e| format!("创建配置目录失败: {e}"))?;
+    // 证书最后落盘：加载要求两者同时存在，先移除旧证书可避免中途退出后「新私钥配旧证书」。
+    match std::fs::remove_file(d.join("cert.der")) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("清理旧证书失败: {error}")),
     }
+    write_private(&d.join("key.der"), id.key_der())
+        .map_err(|e| format!("保存本机私钥失败: {e}"))?;
+    write_private(&d.join("cert.der"), id.cert_der())
+        .map_err(|e| format!("保存本机证书失败: {e}"))?;
+    tracing::info!(target: "mouseshare::app", "已生成并保存本机身份");
     Ok(id)
 }
 
@@ -615,7 +657,7 @@ fn decide_trust(
 }
 
 /// 信任列表：GUI 首次配对在人工确认之前不写入信任文件，也不进入输入会话。
-/// CLI/headless 保留已有 TOFU 行为，已配对后的陌生指纹仍严格拒绝。
+/// CLI/headless 默认拒绝首次自动信任，仅 `--trust-first-peer` 显式开启 TOFU；已配对后的陌生指纹始终拒绝。
 async fn check_trust(
     conn: &Conn,
     id: &Identity,
@@ -685,8 +727,26 @@ async fn check_trust(
                         return Err("首次配对期间连接关闭".to_owned());
                     }
                 }
-            } else if let Some(sas) = sas {
-                tracing::info!(target: "mouseshare::app", %sas, "新对端配对码（headless TOFU；请核对两端一致）");
+            } else if status.headless_first_pair_allowed() {
+                tracing::info!(
+                    target: "mouseshare::app",
+                    sas = sas.as_deref().unwrap_or("<无>"),
+                    "已按 --trust-first-peer 信任首个对端（请核对两端配对码一致）"
+                );
+            } else {
+                let first_time = peer_fp.is_none_or(|fp| rejected_logged.insert(fp));
+                if first_time {
+                    tracing::warn!(
+                        target: "mouseshare::app",
+                        sas = sas.as_deref().unwrap_or("<无>"),
+                        peer = %conn.remote_addr(),
+                        "无头模式默认不自动信任首个对端：核对两端配对码一致后，加 --trust-first-peer 重新启动以保存配对"
+                    );
+                }
+                status.set_error(
+                    "首次配对需要人工确认：核对两端配对码后，使用 --trust-first-peer 重新启动。",
+                );
+                return Ok(false);
             }
             if !running.load(Ordering::Acquire) {
                 return Ok(false);
@@ -695,12 +755,13 @@ async fn check_trust(
                 trust.trust(&fp);
             }
             if let Some(p) = trust_path {
-                if let Some(d) = p.parent() {
-                    let _ = std::fs::create_dir_all(d);
-                }
-                if std::fs::write(p, trust.to_bytes()).is_err() {
+                let saved = p
+                    .parent()
+                    .map_or(Ok(()), std::fs::create_dir_all)
+                    .and_then(|()| write_private(p, &trust.to_bytes()));
+                if let Err(error) = saved {
                     status.set_error("无法保存配对信息，请检查软件配置目录的写入权限后重新连接。");
-                    return Err("写入配对信任列表失败".to_owned());
+                    return Err(format!("写入配对信任列表失败: {error}"));
                 }
             }
             status.allow_add_device(false);
@@ -1302,6 +1363,94 @@ mod tests {
         assert_eq!(clear_trust_file(&trust), Ok(()));
         assert!(clear_trust_file(&dir).is_err());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn 私密文件原子覆盖_权限仅本人_失败不留临时文件() {
+        let dir = scratch_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("key.der");
+        // 上次异常退出残留的临时文件不能影响本次写入与权限。
+        std::fs::write(dir.join("key.der.tmp"), b"stale").unwrap();
+        write_private(&path, b"old").unwrap();
+        write_private(&path, b"new-secret").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new-secret");
+        assert!(!dir.join("key.der.tmp").exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "私钥文件必须仅当前用户可读写");
+        }
+        // 目标无法替换（是目录）时报错，原目标保持不变且不留临时文件。
+        let blocked = dir.join("blocked");
+        std::fs::create_dir(&blocked).unwrap();
+        assert!(write_private(&blocked, b"x").is_err());
+        assert!(blocked.is_dir());
+        assert!(!dir.join("blocked.tmp").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn 身份首次生成落盘后复用_半对残留时重建完整一对() {
+        let dir = scratch_dir();
+        let first = load_or_create_identity_in(Some(&dir)).unwrap();
+        assert!(dir.join("cert.der").exists() && dir.join("key.der").exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(dir.join("key.der"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        let again = load_or_create_identity_in(Some(&dir)).unwrap();
+        assert_eq!(first.fingerprint(), again.fingerprint());
+        // 模拟上次在写证书前中断：只剩私钥时必须重建完整一对，不能拼出不匹配身份。
+        std::fs::remove_file(dir.join("cert.der")).unwrap();
+        let rebuilt = load_or_create_identity_in(Some(&dir)).unwrap();
+        assert_ne!(rebuilt.fingerprint(), first.fingerprint());
+        let reloaded = load_or_create_identity_in(Some(&dir)).unwrap();
+        assert_eq!(rebuilt.fingerprint(), reloaded.fingerprint());
+        // 配置目录不可写（被同名文件占用）时明确报错，不伪装已保存。
+        let occupied = dir.join("occupied");
+        std::fs::write(&occupied, b"file").unwrap();
+        assert!(load_or_create_identity_in(Some(&occupied)).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn 无头模式默认不自动信任首个对端_显式参数才保存() {
+        for allowed in [false, true] {
+            let (_a, _b, connection, _accepted, own, peer) = loopback_pair().await;
+            let dir = scratch_dir();
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("trust.json");
+            let status = ConnStatus::new();
+            status.allow_headless_first_pair(allowed);
+            let running = AtomicBool::new(true);
+            let result = check_trust(
+                &connection,
+                &own,
+                Some(&path),
+                &mut std::collections::HashSet::new(),
+                &running,
+                &status,
+            )
+            .await;
+            if allowed {
+                assert_eq!(result, Ok(true));
+                assert!(
+                    TrustStore::from_bytes(&std::fs::read(&path).unwrap())
+                        .is_trusted(&peer.fingerprint())
+                );
+            } else {
+                assert_eq!(result, Ok(false));
+                assert!(!path.exists(), "未显式允许时不可写入信任");
+            }
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     async fn loopback_pair() -> (Endpoint, Endpoint, Conn, Conn, Identity, Identity) {

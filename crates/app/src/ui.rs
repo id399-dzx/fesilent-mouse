@@ -645,6 +645,10 @@ struct App {
     egui_glow: Option<egui_glow::EguiGlow>,
     tray: Option<TrayIcon>,
     repaint_after: Duration,
+    /// 设置窗口是否处于显示态；隐藏到托盘后停止 egui 布局与 OpenGL 液态玻璃渲染。
+    window_visible: bool,
+    /// 窗口被完全遮挡或最小化（winit `Occluded`）时同样停止渲染。
+    window_occluded: bool,
     // 业务
     handle: DaemonHandle,
     config: Arc<Mutex<Config>>,
@@ -736,6 +740,8 @@ impl App {
             egui_glow: None,
             tray: None,
             repaint_after: Duration::MAX,
+            window_visible: false,
+            window_occluded: false,
             handle,
             config,
             peer_ip,
@@ -774,7 +780,12 @@ impl App {
     /// winit `set_visible(true)` 在 mac 是 makeKeyAndOrderFront，窗口一显示即成
     /// key window，对端控制本机时注入按键全被面板捕获、无法向其他应用输入；
     /// 想在面板内输入时点击面板即可正常获焦。其余平台保持 set_visible+focus。
-    fn show_window(&self) {
+    fn show_window(&mut self) {
+        if self.gl_window.is_none() {
+            return;
+        }
+        self.window_visible = true;
+        self.window_occluded = false;
         let Some(w) = &self.gl_window else { return };
         // T-613 取证：窗口显隐落日志，便于与「键盘链路计数」按时间对齐
         tracing::info!(target: "mouseshare::ui", "设置窗口显示");
@@ -801,11 +812,16 @@ impl App {
         if self.quitting {
             return;
         }
-        let Some(window) = &self.gl_window else {
+        if self.gl_window.is_none() {
             self.activation_pending = true;
             return;
-        };
+        }
         self.activation_pending = false;
+        self.window_visible = true;
+        self.window_occluded = false;
+        let Some(window) = &self.gl_window else {
+            return;
+        };
         window.window().set_minimized(false);
         window.window().set_visible(true);
         window.window().focus_window();
@@ -917,6 +933,11 @@ impl App {
                 }
             }
         }
+        if !self.window_visible || self.window_occluded {
+            // 窗口隐藏或被完全遮挡：只同步托盘菜单与后台操作结果，不跑布局、不拷贝帧缓冲。
+            self.set_toggle_text(self.handle.is_running());
+            return;
+        }
         let (Some(mut egui_glow), Some(gl_window)) = (self.egui_glow.take(), self.gl_window.take())
         else {
             return;
@@ -936,6 +957,7 @@ impl App {
             self.hide_requested = false;
             tracing::info!(target: "mouseshare::ui", "设置窗口隐藏（快捷键）");
             gl_window.window().set_visible(false);
+            self.window_visible = false;
         }
         self.egui_glow = Some(egui_glow);
         self.gl_window = Some(gl_window);
@@ -995,6 +1017,7 @@ impl ApplicationHandler<UserEvent> for App {
             || std::env::var("FESILENT_SHOW_WINDOW").is_ok_and(|value| value == "1");
         if show_window {
             gl_window.window().set_visible(true);
+            self.window_visible = true;
         }
 
         self.gl_window = Some(gl_window);
@@ -1031,6 +1054,13 @@ impl ApplicationHandler<UserEvent> for App {
                     tracing::info!(target: "mouseshare::ui", "设置窗口隐藏（关闭按钮）");
                     w.window().set_visible(false);
                 }
+                self.window_visible = false;
+            }
+            WindowEvent::Occluded(occluded) => {
+                self.window_occluded = occluded;
+                if !occluded && let Some(w) = &self.gl_window {
+                    w.window().request_redraw();
+                }
             }
             WindowEvent::RedrawRequested => {
                 self.redraw();
@@ -1061,6 +1091,8 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Repaint(delay) => {
                 self.repaint_after = delay;
                 if delay.is_zero()
+                    && self.window_visible
+                    && !self.window_occluded
                     && let Some(w) = &self.gl_window
                 {
                     w.window().request_redraw();
@@ -1102,13 +1134,21 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: StartCause) {
-        if let StartCause::ResumeTimeReached { .. } = cause
-            && let Some(w) = &self.gl_window
-        {
-            w.window().request_redraw();
+        let hidden = !self.window_visible || self.window_occluded;
+        if let StartCause::ResumeTimeReached { .. } = cause {
+            if hidden {
+                // 隐藏态不请求系统重绘，只做轻量同步（redraw 内部会提前返回）。
+                self.redraw();
+            } else if let Some(w) = &self.gl_window {
+                w.window().request_redraw();
+            }
         }
-        // 控制流：有限延迟则定时唤醒重绘，否则等待（托盘事件会经 proxy 唤醒）
-        let cf = if self.repaint_after.is_zero() {
+        // 控制流：隐藏时低频唤醒做托盘同步；显示时按 egui 请求的延迟重绘。
+        let cf = if hidden {
+            std::time::Instant::now()
+                .checked_add(HIDDEN_HOUSEKEEPING_INTERVAL)
+                .map_or(ControlFlow::Wait, ControlFlow::WaitUntil)
+        } else if self.repaint_after.is_zero() {
             ControlFlow::Poll
         } else if let Some(t) = std::time::Instant::now().checked_add(self.repaint_after) {
             ControlFlow::WaitUntil(t)
@@ -1118,6 +1158,9 @@ impl ApplicationHandler<UserEvent> for App {
         event_loop.set_control_flow(cf);
     }
 }
+
+/// 窗口隐藏时的低频同步间隔：只更新托盘菜单与后台操作结果，不渲染界面。
+const HIDDEN_HOUSEKEEPING_INTERVAL: Duration = Duration::from_secs(2);
 
 /// 字节数 → 人类可读（B/KB/MB/GB）。
 fn human_size(bytes: u64) -> String {

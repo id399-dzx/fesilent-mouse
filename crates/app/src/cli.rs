@@ -47,6 +47,9 @@ pub struct Args {
     pub no_clipboard: bool,
     /// 启动系统托盘 UI（图形化启停 daemon）；需以 tray feature 构建。
     pub tray: bool,
+    /// 无头模式显式允许首次自动信任首个对端（TOFU）。默认关闭：未配对对端一律拒绝，
+    /// 并在日志中打印配对码，核对两端一致后再带此参数启动以保存配对。
+    pub trust_first_peer: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -104,6 +107,7 @@ pub fn parse(argv: impl Iterator<Item = String>) -> Result<Args, ArgError> {
             }
             "--no-clipboard" => args.no_clipboard = true,
             "--tray" => args.tray = true,
+            "--trust-first-peer" => args.trust_first_peer = true,
             "--screen" => args.screen = parse_wxh(&take_value(&mut it, &flag)?)?,
             "--peer-screen" => args.peer_screen = parse_wxh(&take_value(&mut it, &flag)?)?,
             other => return Err(ArgError(format!("未知参数 {other}"))),
@@ -158,6 +162,8 @@ mod tests {
     fn 默认值() {
         let a = p(&[]).unwrap();
         assert!(!a.no_tray && !a.loopback && a.port.is_none());
+        assert!(!a.trust_first_peer, "无头模式默认不得自动信任首个对端");
+        assert!(p(&["--trust-first-peer"]).unwrap().trust_first_peer);
     }
 
     #[test]

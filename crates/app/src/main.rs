@@ -51,7 +51,7 @@ fn main() -> ExitCode {
             eprintln!("{e}");
             eprintln!(
                 "用法: fesilent-mouse [--no-tray] [--loopback] [--port <u16>] \
-                 [--log-dir <dir>] [--record <file>|--replay <file>]"
+                 [--log-dir <dir>] [--record <file>|--replay <file>] [--trust-first-peer]"
             );
             return ExitCode::from(2);
         }
