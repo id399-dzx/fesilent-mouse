@@ -32,13 +32,14 @@ static LOCAL: OnceLock<DeviceModel> = OnceLock::new();
 
 /// 启动后台识别；重复调用无副作用。
 pub fn spawn_detect_local() {
-    if LOCAL.get().is_some() {
+    static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if LOCAL.get().is_some() || STARTED.swap(true, std::sync::atomic::Ordering::AcqRel) {
         return;
     }
     let _ = std::thread::Builder::new()
         .name("device-model".into())
         .spawn(|| {
-            let _ = LOCAL.set(detect());
+            local_or_detect();
         });
 }
 

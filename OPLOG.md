@@ -240,3 +240,4 @@
 | 2026-12-09 | F-1039 本机安装 | 等对端交回控制后替换，旧App/数据备份于dist/install-backups/2026-12-09-before-F-1039；新进程trusted=true、已信任对端自动重连；cert/key/trust不变。 | 安装完成；待人工看效果 | 本次提交 |
 | 2026-12-09 | F-1040 UI：我的设备编辑区重做 + 按真实机型与屏幕比例绘制设备 | 编辑区：回车/失焦即存名、四向胶囊点占用方向即互换、按比例/自定义对齐+拖拽预览、换轴偏移回到按比例；工作区：本机按 system_profiler/BIOS 机型画笔记本/一体机/小主机/塔式，屏幕按握手真实宽高比 | 通过 349 passed | 本次提交 |
 | 2026-12-09 | F-1041 协议 v3：DeviceInfo 互发机型，界面按对端真实机型绘制 | 新增 ALPN mouseshare/3 与消息 0x0C DeviceInfo{form,model}，仅协商 v3 时于 ScreenInfo 后发送；状态按对端指纹记录机型，工作区与设备列表显示；SPEC §3 同步 | 通过 353 passed | 本次提交 |
+| 2026-12-09 | F-1041 本机安装 | 等对端交回控制后替换（备份 dist/install-backups/2026-12-09-before-F-1041）；trusted=true、自动重连（对端旧版→protocol=1）、cert/key/trust 不变；识别线程去重 | 安装完成；待 Windows 换新版验证对端机型 | 本次提交 |
