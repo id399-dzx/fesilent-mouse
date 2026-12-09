@@ -51,9 +51,13 @@ pub fn prefers_reduced_motion() -> bool {
 }
 
 /// 把穿越提示浮层设为：置顶、工具窗口（不进任务栏/Alt-Tab）、永不激活。
-/// 鼠标穿透由 winit `set_cursor_hittest(false)` 负责（它同时设置分层窗口所需的
-/// 透明度属性；这里不手动加 WS_EX_LAYERED，否则未设属性的分层窗口不会显示）。
-/// `hwnd` 为 winit 窗口句柄（`Win32WindowHandle::hwnd`），须在创建它的 UI 线程调用。
+///
+/// 鼠标穿透由 winit `set_cursor_hittest(false)` 设置（它给窗口加上
+/// `WS_EX_TRANSPARENT | WS_EX_LAYERED`）。注意 winit 0.30.13 加了 `WS_EX_LAYERED`
+/// 却从不调用 `SetLayeredWindowAttributes`：按 Win32 规则，没有设置分层属性的分层
+/// 窗口不显示任何像素，浮层会完全隐形。这里补设不透明度 255 + `LWA_ALPHA`，
+/// 窗口照常由 DWM 按帧缓冲 alpha 逐像素合成（透明部分仍透明）。
+/// 须在 `set_cursor_hittest(false)` 之后、UI 线程上调用；`hwnd` 为 winit 窗口句柄。
 pub fn configure_overlay(hwnd: isize) -> bool {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -63,17 +67,37 @@ pub fn configure_overlay(hwnd: isize) -> bool {
     if hwnd == 0 {
         return false;
     }
-    let hwnd = HWND(hwnd as *mut core::ffi::c_void);
-    // SAFETY: hwnd 为本进程 UI 线程上存活的窗口句柄；只读写其扩展样式位。
+    let handle = HWND(hwnd as *mut core::ffi::c_void);
+    // SAFETY: handle 为本进程 UI 线程上存活的窗口句柄；只读写其扩展样式位。
     unsafe {
-        let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let style = GetWindowLongPtrW(handle, GWL_EXSTYLE);
         let extra = (WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST).0 as isize;
-        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style | extra);
+        SetWindowLongPtrW(handle, GWL_EXSTYLE, style | extra);
     }
-    true
+    ensure_layered_visible(hwnd)
+}
+
+/// 窗口带 `WS_EX_LAYERED` 时设置分层属性（不透明度 255、`LWA_ALPHA`），否则分层
+/// 窗口不显示。没有分层样式时不做任何事。返回窗口此刻是否可显示。
+fn ensure_layered_visible(hwnd: isize) -> bool {
+    use windows::Win32::Foundation::{COLORREF, HWND};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GWL_EXSTYLE, GetWindowLongPtrW, LWA_ALPHA, SetLayeredWindowAttributes, WS_EX_LAYERED,
+    };
+    let handle = HWND(hwnd as *mut core::ffi::c_void);
+    // SAFETY: handle 为本进程 UI 线程上存活的窗口句柄；读取扩展样式并设置分层属性，
+    // 不传递任何指针。
+    unsafe {
+        let style = GetWindowLongPtrW(handle, GWL_EXSTYLE);
+        if style & (WS_EX_LAYERED.0 as isize) == 0 {
+            return true;
+        }
+        SetLayeredWindowAttributes(handle, COLORREF(0), 255, LWA_ALPHA).is_ok()
+    }
 }
 
 /// 不激活地显示浮层并置于最顶层（不抢走用户当前窗口的焦点）。
+/// 每次显示前重新确认分层属性：样式若被重建过，属性也会随之丢失。
 pub fn show_overlay(hwnd: isize) {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -83,12 +107,13 @@ pub fn show_overlay(hwnd: isize) {
     if hwnd == 0 {
         return;
     }
-    let hwnd = HWND(hwnd as *mut core::ffi::c_void);
-    // SAFETY: hwnd 为本进程 UI 线程上存活的窗口句柄；仅改变显示状态与 Z 序。
+    ensure_layered_visible(hwnd);
+    let handle = HWND(hwnd as *mut core::ffi::c_void);
+    // SAFETY: handle 为本进程 UI 线程上存活的窗口句柄；仅改变显示状态与 Z 序。
     unsafe {
-        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        let _ = ShowWindow(handle, SW_SHOWNOACTIVATE);
         let _ = SetWindowPos(
-            hwnd,
+            handle,
             Some(HWND_TOPMOST),
             0,
             0,

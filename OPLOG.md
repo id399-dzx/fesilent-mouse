@@ -246,3 +246,4 @@
 | 2026-12-09 | F-1043 穿越提示：光标穿过屏幕边界时液态果冻突破动画并圈出光标 | 守护在显式定位（入屏/交还）后经 status 回调通知界面；独立透明 GL 浮层（最高层级、鼠标穿透、不激活）贴穿越边播放：水滴破膜→果冻抖动+涟漪→跟随光标的定位光圈；减弱动态效果时只显示光圈；使用偏好新增开关（默认开） | 通过 361 passed | 本次提交 |
 | 2026-12-09 | F-1043 本机安装 | 13:04 安装完成；重复的后台安装任务又执行了一次相同版本，覆盖了备份目录中的「Fesilent Mouse.app」，上一版完好保存在 dist/install-backups/2026-12-09-before-F-1043/replaced-Fesilent Mouse.app；trusted=true、已重连、cert/key/trust 不变 | 安装完成；待双机实测穿越效果 | 本次提交 |
 | 2026-12-09 | F-1044 修复 Windows WGL 下穿越浮层被透明检测拦截 | WGL 不报告 supports_transparency；改为按透明能力排序挑配置，Windows 上有 8 位 alpha 即可用（DWM 合成），只在完全无 alpha 或非合成平台明确不支持时放弃 | 通过 | 本次提交 |
+| 2026-12-09 | F-1045 修复 Windows 穿越浮层隐形（winit 分层窗口未设属性） | winit 0.30.13 的 set_cursor_hittest(false) 加 WS_EX_LAYERED 却不调用 SetLayeredWindowAttributes，分层窗口不显示；配置浮层与每次显示前补设 255+LWA_ALPHA，并更正原注释（根因由用户在 Windows 端定位） | 通过 | 本次提交 |
