@@ -890,6 +890,8 @@ struct InputPerformance {
     send_wait: LatencyHistogram,
     received_moves: u64,
     merged: u64,
+    /// 发送端被更新影子坐标取代、未上线路的移动帧数。
+    send_coalesced: u64,
 }
 
 impl InputPerformance {
@@ -899,13 +901,66 @@ impl InputPerformance {
         let send = self.send_wait.take();
         let received_moves = std::mem::take(&mut self.received_moves);
         let merged = std::mem::take(&mut self.merged);
+        let send_coalesced = std::mem::take(&mut self.send_coalesced);
         if capture.count == 0 && platform.count == 0 && send.count == 0 && received_moves == 0 {
             return;
         }
         tracing::info!(target: "mouseshare::input_perf",
-            ?capture, ?platform, ?send, received_moves, merged,
+            ?capture, ?platform, ?send, received_moves, merged, send_coalesced,
             "本机输入耗时窗口（微秒，分位数为桶上界；不能当作跨机端到端延迟）");
     }
+}
+
+/// 键鼠消息流的发送优先级：高于文件/剪贴板流的默认 0（quinn 数值越大越先发）。
+const INPUT_STREAM_PRIORITY: i32 = 1_000;
+
+/// 一次最多从本机捕获队列顺带取出的积压事件数；保证持续移动时仍定期回到
+/// select 循环处理心跳、停止与权限检查。
+const MAX_SEND_COALESCE: usize = 64;
+
+/// 输出是否只有发往对端的鼠标移动帧（无本机注入/动作/其他消息）。
+/// 移动帧携带绝对影子坐标，被同类更新帧取代时不丢失最终位置（TECH-REVIEW A-4）。
+fn is_pure_motion(out: &EngineOut) -> bool {
+    !out.to_peer.is_empty()
+        && out.inject.is_empty()
+        && out.actions.is_empty()
+        && out
+            .to_peer
+            .iter()
+            .all(|msg| matches!(msg, Msg::MouseMove(_)))
+}
+
+enum Coalesced {
+    /// `next` 取代了 `current`；值为被丢弃、不再发送的移动帧数。
+    Merged(u64),
+    /// `next` 是边界：返回必须先按原顺序执行的旧输出，`current` 换成 `next`。
+    Boundary(EngineOut),
+}
+
+/// 发送端合并：调用方保证 `current` 为纯移动输出。纯移动的 `next` 直接取代它；
+/// 按键、点击、滚轮、切屏等任何其他输出都是边界，保持原有先后顺序。
+fn coalesce_motion(current: &mut EngineOut, next: EngineOut) -> Coalesced {
+    if is_pure_motion(&next) {
+        let dropped = current.to_peer.len() as u64;
+        *current = next;
+        Coalesced::Merged(dropped)
+    } else {
+        Coalesced::Boundary(std::mem::replace(current, next))
+    }
+}
+
+fn feed_captured(
+    engine: &mut Engine,
+    captured_at: std::time::Instant,
+    ev: InputEvent,
+    input_stats: &mut InputPerformance,
+    key_stats: &mut KeyLinkStats,
+) -> EngineOut {
+    input_stats.capture_queue.record_since(captured_at);
+    if matches!(ev, InputEvent::Key { .. }) {
+        key_stats.cap += 1;
+    }
+    engine.feed_local(ev)
 }
 
 /// 跑一次会话：捕获→engine→网络→注入，直到断连或用户暂停（running=false）返回。
@@ -956,6 +1011,11 @@ async fn run_session<P: Platform>(
         return Ok(());
     };
     let mut send_stream = opened.map_err(|e| e.to_string())?;
+    // 键鼠流与文件/剪贴板流共用一条连接：设为最高发送优先级，大文件传输时
+    // 输入帧不排在文件块之后（文件流保持默认 0）。失败不影响功能，仅告警。
+    if let Err(error) = send_stream.set_priority(INPUT_STREAM_PRIORITY) {
+        tracing::warn!(target: "mouseshare::app", %error, "设置输入流优先级失败，继续使用默认优先级");
+    }
 
     // 交换屏幕尺寸（FR-203：用对端真实尺寸按比例映射）。先发以解开 accept 互等。
     let screen_message = Msg::from(ms_proto::ScreenInfo {
@@ -1213,12 +1273,25 @@ async fn run_session<P: Platform>(
                 }
             }
             Some((captured_at, ev)) = rx.recv() => {
-                input_stats.capture_queue.record_since(captured_at);
-                if matches!(ev, InputEvent::Key { .. }) {
-                    key_stats.cap += 1;
-                }
                 let prev = engine.state();
-                let out = engine.feed_local(ev);
+                let mut out = feed_captured(&mut engine, captured_at, ev, &mut input_stats, &mut key_stats);
+                // 发送端合并：网络或循环短暂繁忙时，本机已积压的移动只发最新影子坐标，
+                // 不把过时轨迹逐条排队重放；只取已到达事件，不等待凑帧。
+                let mut drained = 0;
+                while is_pure_motion(&out) && drained < MAX_SEND_COALESCE {
+                    let Ok((next_at, next)) = rx.try_recv() else { break };
+                    drained += 1;
+                    let next_out = feed_captured(&mut engine, next_at, next, &mut input_stats, &mut key_stats);
+                    match coalesce_motion(&mut out, next_out) {
+                        Coalesced::Merged(dropped) => {
+                            input_stats.send_coalesced = input_stats.send_coalesced.saturating_add(dropped);
+                        }
+                        Coalesced::Boundary(earlier) => {
+                            apply(earlier, &mut capture, &mut inject, &mut send_stream, &mut key_stats, &mut input_stats).await?;
+                            break;
+                        }
+                    }
+                }
                 let now = engine.state();
                 apply(out, &mut capture, &mut inject, &mut send_stream, &mut key_stats, &mut input_stats).await?;
                 status.set_local_locked(engine.local_locked());
@@ -1344,6 +1417,57 @@ mod tests {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../target/ui-status-tests")
             .join(uuid::Uuid::new_v4().to_string())
+    }
+
+    fn motion_out(seq: u32) -> EngineOut {
+        let mut out = EngineOut::default();
+        out.to_peer.push(Msg::MouseMove(ms_proto::MouseMove {
+            seq,
+            x: seq as f32,
+            y: 1.0,
+        }));
+        out
+    }
+
+    #[test]
+    fn 发送端合并_积压移动只发最新坐标_边界保持原顺序() {
+        let mut current = motion_out(1);
+        assert!(is_pure_motion(&current));
+        assert!(matches!(
+            coalesce_motion(&mut current, motion_out(2)),
+            Coalesced::Merged(1)
+        ));
+        assert!(matches!(
+            coalesce_motion(&mut current, motion_out(3)),
+            Coalesced::Merged(1)
+        ));
+        assert_eq!(current.to_peer, motion_out(3).to_peer, "只保留最新影子坐标");
+
+        // 按键是边界：先交出旧移动输出按原顺序执行，再处理按键，不得越过或丢弃。
+        let mut key = EngineOut::default();
+        key.to_peer.push(Msg::KeyEvent(ms_proto::KeyEvent {
+            hid: 4,
+            down: true,
+            shadow: (3.0, 1.0),
+        }));
+        let Coalesced::Boundary(earlier) = coalesce_motion(&mut current, key) else {
+            panic!("按键不能被合并");
+        };
+        assert_eq!(earlier.to_peer, motion_out(3).to_peer);
+        assert!(matches!(current.to_peer.as_slice(), [Msg::KeyEvent(_)]));
+        assert!(!is_pure_motion(&current), "按键输出不得再吞并后续移动");
+
+        // 带本机注入或动作（如交还时还原光标）的移动输出、空输出都不是纯移动。
+        let mut warp = motion_out(4);
+        warp.inject
+            .push(ms_core::engine::Inject::WarpTo { x: 0.0, y: 0.0 });
+        assert!(!is_pure_motion(&warp));
+        assert!(!is_pure_motion(&EngineOut::default()));
+        let mut current = motion_out(5);
+        assert!(matches!(
+            coalesce_motion(&mut current, warp),
+            Coalesced::Boundary(_)
+        ));
     }
 
     #[test]

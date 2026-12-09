@@ -130,3 +130,18 @@ async fn datagram_鼠标移动round_trip() {
     }
     assert_eq!(received, Some(msg), "datagram 鼠标移动 round-trip 失配");
 }
+
+#[tokio::test]
+async fn 输入流可设发送优先级且消息照常送达() {
+    let (client_conn, server_conn, _, _) = connect_pair().await;
+    let mut send = client_conn.open_msg_stream().await.unwrap();
+    send.set_priority(1_000).unwrap();
+    let message = Msg::MouseMove(MouseMove {
+        seq: 1,
+        x: 10.0,
+        y: 20.0,
+    });
+    send.send(&message).await.unwrap();
+    let mut recv = server_conn.accept_msg_stream().await.unwrap();
+    assert_eq!(recv.recv().await.unwrap(), Some(message));
+}

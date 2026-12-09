@@ -301,6 +301,14 @@ impl MsgSendStream {
             .map_err(|e| NetError::Stream(e.to_string()))
     }
 
+    /// 设置本流在同一连接内的发送优先级（quinn：数值越大越先发，默认 0）。
+    /// 只影响本端发送调度，不改变线路格式与协议。
+    pub fn set_priority(&self, priority: i32) -> Result<()> {
+        self.inner
+            .set_priority(priority)
+            .map_err(|e| NetError::Stream(e.to_string()))
+    }
+
     /// 正常结束流。
     pub async fn finish(&mut self) -> Result<()> {
         self.inner
