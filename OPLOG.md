@@ -242,3 +242,4 @@
 | 2026-12-09 | F-1041 协议 v3：DeviceInfo 互发机型，界面按对端真实机型绘制 | 新增 ALPN mouseshare/3 与消息 0x0C DeviceInfo{form,model}，仅协商 v3 时于 ScreenInfo 后发送；状态按对端指纹记录机型，工作区与设备列表显示；SPEC §3 同步 | 通过 353 passed | 本次提交 |
 | 2026-12-09 | F-1041 本机安装 | 等对端交回控制后替换（备份 dist/install-backups/2026-12-09-before-F-1041）；trusted=true、自动重连（对端旧版→protocol=1）、cert/key/trust 不变；识别线程去重 | 安装完成；待 Windows 换新版验证对端机型 | 本次提交 |
 | 2026-12-09 | F-1042 附近的设备：发现广播带电脑名/机型/系统/使用中，常驻搜索与列表选择连接 | mDNS TXT 新增可选 model/form/os/busy（SPEC §2，用户确认）；NearbyService 互控期间常驻广播+浏览写入 status，连接循环按 should_dial 规则从附近列表选址（已有配对时不再撞陌生设备）；界面新增附近的设备卡片，新配对设备以对端电脑名命名 | 通过 356 passed | 本次提交 |
+| 2026-12-09 | F-1042 本机安装 | 鼠标稳定停在 Windows 10 秒后替换（备份 dist/install-backups/2026-12-09-before-F-1042）；trusted=true、自动重连（对端旧版→protocol=1）、cert/key/trust 不变 | 安装完成；待 Windows 换新版验证附近设备 | 本次提交 |
