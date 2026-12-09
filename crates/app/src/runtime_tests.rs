@@ -147,6 +147,7 @@ impl ScreenInfo for FakeScreen {
     }
 }
 
+#[derive(Clone)]
 struct FakePlatform(Arc<FakeState>);
 
 impl Platform for FakePlatform {

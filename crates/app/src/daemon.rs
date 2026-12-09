@@ -81,7 +81,7 @@ impl LiveSettings {
     }
 }
 
-fn make_platform() -> impl Platform {
+fn make_platform() -> impl Platform + Clone + Send + 'static {
     #[cfg(target_os = "macos")]
     {
         ms_platform_macos::MacPlatform::new()
@@ -963,6 +963,64 @@ fn feed_captured(
     engine.feed_local(ev)
 }
 
+/// 会话例行检查的结果。系统权限/显示器查询偶发十几毫秒的阻塞，放在独立线程，
+/// 输入循环只读原子量，避免键鼠转发周期性卡顿。
+#[derive(Default)]
+struct SessionChecks {
+    permission_revoked: AtomicBool,
+    screen_changed: AtomicBool,
+    stop: AtomicBool,
+}
+
+/// 例行检查线程的刷新间隔；屏幕排列每两次检查一次，与原先节奏相当。
+const SESSION_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
+
+struct SessionChecker {
+    checks: Arc<SessionChecks>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl SessionChecker {
+    fn spawn<P: Platform + Send + 'static>(platform: P, own: Rect) -> std::io::Result<Self> {
+        let checks = Arc::new(SessionChecks::default());
+        let shared = Arc::clone(&checks);
+        let thread = std::thread::Builder::new()
+            .name("session-checks".into())
+            .spawn(move || {
+                let mut tick = 0u32;
+                while !shared.stop.load(Ordering::Acquire) {
+                    if !platform.has_input_permission() {
+                        shared.permission_revoked.store(true, Ordering::Release);
+                    }
+                    tick = tick.wrapping_add(1);
+                    if tick.is_multiple_of(2)
+                        && let Ok(current) =
+                            platform.screen_info().and_then(|mut s| s.virtual_screen())
+                        && session_safety::valid_screen(current.rect)
+                        && current.rect != own
+                    {
+                        shared.screen_changed.store(true, Ordering::Release);
+                    }
+                    std::thread::park_timeout(SESSION_CHECK_INTERVAL);
+                }
+            })?;
+        Ok(Self {
+            checks,
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Drop for SessionChecker {
+    fn drop(&mut self) {
+        self.checks.stop.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            thread.thread().unpark();
+            let _ = thread.join();
+        }
+    }
+}
+
 /// 捕获队列满时丢弃该事件是否必须重建会话：按键/点击丢失会卡键或卡按钮，
 /// 移动与滚轮只损失少量位移。
 fn drop_breaks_session(ev: &InputEvent) -> bool {
@@ -970,7 +1028,7 @@ fn drop_breaks_session(ev: &InputEvent) -> bool {
 }
 
 /// 跑一次会话：捕获→engine→网络→注入，直到断连或用户暂停（running=false）返回。
-async fn run_session<P: Platform>(
+async fn run_session<P: Platform + Clone + Send + 'static>(
     conn: &Conn,
     platform: &P,
     args: &Args,
@@ -1199,6 +1257,8 @@ async fn run_session<P: Platform>(
         None
     };
     let mut input_stats = InputPerformance::default();
+    let checker = SessionChecker::spawn(platform.clone(), own)
+        .map_err(|e| format!("启动会话检查线程失败：{e}"))?;
     let mut receiver = InputReceiver::new(recv_stream);
     let mut key_stats = KeyLinkStats::default();
     let mut key_stats_logged = (KeyLinkStats::default(), 0u64);
@@ -1220,6 +1280,14 @@ async fn run_session<P: Platform>(
                     return Err("输入队列拥塞，已释放按键并重建连接，避免遗漏抬键。".into());
                 }
                 previous_drops = drops;
+                if checker.checks.permission_revoked.load(Ordering::Acquire) {
+                    status.set_phase(ConnectionPhase::PermissionRequired);
+                    tracing::warn!(target: "mouseshare::app", reason = ?DisconnectReason::PermissionRevoked, "输入权限已撤销");
+                    return Err("辅助功能权限已撤销，已安全释放输入；请重新授权后连接。".into());
+                }
+                if checker.checks.screen_changed.load(Ordering::Acquire) {
+                    return Err("显示器排列或分辨率已变化，正在重新读取屏幕并连接。".into());
+                }
                 #[cfg(target_os = "macos")]
                 if power_state.load(Ordering::Acquire) != 0 {
                     let _ = tokio::time::timeout(std::time::Duration::from_millis(100), send_stream.send(&Msg::from(ms_proto::Suspend {}))).await;
@@ -1233,11 +1301,6 @@ async fn run_session<P: Platform>(
                 break;
             }
             _ = hb.tick() => {
-                if !platform.has_input_permission() {
-                    status.set_phase(ConnectionPhase::PermissionRequired);
-                    tracing::warn!(target: "mouseshare::app", reason = ?DisconnectReason::PermissionRevoked, "输入权限已撤销");
-                    return Err("辅助功能权限已撤销，已安全释放输入；请重新授权后连接。".into());
-                }
                 if heartbeat.tick() {
                     tracing::warn!(target: "mouseshare::app", reason = ?DisconnectReason::HeartbeatTimeout, "连续三次无心跳响应");
                     return Err("对端未响应心跳，已释放输入并准备重连。".into());
@@ -1246,12 +1309,6 @@ async fn run_session<P: Platform>(
                 send_measured(&mut send_stream, &Msg::from(Ping { seq, t0: 0 }), &mut input_stats).await?;
                 screen_tick += 1;
                 if screen_tick.is_multiple_of(5) { input_stats.report(); }
-                if screen_tick.is_multiple_of(2)
-                    && let Ok(current) = platform.screen_info().and_then(|mut s| s.virtual_screen())
-                    && session_safety::valid_screen(current.rect) && current.rect != own
-                {
-                    return Err("显示器排列或分辨率已变化，正在重新读取屏幕并连接。".into());
-                }
                 status.set_rtt_ms(conn.rtt_ms());
                 // 设置即时生效：每秒重读共享配置，引擎相关项有变化则热应用（无需重启互控）。
                 let cur = LiveSettings::from_config(config);

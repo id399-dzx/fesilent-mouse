@@ -56,6 +56,7 @@ mod imp {
     use crate::screen::MacScreenInfo;
     use crate::secure_store::MacSecureStore;
 
+    #[derive(Debug, Clone, Copy)]
     pub struct MacPlatform;
 
     impl MacPlatform {

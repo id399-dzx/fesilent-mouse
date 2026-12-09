@@ -103,6 +103,7 @@ mod imp {
     use crate::screen::WinScreenInfo;
     use crate::secure_store::WinSecureStore;
 
+    #[derive(Debug, Clone, Copy)]
     pub struct WinPlatform;
 
     impl WinPlatform {
