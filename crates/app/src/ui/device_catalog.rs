@@ -650,6 +650,260 @@ impl App {
         self.connection_notice = Some(format!("已与「{}」互换位置", other.name));
     }
 
+    /// 「附近的设备」：同一局域网里正在广播的 Fesilent Mouse。只用于展示与选择；
+    /// 连接仍走已配对校验或两端核对配对码。
+    pub(super) fn draw_nearby_devices(
+        &mut self,
+        ui: &mut egui::Ui,
+        cfg: &mut Config,
+        dirty: &mut bool,
+    ) {
+        let running = self.handle.is_running();
+        let peers = self.handle.status.nearby();
+        let transferring = transfers::center().has_active();
+        let connected_fp = self
+            .handle
+            .status
+            .connected()
+            .then(|| self.handle.status.peer_fingerprint())
+            .flatten()
+            .map(|fp| ms_core::topology::DeviceId::from_fingerprint(fp).to_string());
+        let pair_target = self.handle.status.pair_target();
+        // 当前连接 → 已配对 → 可连接 → 使用中，同组按名称。
+        let mut peers = peers;
+        peers.sort_by_key(|peer| {
+            let current = connected_fp
+                .as_deref()
+                .is_some_and(|fp| fp.starts_with(&peer.device_id));
+            let paired = cfg
+                .devices
+                .records
+                .iter()
+                .any(|r| r.fingerprint.starts_with(&peer.device_id));
+            (!current, !paired, peer.busy, peer.name.clone())
+        });
+        card(ui, "", "", |ui| {
+            ui.allocate_ui_with_layout(
+                Vec2::new(ui.available_width(), 30.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.label(medium_text("附近的设备", 16.0));
+                    tag_pill(ui, &format!("{} 台", peers.len()), MUTED, TRACK);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let (text, color) = if running {
+                            ("正在局域网中搜索", GREEN)
+                        } else {
+                            ("启用互控后开始搜索", MUTED)
+                        };
+                        ui.label(RichText::new(text).size(12.0).color(color));
+                        let (dot, _) =
+                            ui.allocate_exact_size(Vec2::splat(8.0), egui::Sense::hover());
+                        let pulse = if running {
+                            let t = ui.ctx().input(|i| i.time);
+                            ui.ctx()
+                                .request_repaint_after(std::time::Duration::from_millis(60));
+                            0.55 + 0.45 * ((t * 2.4).sin() as f32 * 0.5 + 0.5)
+                        } else {
+                            1.0
+                        };
+                        ui.painter()
+                            .circle_filled(dot.center(), 3.5, color.gamma_multiply(pulse));
+                    });
+                },
+            );
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new(
+                    "同一局域网里打开了 Fesilent Mouse 的电脑会出现在这里；配对需两台各点一次并核对配对码。",
+                )
+                .size(12.5)
+                .color(MUTED),
+            );
+            ui.add_space(10.0);
+            if peers.is_empty() {
+                surface_well(ui, |ui| {
+                    ui.label(
+                        RichText::new(if running {
+                            "暂未发现其他设备。请在另一台电脑上打开 Fesilent Mouse 并启用互控；路由器开启 AP 隔离或不在同一网段时，请在下方「高级连接与配对」里填写 IP。"
+                        } else {
+                            "互控已暂停，暂不搜索附近设备。"
+                        })
+                        .size(12.5)
+                        .color(MUTED),
+                    );
+                });
+                return;
+            }
+            for peer in &peers {
+                let record = cfg
+                    .devices
+                    .records
+                    .iter()
+                    .find(|r| r.fingerprint.starts_with(&peer.device_id))
+                    .cloned();
+                let is_current = connected_fp
+                    .as_deref()
+                    .is_some_and(|fp| fp.starts_with(&peer.device_id));
+                let pairing_this = pair_target.as_deref() == Some(peer.device_id.as_str());
+                ui.push_id(&peer.device_id, |ui| {
+                    egui::Frame::new()
+                        .fill(if is_current {
+                            PURPLE_WASH
+                        } else {
+                            SURFACE_SUBTLE
+                        })
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            if is_current {
+                                PURPLE_BORDER
+                            } else {
+                                BORDER_SUBTLE
+                            },
+                        ))
+                        .corner_radius(12)
+                        .inner_margin(egui::Margin::symmetric(12, 10))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(ui.available_width(), 40.0),
+                                Layout::left_to_right(Align::Center),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.x = 10.0;
+                                    let form = peer.form.map_or(
+                                        crate::device_model::DeviceForm::Display,
+                                        crate::device_model::DeviceForm::from_code,
+                                    );
+                                    device_glyph(ui, form, is_current);
+                                    ui.vertical(|ui| {
+                                        ui.spacing_mut().item_spacing.y = 2.0;
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                            let name = if peer.name.is_empty() {
+                                                "Fesilent Mouse"
+                                            } else {
+                                                peer.name.as_str()
+                                            };
+                                            ui.add(
+                                                egui::Label::new(medium_text(name, 14.0))
+                                                    .truncate(),
+                                            );
+                                            if is_current {
+                                                tag_pill(ui, "当前连接", PURPLE, Color32::WHITE);
+                                            } else if peer.busy {
+                                                tag_pill(ui, "使用中", AMBER, Color32::WHITE);
+                                            }
+                                            if record.is_some() {
+                                                tag_pill(ui, "已配对", GREEN, Color32::WHITE);
+                                            } else if pairing_this {
+                                                tag_pill(ui, "等待配对", PURPLE, Color32::WHITE);
+                                            } else {
+                                                tag_pill(ui, "未配对", MUTED, Color32::WHITE);
+                                            }
+                                        });
+                                        ui.label(
+                                            RichText::new(nearby_summary(peer))
+                                                .size(12.0)
+                                                .color(MUTED),
+                                        );
+                                    });
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        self.nearby_action(
+                                            ui,
+                                            cfg,
+                                            dirty,
+                                            peer,
+                                            record.as_ref(),
+                                            is_current,
+                                            pairing_this,
+                                            transferring || !running,
+                                        );
+                                    });
+                                },
+                            );
+                        });
+                    ui.add_space(6.0);
+                });
+            }
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nearby_action(
+        &mut self,
+        ui: &mut egui::Ui,
+        cfg: &mut Config,
+        dirty: &mut bool,
+        peer: &ms_net::PeerInfo,
+        record: Option<&DeviceRecord>,
+        is_current: bool,
+        pairing_this: bool,
+        blocked: bool,
+    ) {
+        if is_current {
+            ui.label(RichText::new("已连接").size(12.5).color(PURPLE));
+            return;
+        }
+        let blocked_reason = if !self.handle.is_running() {
+            Some("先启用互控。")
+        } else if blocked {
+            Some("请先完成或取消文件传输。")
+        } else if peer.busy {
+            Some("这台电脑正在与其他设备互控，结束后再试。")
+        } else {
+            None
+        };
+        match record {
+            Some(record) => {
+                let reason = blocked_reason.or_else(|| {
+                    record
+                        .placement
+                        .is_none()
+                        .then_some("先在「我的设备」里为它设置屏幕方位。")
+                });
+                if ui
+                    .add_enabled_ui(reason.is_none(), |ui| compact_button(ui, "连接"))
+                    .inner
+                    .on_disabled_hover_text(reason.unwrap_or_default())
+                    .clicked()
+                {
+                    let fingerprint = record.fingerprint.clone();
+                    self.connect_saved_device(cfg, dirty, &fingerprint);
+                }
+            }
+            None if pairing_this => {
+                if compact_button(ui, "取消配对").clicked() {
+                    self.handle.status.allow_add_device(false);
+                    self.connection_notice = Some("已取消配对。".into());
+                }
+            }
+            None => {
+                if ui
+                    .add_enabled_ui(blocked_reason.is_none(), |ui| compact_button(ui, "配对"))
+                    .inner
+                    .on_disabled_hover_text(blocked_reason.unwrap_or_default())
+                    .on_hover_text(
+                        "在另一台电脑的「附近的设备」里也点「配对」，然后核对两端的 6 位配对码。",
+                    )
+                    .clicked()
+                {
+                    self.add_saved_device(cfg, dirty);
+                    self.handle
+                        .status
+                        .set_pair_target(Some(peer.device_id.clone()));
+                    let name = if peer.name.is_empty() {
+                        "这台电脑"
+                    } else {
+                        peer.name.as_str()
+                    };
+                    self.connection_notice = Some(format!(
+                        "正在与「{name}」配对：请在那台电脑的「附近的设备」里也点「配对」，再核对两端配对码。"
+                    ));
+                }
+            }
+        }
+    }
+
     fn connect_saved_device(&mut self, cfg: &mut Config, dirty: &mut bool, fingerprint: &str) {
         if transfers::center().has_active() {
             self.form_error = Some("请先完成或取消文件传输，再切换设备。".into());
@@ -768,6 +1022,119 @@ impl App {
         self.handle.forget_device(id.fingerprint());
         self.form_error = None;
         self.connection_notice = Some("正在移除本机的设备配对。".into());
+    }
+}
+
+/// 附近设备第二行：型号 · 系统 · 地址；旧版本广播没有机型。
+fn nearby_summary(peer: &ms_net::PeerInfo) -> String {
+    let mut parts = Vec::new();
+    match &peer.model {
+        Some(model) => parts.push(model.clone()),
+        None => parts.push("旧版本".to_owned()),
+    }
+    match peer.os.as_deref() {
+        Some("macos") => parts.push("macOS".to_owned()),
+        Some("windows") => parts.push("Windows".to_owned()),
+        _ => {}
+    }
+    if let Some(addr) = peer.addrs.first() {
+        parts.push(addr.to_string());
+    }
+    parts.join(" · ")
+}
+
+/// 列表里的小号设备外观图标（与工作区同一套外观分类）。
+fn device_glyph(ui: &mut egui::Ui, form: crate::device_model::DeviceForm, active: bool) {
+    use crate::device_model::DeviceForm;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(34.0, 30.0), egui::Sense::hover());
+    let painter = ui.painter();
+    let line = if active {
+        PURPLE
+    } else {
+        Color32::from_rgb(150, 158, 178)
+    };
+    let stroke = Stroke::new(1.4_f32, line);
+    let c = rect.center();
+    match form {
+        DeviceForm::Laptop => {
+            let screen =
+                egui::Rect::from_center_size(c - Vec2::new(0.0, 3.0), Vec2::new(22.0, 14.0));
+            painter.rect_stroke(screen, 2.5, stroke, egui::StrokeKind::Inside);
+            painter.line_segment(
+                [
+                    egui::pos2(screen.left() - 4.0, screen.bottom() + 3.0),
+                    egui::pos2(screen.right() + 4.0, screen.bottom() + 3.0),
+                ],
+                Stroke::new(2.0_f32, line),
+            );
+        }
+        DeviceForm::AllInOne => {
+            let screen =
+                egui::Rect::from_center_size(c - Vec2::new(0.0, 4.0), Vec2::new(22.0, 16.0));
+            painter.rect_stroke(screen, 2.5, stroke, egui::StrokeKind::Inside);
+            painter.line_segment(
+                [
+                    egui::pos2(screen.left(), screen.bottom() - 4.0),
+                    egui::pos2(screen.right(), screen.bottom() - 4.0),
+                ],
+                Stroke::new(1.0_f32, line),
+            );
+            painter.line_segment(
+                [
+                    screen.center_bottom(),
+                    screen.center_bottom() + Vec2::new(0.0, 5.0),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    screen.center_bottom() + Vec2::new(-5.0, 5.0),
+                    screen.center_bottom() + Vec2::new(5.0, 5.0),
+                ],
+                stroke,
+            );
+        }
+        _ => {
+            let shift = if matches!(form, DeviceForm::CompactDesktop | DeviceForm::Tower) {
+                -4.0
+            } else {
+                0.0
+            };
+            let screen =
+                egui::Rect::from_center_size(c + Vec2::new(shift, -4.0), Vec2::new(20.0, 14.0));
+            painter.rect_stroke(screen, 2.5, stroke, egui::StrokeKind::Inside);
+            painter.line_segment(
+                [
+                    screen.center_bottom(),
+                    screen.center_bottom() + Vec2::new(0.0, 4.0),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    screen.center_bottom() + Vec2::new(-5.0, 4.0),
+                    screen.center_bottom() + Vec2::new(5.0, 4.0),
+                ],
+                stroke,
+            );
+            match form {
+                DeviceForm::CompactDesktop => {
+                    let mini = egui::Rect::from_min_size(
+                        egui::pos2(screen.right() + 2.0, screen.bottom()),
+                        Vec2::new(9.0, 4.0),
+                    );
+                    painter.rect_stroke(mini, 1.5, stroke, egui::StrokeKind::Inside);
+                }
+                DeviceForm::Tower => {
+                    let tower = egui::Rect::from_min_size(
+                        egui::pos2(screen.right() + 3.0, screen.top() + 2.0),
+                        Vec2::new(6.0, 16.0),
+                    );
+                    painter.rect_stroke(tower, 1.5, stroke, egui::StrokeKind::Inside);
+                }
+                _ => {}
+            }
+        }
     }
 }
 

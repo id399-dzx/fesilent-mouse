@@ -4,14 +4,13 @@
 //! 已信任对端免核对配对码；图形界面首次配对需人工确认，headless 保留 TOFU。
 //! 已配对后陌生指纹拒连（验收标准 6，T-703）；可从界面解除配对。屏幕尺寸经 CLI/配置。
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ms_core::engine::{EdgeConfig, Engine, EngineOut};
 use ms_core::input_map::{ModifierMode, Shortcut};
-use ms_net::discovery::Discovery;
 use ms_net::quic::{Conn, MsgSendStream};
 use ms_net::{Backoff, DisconnectReason, Endpoint, HeartbeatTracker, Identity, TrustStore};
 use ms_platform::{ClipboardAccess, InputCapture, InputEvent, InputInject, Platform, Rect};
@@ -349,6 +348,21 @@ async fn run_async(
         e.to_string()
     })?;
     let trust_path = data_dir().map(|d| d.join("trust.json"));
+    // 互控启用期间常驻广播与浏览，界面「附近的设备」和自动连接都读这份结果。
+    // 失败（无网卡/多播被拦）不阻止手动直连。
+    let mut nearby = match crate::nearby::NearbyService::start(
+        &discovery_id(&id),
+        args.connect.is_none().then_some(port),
+        Arc::clone(&status),
+    )
+    .await
+    {
+        Ok(service) => Some(service),
+        Err(error) => {
+            tracing::warn!(target: "mouseshare::app", %error, "局域网发现不可用，仅支持手动直连");
+            None
+        }
+    };
 
     // 自动重连循环：会话因断连结束、但仍处「启用」态（running=true）时回到发现/重连，
     // 只有用户暂停（running=false）才真正退出。这样一端暂停不会永久拖垮对端，且 Wi-Fi
@@ -450,6 +464,9 @@ async fn run_async(
             }
         }
         backoff.reset();
+        if let Some(service) = nearby.as_mut() {
+            service.set_busy(true);
+        }
 
         // Windows：DSCP 不能经 setsockopt（系统忽略），连接建立后把底层 UDP socket 挂到
         // qWAVE QoS flow（EF 优先级，NFR-08/T-708），guard 持有到本次会话结束、重连时对
@@ -492,6 +509,9 @@ async fn run_async(
             Ok(()) => {}
         }
         conn.close(); // 捕获启动前的错误也必须终止旧接收连接。
+        if let Some(service) = nearby.as_mut() {
+            service.set_busy(false);
+        }
         // 网络会话结束后旧传输不应跟随下一次连接继续等待确认。
         transfers::center().cancel_active();
         status.set_connected(false);
@@ -534,64 +554,93 @@ async fn establish_conn(
             _ = wait_for_stop(running) => Ok(None),
         };
     }
-    // mDNS 自动发现：广播本机 + 浏览对端；device_id 较小的一方主动连接、较大的监听，
-    // 避免双向连接。同时仍 accept（手动 --connect 的对端也能连进来）。device_id 用身份
-    // 指纹前 16 字节 hex（≤63 字节符合 DNS label；稳定唯一）。
-    let own_id: String = id.fingerprint()[..16]
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
+    // mDNS 自动发现：常驻广播/浏览由 NearbyService 维护到 status；这里每 300ms 看一次
+    // 附近设备快照。device_id 较小的一方主动连接、较大的监听，避免双向连接；同时仍
+    // accept（手动 --connect 的对端也能连进来）。正在与他人会话（busy）的设备跳过。
+    let own_id = discovery_id(id);
     let known_trust: TrustStore = data_dir()
         .and_then(|p| std::fs::read(p.join("trust.json")).ok())
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default();
-    let mut disco = Discovery::new().map_err(|e| e.to_string())?;
-    disco
-        .advertise(&own_id, "Fesilent Mouse", port)
-        .map_err(|e| e.to_string())?;
-    let mut rx = disco.browse(own_id.clone()).map_err(|e| e.to_string())?;
     tracing::info!(target: "mouseshare::app", port, "监听中，mDNS 自动发现（同网段另一台开着会自动连）");
     let conn = loop {
+        let adding = status.adding_device();
+        let pair_target = status.pair_target();
+        let candidate = status.nearby().into_iter().find(|peer| {
+            should_dial(
+                peer,
+                &own_id,
+                adding,
+                pair_target.as_deref(),
+                selected_target,
+                &known_trust,
+            )
+        });
+        if let Some(peer) = candidate
+            && let Some(ip) = peer.addrs.first()
+        {
+            let sa = SocketAddr::new(*ip, peer.port);
+            status.set_peer_address(sa.to_string());
+            status.set_phase(if reconnecting {
+                ConnectionPhase::Reconnecting
+            } else {
+                ConnectionPhase::Connecting
+            });
+            tracing::info!(target: "mouseshare::app", name = %peer.name, addr = %sa, "发现对端，连接中");
+            let connection = tokio::select! {
+                connection = ep.connect(sa) => connection,
+                _ = wait_for_stop(running) => return Ok(None),
+            };
+            break connection.map_err(|e| e.to_string())?;
+        }
         tokio::select! {
             accepted = ep.accept() => {
                 break accepted.ok_or("endpoint 已关闭")?.map_err(|e| e.to_string())?;
             }
-            peer = rx.recv() => {
-                if let Some(peer) = peer
-                    && (!status.adding_device() || !known_trust.contains_discovery_id(&peer.device_id))
-                    && selected_target.is_none_or(|target| target.starts_with(&peer.device_id))
-                    && own_id.as_str() < peer.device_id.as_str()
-                    && let Some(ip) = peer.addrs.first()
-                {
-                    let sa = SocketAddr::new(*ip as IpAddr, peer.port);
-                    status.set_peer_address(sa.to_string());
-                    status.set_phase(if reconnecting {
-                        ConnectionPhase::Reconnecting
-                    } else {
-                        ConnectionPhase::Connecting
-                    });
-                    tracing::info!(target: "mouseshare::app", name = %peer.name, addr = %sa, "发现对端，连接中");
-                    let connection = tokio::select! {
-                        connection = ep.connect(sa) => connection,
-                        _ = wait_for_stop(running) => {
-                            disco.shutdown();
-                            return Ok(None);
-                        },
-                    };
-                    break connection.map_err(|e| e.to_string())?;
-                }
-            }
             _ = tokio::time::sleep(std::time::Duration::from_millis(300)) => {
                 if !running.load(Ordering::Acquire) {
-                    disco.shutdown();
                     tracing::info!(target: "mouseshare::app", "已暂停（发现等待时退出）");
                     return Ok(None);
                 }
             }
         }
     };
-    disco.shutdown();
     Ok(Some(conn))
+}
+
+/// 是否主动连接这台附近设备（纯函数，可单测）。
+/// - 使用中（busy）或设备号不小于本机的不主动连（对方会来连，避免双向连接）；
+/// - 用户点了「配对」：只连那一台未配对设备；
+/// - 旧「添加设备」模式：连任意未配对设备；
+/// - 平时：已有配对记录时只连已配对设备，不反复撞未配对设备的配对拒绝；
+///   全新安装（无配对）仍自动连，进入首次配对核对；
+/// - 已选定目标时只连该目标。
+fn should_dial(
+    peer: &ms_net::PeerInfo,
+    own_id: &str,
+    adding: bool,
+    pair_target: Option<&str>,
+    selected_target: Option<&str>,
+    trust: &TrustStore,
+) -> bool {
+    if peer.busy || own_id >= peer.device_id.as_str() {
+        return false;
+    }
+    let known = trust.contains_discovery_id(&peer.device_id);
+    let wanted = match pair_target {
+        Some(target) => target == peer.device_id && !known,
+        None if adding => !known,
+        None => known || trust.is_empty(),
+    };
+    wanted && selected_target.is_none_or(|target| target.starts_with(&peer.device_id))
+}
+
+/// 广播用的设备号：身份指纹前 16 字节 hex（≤63 字节符合 DNS label；稳定唯一）。
+fn discovery_id(id: &Identity) -> String {
+    id.fingerprint()[..16]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 async fn wait_for_stop(running: &AtomicBool) {
@@ -1671,6 +1720,119 @@ async fn apply(
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    fn nearby_peer(id: &str, busy: bool) -> ms_net::PeerInfo {
+        ms_net::PeerInfo {
+            device_id: id.into(),
+            name: "书房电脑".into(),
+            proto_ver: 1,
+            addrs: vec!["192.168.1.20".parse().unwrap()],
+            port: 53728,
+            model: None,
+            form: None,
+            os: None,
+            busy,
+        }
+    }
+
+    #[test]
+    fn 附近设备_主动连接规则() {
+        let own = "1".repeat(32);
+        let known_id = "a".repeat(32);
+        let new_id = "b".repeat(32);
+        let mut trust = TrustStore::new();
+        // 全新安装：自动连发现的设备（进入首次配对）
+        assert!(should_dial(
+            &nearby_peer(&new_id, false),
+            &own,
+            false,
+            None,
+            None,
+            &trust
+        ));
+        // 使用中或设备号更小的不主动连
+        assert!(!should_dial(
+            &nearby_peer(&new_id, true),
+            &own,
+            false,
+            None,
+            None,
+            &trust
+        ));
+        assert!(!should_dial(
+            &nearby_peer(&own, false),
+            &"f".repeat(32),
+            false,
+            None,
+            None,
+            &trust
+        ));
+        let mut fp = [0xaa_u8; 32];
+        fp[31] = 1;
+        trust.trust(&fp);
+        assert!(trust.contains_discovery_id(&known_id));
+        // 已有配对：平时只连已配对，不撞陌生设备
+        assert!(should_dial(
+            &nearby_peer(&known_id, false),
+            &own,
+            false,
+            None,
+            None,
+            &trust
+        ));
+        assert!(!should_dial(
+            &nearby_peer(&new_id, false),
+            &own,
+            false,
+            None,
+            None,
+            &trust
+        ));
+        // 点了配对：只连那台未配对设备
+        assert!(should_dial(
+            &nearby_peer(&new_id, false),
+            &own,
+            true,
+            Some(&new_id),
+            None,
+            &trust
+        ));
+        assert!(!should_dial(
+            &nearby_peer(&known_id, false),
+            &own,
+            true,
+            Some(&new_id),
+            None,
+            &trust
+        ));
+        // 添加模式：任意未配对设备
+        assert!(should_dial(
+            &nearby_peer(&new_id, false),
+            &own,
+            true,
+            None,
+            None,
+            &trust
+        ));
+        assert!(!should_dial(
+            &nearby_peer(&known_id, false),
+            &own,
+            true,
+            None,
+            None,
+            &trust
+        ));
+        // 已选目标只连目标
+        let target = format!("{known_id}{}", "0".repeat(32));
+        assert!(should_dial(
+            &nearby_peer(&known_id, false),
+            &own,
+            false,
+            None,
+            Some(&target),
+            &trust
+        ));
+    }
 
     fn scratch_dir() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))

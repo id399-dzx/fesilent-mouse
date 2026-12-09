@@ -21,6 +21,7 @@ mod input_metrics;
 mod input_transport;
 mod layout_profiles;
 mod logging;
+mod nearby;
 mod record;
 mod selftest;
 mod session_safety;

@@ -37,7 +37,7 @@
 |---|---|---|
 | QUIC 监听端口（默认） | **UDP 53728** | 可在配置中改；避开常用端口与 Synergy 的 24800 |
 | mDNS 服务类型 | `_mouseshare._udp.local.` | |
-| mDNS TXT 字段 | `ver`（协议版本）、`id`（device_id）、`name`（设备名） | |
+| mDNS TXT 字段 | `ver`（协议版本）、`id`（device_id）、`name`（电脑名）；可选 `model`（机型名）、`form`（外观编号，同 DeviceInfo）、`os`（`macos`/`windows`）、`busy`（`1` 正在会话） | 可选字段 2026-12-09 F-1042 经用户确认新增：旧版忽略未知字段、缺省按未知/空闲处理；文本 ≤63 字符。发现广播只用于展示与选址，不授予信任 |
 | 协议版本 `proto_ver` | 从 `1` 起，u16 | 不兼容变更 +1 |
 | 心跳间隔 / 判死 | 1s / 连续 3 次无 Pong（3s） | FR-601 |
 | QUIC idle timeout | 8s | DEVELOPMENT.md §4.4 |

@@ -300,6 +300,44 @@ impl DaemonHandle {
                     ConnectionPhase::Discovering
                 },
             );
+            if std::env::var("FESILENT_UI_PREVIEW_DEVICES").ok().as_deref() == Some("1") {
+                // 预览样例：一台已配对、一台未配对、一台旧版本且正在使用。
+                for (id, name, model, form, os, busy) in [
+                    (
+                        "01".repeat(16),
+                        "书房电脑 · 预览",
+                        Some("ThinkPad X1 Carbon"),
+                        Some(1),
+                        Some("windows"),
+                        false,
+                    ),
+                    (
+                        "c3".repeat(16),
+                        "客厅 iMac · 预览",
+                        Some("iMac"),
+                        Some(2),
+                        Some("macos"),
+                        false,
+                    ),
+                    ("e7".repeat(16), "Fesilent Mouse", None, None, None, true),
+                ] {
+                    self.status.upsert_nearby(ms_net::PeerInfo {
+                        device_id: id,
+                        name: name.into(),
+                        proto_ver: 1,
+                        addrs: vec![
+                            "192.168.3.20"
+                                .parse()
+                                .unwrap_or(std::net::IpAddr::from([127, 0, 0, 1])),
+                        ],
+                        port: 53728,
+                        model: model.map(str::to_owned),
+                        form,
+                        os: os.map(str::to_owned),
+                        busy,
+                    });
+                }
+            }
             return;
         }
         let Ok(mut cfg) = self.config.lock().map(|c| c.clone()) else {

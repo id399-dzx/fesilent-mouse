@@ -61,6 +61,10 @@ pub struct ConnStatus {
     screens: Mutex<Option<ScreenPair>>,
     /// 对端（证书指纹）通过 DeviceInfo 报告的机型；旧版本对端不发送。
     peer_model: Mutex<Option<([u8; 32], crate::device_model::DeviceModel)>>,
+    /// 局域网内正在广播的其他设备（按发现 ID）。
+    nearby: Mutex<std::collections::BTreeMap<String, ms_net::PeerInfo>>,
+    /// 用户在「附近的设备」里点了配对的目标；添加模式下只连它。
+    pair_target: Mutex<Option<String>>,
 }
 
 /// 本机与对端屏幕尺寸。
@@ -90,6 +94,8 @@ impl ConnStatus {
             add_device: AtomicBool::new(false),
             screens: Mutex::new(None),
             peer_model: Mutex::new(None),
+            nearby: Mutex::new(std::collections::BTreeMap::new()),
+            pair_target: Mutex::new(None),
         }
     }
 
@@ -233,6 +239,58 @@ impl ConnStatus {
     }
     pub fn allow_add_device(&self, allowed: bool) {
         self.add_device.store(allowed, Ordering::Release);
+        if !allowed {
+            self.set_pair_target(None);
+        }
+    }
+
+    pub fn set_pair_target(&self, device_id: Option<String>) {
+        *self.pair_target.lock().unwrap_or_else(|e| e.into_inner()) = device_id;
+    }
+
+    pub fn pair_target(&self) -> Option<String> {
+        self.pair_target
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn upsert_nearby(&self, peer: ms_net::PeerInfo) {
+        self.nearby
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(peer.device_id.clone(), peer);
+    }
+
+    pub fn remove_nearby(&self, device_id: &str) {
+        self.nearby
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(device_id);
+    }
+
+    pub fn clear_nearby(&self) {
+        self.nearby
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    /// 附近设备快照，按名称排序（同名按 ID），界面与连接循环顺序一致。
+    pub fn nearby(&self) -> Vec<ms_net::PeerInfo> {
+        let mut list: Vec<_> = self
+            .nearby
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        list.sort_by(|a, b| {
+            a.name
+                .cmp(&b.name)
+                .then_with(|| a.device_id.cmp(&b.device_id))
+        });
+        list
     }
     pub(crate) fn adding_device(&self) -> bool {
         self.add_device.load(Ordering::Acquire)

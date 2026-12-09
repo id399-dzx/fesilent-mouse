@@ -48,6 +48,32 @@ pub fn local() -> Option<&'static DeviceModel> {
     LOCAL.get()
 }
 
+/// 电脑名（局域网列表里给其他设备看的名字）。macOS 取「共享」里的电脑名，
+/// Windows 取 COMPUTERNAME；都取不到时用主机名，最后回落为型号名。
+pub fn computer_name() -> &'static str {
+    static NAME: OnceLock<String> = OnceLock::new();
+    NAME.get_or_init(|| {
+        #[cfg(target_os = "macos")]
+        let name = std::process::Command::new("/usr/sbin/scutil")
+            .args(["--get", "ComputerName"])
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned());
+        #[cfg(target_os = "windows")]
+        let name = std::env::var("COMPUTERNAME").ok();
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        let name: Option<String> = None;
+        name.filter(|n| !n.trim().is_empty())
+            .or_else(|| {
+                std::env::var("HOSTNAME")
+                    .ok()
+                    .filter(|n| !n.trim().is_empty())
+            })
+            .unwrap_or_else(|| local_or_detect().name.clone())
+    })
+}
+
 /// 本机机型，尚未识别时就地识别（阻塞约 70ms，只在后台线程调用）。
 pub fn local_or_detect() -> &'static DeviceModel {
     LOCAL.get_or_init(detect)

@@ -296,7 +296,18 @@ impl App {
         {
             let hex = ms_core::topology::DeviceId::from_fingerprint(fp).to_string();
             if cfg.devices.record(&hex).is_none() {
-                let name = format!("设备 {}", cfg.devices.records.len() + 1);
+                // 名称优先用对端广播的电脑名，其次是它报告的机型，最后才是编号。
+                let nearby_name = self
+                    .handle
+                    .status
+                    .nearby()
+                    .into_iter()
+                    .find(|peer| hex.starts_with(&peer.device_id))
+                    .map(|peer| peer.name)
+                    .filter(|name| !name.is_empty() && name != "Fesilent Mouse");
+                let name = nearby_name
+                    .or_else(|| self.handle.status.peer_model(fp).map(|model| model.name))
+                    .unwrap_or_else(|| format!("设备 {}", cfg.devices.records.len() + 1));
                 let legacy_side = match cfg.side.as_str() {
                     "left" => ms_proto::Edge::Left,
                     "top" => ms_proto::Edge::Top,
@@ -1314,7 +1325,11 @@ impl App {
             self.draw_device_catalog(ui, cfg, dirty);
         }
 
-        // 3. 底部整宽收起态：高级连接与配对（删去无意义的布局方案，界面清爽无冗余）
+        // 3. 整宽：局域网里的附近设备
+        ui.add_space(12.0);
+        self.draw_nearby_devices(ui, cfg, dirty);
+
+        // 4. 底部整宽收起态：高级连接与配对（删去无意义的布局方案，界面清爽无冗余）
         ui.add_space(12.0);
         self.draw_connection_details(ui, cfg);
     }
