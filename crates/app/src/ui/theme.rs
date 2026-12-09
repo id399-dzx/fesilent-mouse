@@ -40,8 +40,50 @@ pub(super) fn native_material() -> bool {
     NATIVE_MATERIAL.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// 原生材质上的浅色薄雾：保证文字对比度，同时保留材质的通透感。
-const MATERIAL_HAZE: Color32 = rgba(245, 247, 252, 118);
+/// 原生材质上的极薄浅雾：只压一点点亮度保证文字对比，桌面色彩基本原样透出。
+const MATERIAL_HAZE: Color32 = rgba(245, 247, 252, 38);
+
+/// 卡片统一圆角。
+pub(super) const CARD_RADIUS: u8 = 18;
+
+/// 卡片玻璃底色：原生材质下为半透白（液态玻璃），否则保持近不透明白卡。
+fn card_fill() -> Color32 {
+    if native_material() {
+        rgba(255, 255, 255, 150)
+    } else {
+        rgba(255, 255, 255, 238)
+    }
+}
+
+/// 顶栏/底栏玻璃底色。
+pub(super) fn bar_fill() -> Color32 {
+    if native_material() {
+        rgba(255, 255, 255, 96)
+    } else {
+        rgba(255, 255, 255, 228)
+    }
+}
+
+/// 空间排列点阵画布底色：原生材质下只轻压一层，让卡片玻璃透出。
+pub(super) fn canvas_fill() -> Color32 {
+    if native_material() {
+        rgba(246, 248, 253, 70)
+    } else {
+        SURFACE_SUBTLE
+    }
+}
+
+/// 竖向两色渐变矩形（顶点色插值，无纹理）。
+fn vertical_gradient(painter: &egui::Painter, rect: egui::Rect, top: Color32, bottom: Color32) {
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(rect.left_top(), top);
+    mesh.colored_vertex(rect.right_top(), top);
+    mesh.colored_vertex(rect.left_bottom(), bottom);
+    mesh.colored_vertex(rect.right_bottom(), bottom);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(1, 2, 3);
+    painter.add(egui::Shape::mesh(mesh));
+}
 
 pub(super) fn install(ctx: &egui::Context) {
     let mut style = (*ctx.style()).clone();
@@ -231,12 +273,12 @@ pub(super) fn tag_pill(ui: &mut egui::Ui, label: &str, fg: Color32, bg: Color32)
 
 fn card_frame(margin: egui::Margin) -> egui::Frame {
     egui::Frame::new()
-        .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 238))
+        .fill(card_fill())
         .stroke(Stroke::new(
             1.0_f32,
             Color32::from_rgba_unmultiplied(255, 255, 255, 250),
         ))
-        .corner_radius(18)
+        .corner_radius(CARD_RADIUS)
         .inner_margin(margin)
         .shadow(egui::epaint::Shadow {
             offset: [0, 4],
@@ -269,7 +311,7 @@ pub(super) fn card(
     // 外层微发丝玻璃轮廓，与内层高光白边形成双层玻璃切面感
     ui.painter().rect_stroke(
         resp.response.rect,
-        18,
+        CARD_RADIUS,
         Stroke::new(0.8_f32, Color32::from_rgba_unmultiplied(195, 203, 224, 155)),
         egui::StrokeKind::Outside,
     );
@@ -283,7 +325,7 @@ pub(super) fn card_flush(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui))
     });
     ui.painter().rect_stroke(
         resp.response.rect,
-        18,
+        CARD_RADIUS,
         Stroke::new(0.8_f32, Color32::from_rgba_unmultiplied(195, 203, 224, 155)),
         egui::StrokeKind::Outside,
     );
@@ -328,27 +370,51 @@ pub(super) fn paint_window_backdrop(ctx: &egui::Context) {
         }
     };
 
-    // 原生材质已带来桌面透色，不再叠加自绘光晕。
-    if !native {
-        let w = screen.width();
-        let h = screen.height();
-        draw_orb(
-            screen.min + Vec2::new(w * 0.16, h * 0.14),
-            w.max(h) * 0.44,
-            [99, 102, 241],
-            20.0,
+    // 原生材质下光晕减半，只作液态玻璃里的淡彩折射，不遮住透出的桌面。
+    let orb_gain = if native { 0.5 } else { 1.0 };
+    let w = screen.width();
+    let h = screen.height();
+    draw_orb(
+        screen.min + Vec2::new(w * 0.16, h * 0.14),
+        w.max(h) * 0.44,
+        [99, 102, 241],
+        20.0 * orb_gain,
+    );
+    draw_orb(
+        screen.min + Vec2::new(w * 0.84, h * 0.18),
+        w.max(h) * 0.40,
+        [56, 189, 248],
+        18.0 * orb_gain,
+    );
+    draw_orb(
+        screen.min + Vec2::new(w * 0.62, h * 0.86),
+        w.max(h) * 0.42,
+        [168, 85, 247],
+        13.0 * orb_gain,
+    );
+
+    if native {
+        // 液态玻璃高光：顶部一层柔白镜面光由上向下淡出，底部轻微压暗形成厚度，
+        // 顶缘 1pt 亮边模拟玻璃切面反光。
+        let sheen = egui::Rect::from_min_max(
+            screen.min,
+            Pos2::new(screen.right(), screen.top() + h * 0.38),
         );
-        draw_orb(
-            screen.min + Vec2::new(w * 0.84, h * 0.18),
-            w.max(h) * 0.40,
-            [56, 189, 248],
-            18.0,
+        vertical_gradient(
+            &painter,
+            sheen,
+            rgba(255, 255, 255, 70),
+            rgba(255, 255, 255, 0),
         );
-        draw_orb(
-            screen.min + Vec2::new(w * 0.62, h * 0.86),
-            w.max(h) * 0.42,
-            [168, 85, 247],
-            13.0,
+        let base = egui::Rect::from_min_max(
+            Pos2::new(screen.left(), screen.bottom() - h * 0.30),
+            screen.max,
+        );
+        vertical_gradient(&painter, base, rgba(40, 48, 80, 0), rgba(40, 48, 80, 16));
+        painter.hline(
+            screen.x_range(),
+            screen.top() + 0.5,
+            Stroke::new(1.0_f32, rgba(255, 255, 255, 150)),
         );
     }
 

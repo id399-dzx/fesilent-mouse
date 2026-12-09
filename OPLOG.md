@@ -236,3 +236,4 @@
 | 2026-12-09 | F-1031~F-1037 本机安装 | 原Apple Development证书构建，满足旧DR；确认Mac未被控后替换，旧App/数据备份于dist/install-backups/2026-12-09-before-F-1037。新进程trusted=true、已信任对端自动重连；对端仍为旧版Windows，实测协商回落v1（motion_datagrams=false、peer_scale=1.0）且连接正常；cert/key/trust不变。Windows需更新后数据报/DPI换算/发送优先级才在Windows→Mac方向生效。 | 安装完成；待人工 | 本次提交 |
 | 2026-12-09 | F-1038 Mac设置窗口改用系统原生毛玻璃材质 | Mac窗口背景改为系统原生毛玻璃，玻璃控件保留且透明度正确；Windows保持原样。 | 待人工 | 本次提交 |
 | 2026-12-09 | F-1038 本机安装 | 原证书构建满足旧DR；确认未被控后替换，旧App/数据备份于dist/install-backups/2026-12-09-before-F-1038。新进程trusted=true、已信任对端自动重连（对端旧版→v1）；cert/key/trust不变。 | 安装完成；待人工 | 本次提交 |
+| 2026-12-09 | F-1039 UI：空间排列卡片圆角修复 + 透明液态玻璃背景 | 去掉标题栏直角白底；卡片/顶底栏/画布在原生材质下半透，背景加镜面高光渐变与顶缘亮边 | 通过 342 passed | 本次提交 |

@@ -309,7 +309,7 @@ impl App {
         egui::TopBottomPanel::top("workspace_header")
             .frame(
                 egui::Frame::new()
-                    .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 228))
+                    .fill(bar_fill())
                     .stroke(Stroke::new(
                         1.0_f32,
                         Color32::from_rgba_unmultiplied(226, 231, 242, 235),
@@ -690,7 +690,7 @@ impl App {
         egui::TopBottomPanel::bottom("workspace_footer")
             .frame(
                 egui::Frame::new()
-                    .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 228))
+                    .fill(bar_fill())
                     .stroke(Stroke::new(
                         1.0_f32,
                         Color32::from_rgba_unmultiplied(226, 231, 242, 235),
@@ -1188,8 +1188,8 @@ impl App {
 
         // 1. 方案 A 主角：空间排列控制台（顶部标题+方位胶囊严格垂直居中，下方点阵画布）
         card_flush(ui, |ui| {
+            // 标题栏不再自填白底：直接透出卡片的玻璃底色，避免直角白块盖住卡片上方圆角。
             egui::Frame::new()
-                .fill(Color32::WHITE)
                 .inner_margin(egui::Margin::symmetric(18, 12))
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
@@ -1514,10 +1514,10 @@ impl App {
             egui::CornerRadius {
                 nw: 0,
                 ne: 0,
-                sw: 16,
-                se: 16,
+                sw: CARD_RADIUS,
+                se: CARD_RADIUS,
             },
-            SURFACE_SUBTLE,
+            canvas_fill(),
         );
         for x in (0..(canvas.width() as i32)).step_by(20) {
             for y in (0..(canvas.height() as i32)).step_by(20) {
