@@ -1,9 +1,11 @@
 //! 界面连续性动画底座：标准缓动曲线、可打断状态机、速度继承与系统“减弱动态效果”适配。
 
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use egui::{Color32, Pos2, Rect, Stroke, Vec2};
 
+use super::liquid_glass::LiquidGlassEngine;
 use super::workspace::Side;
 
 /// 桌面端选中胶囊移动时长（约 280ms，约为手机端 400–450ms 的 2/3）。
@@ -61,6 +63,7 @@ pub(in crate::ui) struct MotionState {
     pub(super) progress: ProgressMotion,
     pub(super) device_list: ListMotion,
     pub(super) clip_list: ListMotion,
+    pub(super) glass: Arc<Mutex<LiquidGlassEngine>>,
 }
 
 impl MotionState {
@@ -82,6 +85,7 @@ impl MotionState {
             progress: ProgressMotion::new(),
             device_list: ListMotion::new(),
             clip_list: ListMotion::new(),
+            glass: Arc::new(Mutex::new(LiquidGlassEngine::new())),
         }
     }
 

@@ -7,6 +7,8 @@ use ms_core::control::ControlState;
 
 #[path = "device_catalog.rs"]
 mod device_catalog;
+#[path = "liquid_glass.rs"]
+mod liquid_glass;
 #[path = "local_network.rs"]
 mod local_network;
 #[path = "motion.rs"]
@@ -49,7 +51,8 @@ pub(super) fn install_theme(ctx: &egui::Context) {
     theme::install(ctx);
 }
 
-/// 模式 g：通用水平分段滑动胶囊（热区静止，支持 `Option<usize>` 以便预设切换至「自定义」时平滑淡出）。
+/// 模式 g × Liquid Glass (`GlassTabs` / `GlassLens`)：
+/// 静止时为深色宝石玻璃胶囊，点击切换或按住期间膨胀为清澈高折射放大镜，弯曲并放大下方文字与轨道。
 fn draw_segmented_pill(
     ui: &mut egui::Ui,
     pill: &mut motion::SlidingPill,
@@ -60,9 +63,16 @@ fn draw_segmented_pill(
     reduced_motion: bool,
 ) -> Option<usize> {
     let mut clicked = None;
+    let bar_id = ui.make_persistent_id((
+        "glass_segmented_pill",
+        labels.first().copied().unwrap_or(""),
+    ));
     egui::Frame::new()
         .fill(TRACK)
-        .stroke(Stroke::new(1.0_f32, BORDER))
+        .stroke(Stroke::new(
+            1.0_f32,
+            Color32::from_rgba_unmultiplied(255, 255, 255, 185),
+        ))
         .corner_radius(20)
         .inner_margin(egui::Margin::same(3))
         .show(ui, |ui| {
@@ -70,7 +80,6 @@ fn draw_segmented_pill(
             ui.horizontal(|ui| {
                 let container = ui.max_rect();
                 let hover_idx = ui.painter().add(egui::Shape::Noop);
-                let pill_idx = ui.painter().add(egui::Shape::Noop);
                 let font = FontId::proportional(13.5);
                 let active_font = medium_font(13.5);
                 let padding = Vec2::new(11.0, 5.0);
@@ -79,6 +88,7 @@ fn draw_segmented_pill(
                 let mut next_selected = selected;
                 let mut selected_rect = None;
                 let mut hovered_rect = None;
+                let mut pointer_held = false;
 
                 for (idx, label) in labels.iter().enumerate() {
                     let galley = ui.painter().layout_no_wrap(
@@ -96,6 +106,9 @@ fn draw_segmented_pill(
                     if !is_selected && (response.hovered() || response.has_focus()) {
                         hovered_rect = Some(rect);
                     }
+                    if response.is_pointer_button_down_on() {
+                        pointer_held = true;
+                    }
                     if response.clicked() {
                         clicked = Some(idx);
                         next_selected = Some(idx);
@@ -112,7 +125,7 @@ fn draw_segmented_pill(
                         egui::Shape::rect_filled(
                             rect,
                             18.0,
-                            Color32::from_rgba_unmultiplied(20, 21, 25, 10),
+                            Color32::from_rgba_unmultiplied(20, 21, 25, 11),
                         ),
                     );
                 }
@@ -125,40 +138,64 @@ fn draw_segmented_pill(
                     now,
                     reduced_motion,
                 );
-                if frame.alpha > 0.01 && frame.rect.is_finite() {
-                    ui.painter().set(
-                        pill_idx,
-                        egui::Shape::rect_filled(
-                            frame.rect,
-                            18.0,
-                            PRIMARY.gamma_multiply(frame.alpha),
-                        ),
-                    );
-                }
 
-                for (idx, label, rect, hovered) in items {
-                    let overlap =
-                        if frame.alpha > 0.01 && frame.rect.is_finite() && rect.area() > 0.0 {
-                            (frame.rect.intersect(rect).area() / rect.area()).clamp(0.0, 1.0)
-                                * frame.alpha
-                        } else if next_selected == Some(idx) && frame.alpha > 0.01 {
-                            frame.alpha
-                        } else {
-                            0.0
-                        };
-                    let idle_color = if hovered { INK } else { MUTED };
-                    let label_font = if overlap > 0.5 {
-                        active_font.clone()
-                    } else {
-                        font.clone()
-                    };
+                // 第 1 层：先绘制全部选项的轨道底层文字，供滑动中的清澈凸透镜实时采样放大与折射
+                for (_, label, rect, hovered) in &items {
+                    let base_col = if *hovered { INK } else { MUTED };
                     ui.painter().text(
                         rect.center(),
                         egui::Align2::CENTER_CENTER,
-                        label,
-                        label_font,
-                        motion::lerp_color(idle_color, Color32::WHITE, overlap),
+                        *label,
+                        font.clone(),
+                        base_col,
                     );
+                }
+
+                // 第 2 层：GPU 液态玻璃透镜（静止为深色宝石玻璃胶囊，滑动/长按时膨胀为清澈放大镜）
+                let mut travel = 0.0_f32;
+                if frame.alpha > 0.01 && frame.rect.is_finite() {
+                    let glass = liquid_glass::context_glass(ui.ctx());
+                    if let Ok(mut engine) = glass.lock() {
+                        let (lens_shape, t) = engine.update_tab_lens(
+                            bar_id,
+                            frame.rect,
+                            frame.animating,
+                            pointer_held,
+                            true,
+                            frame.alpha,
+                        );
+                        travel = t;
+                        ui.painter().add(lens_shape);
+                    } else {
+                        ui.painter().rect_filled(
+                            frame.rect,
+                            18.0,
+                            PRIMARY.gamma_multiply(frame.alpha),
+                        );
+                    }
+                }
+
+                // 第 3 层：静止落稳后的高对比度表层选中文字（透镜滑行期间平滑退隐以露出折射放大文字）
+                let resting_alpha = ((1.0 - travel).powi(2) * frame.alpha).clamp(0.0, 1.0);
+                if resting_alpha > 0.01 {
+                    for (idx, label, rect, _) in &items {
+                        let overlap = if frame.rect.is_finite() && rect.area() > 0.0 {
+                            (frame.rect.intersect(*rect).area() / rect.area()).clamp(0.0, 1.0)
+                        } else if next_selected == Some(*idx) {
+                            1.0
+                        } else {
+                            0.0
+                        };
+                        if overlap > 0.55 {
+                            ui.painter().text(
+                                rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                *label,
+                                active_font.clone(),
+                                Color32::WHITE.gamma_multiply(resting_alpha * overlap),
+                            );
+                        }
+                    }
                 }
 
                 if frame.animating {
@@ -259,6 +296,11 @@ impl App {
         let mut dirty = registered;
         let now = ctx.input(|input| input.time);
         let reduced_motion = self.motion.prefers_reduced_motion(now);
+        liquid_glass::bind_context_glass(ctx, &self.motion.glass);
+        if let Ok(mut glass) = self.motion.glass.lock() {
+            glass.begin_frame(ctx, now, reduced_motion);
+        }
+        paint_window_backdrop(ctx);
         let nav_axis = motion::Axis::Horizontal;
         let mut animating = false;
 
@@ -266,8 +308,11 @@ impl App {
         egui::TopBottomPanel::top("workspace_header")
             .frame(
                 egui::Frame::new()
-                    .fill(Color32::WHITE)
-                    .stroke(Stroke::new(1.0_f32, BORDER))
+                    .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 200))
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 235),
+                    ))
                     .inner_margin(egui::Margin::symmetric(20, 10)),
             )
             .show(ctx, |ui| {
@@ -297,7 +342,7 @@ impl App {
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
-                    .fill(BACKGROUND)
+                    .fill(Color32::TRANSPARENT)
                     .inner_margin(egui::Margin::symmetric(22, 18)),
             )
             .show(ctx, |ui| {
@@ -403,6 +448,9 @@ impl App {
         }
         self.draw_pairing_dialog(ctx);
         self.draw_forget_confirmation(ctx);
+        if let Ok(mut glass) = self.motion.glass.lock() {
+            animating |= glass.end_frame();
+        }
         if animating {
             ctx.request_repaint();
         } else {
@@ -437,11 +485,11 @@ impl App {
             (MUTED, "未连接".to_owned())
         };
 
+        let pill_bg_idx = ui.painter().add(egui::Shape::Noop);
         let resp = egui::Frame::new()
-            .fill(SURFACE_SUBTLE)
-            .stroke(Stroke::new(1.0_f32, BORDER))
+            .fill(Color32::TRANSPARENT)
             .corner_radius(20)
-            .inner_margin(egui::Margin::symmetric(12, 6))
+            .inner_margin(egui::Margin::symmetric(13, 6))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 7.0;
@@ -453,6 +501,48 @@ impl App {
             .response
             .interact(egui::Sense::click())
             .on_hover_cursor(egui::CursorIcon::PointingHand);
+        if let Ok(engine) = self.motion.glass.lock() {
+            let pad = Vec2::new(14.0, 14.0);
+            let pr = resp.rect;
+            let canvas_rect = egui::Rect::from_min_max(pr.min - pad, pr.max + pad);
+            let hover_clear = if resp.hovered() { 0.24 } else { 0.48 };
+            let params = liquid_glass::LensDrawParams {
+                center_pt: pr.center() - canvas_rect.min,
+                half_pt: pr.size() * 0.5,
+                radius_pt: pr.height() * 0.5,
+                bevel_pt: pr.height() * 0.46,
+                refract_pt: 16.0,
+                mag: 0.0,
+                disp: 0.14,
+                blur_c: 0.4,
+                blur_e: 2.2,
+                blur_sigma_pt: 0.0,
+                frost: hover_clear,
+                frost_center: [1.0, 1.0, 1.0],
+                frost_edge: [0.91, 0.93, 0.97],
+                surface_rgb: [0.95, 0.96, 0.98],
+                rim: 0.65,
+                caustic: 0.08,
+                inner: 0.08,
+                top_refl: 0.22,
+                shadow_opacity: 0.10,
+                shadow_soft_pt: 8.0,
+                shadow_off_pt: 2.5,
+                stretch: Vec2::splat(1.0),
+                shift_pt: Vec2::ZERO,
+                light_dir: Vec2::new(0.4, -0.9),
+                light_mix: 0.5,
+                press_light: [0.0; 4],
+                body_x_pt: 0.0,
+                droplet_pt: [0.0; 3],
+                near_count: 0,
+                near_boxes_pt: [[0.0; 4]; 2],
+                near_shapes_pt: [[0.0; 2]; 2],
+                alpha: 1.0,
+            };
+            ui.painter()
+                .set(pill_bg_idx, engine.make_lens_shape(canvas_rect, params));
+        }
         if resp.clicked() {
             self.section = Section::Connection;
         }
@@ -460,9 +550,13 @@ impl App {
 
     fn draw_navigation(&mut self, ui: &mut egui::Ui, now: f64, reduced_motion: bool) -> bool {
         let mut animating = false;
+        let nav_id = ui.make_persistent_id("glass_top_navigation_lens");
         egui::Frame::new()
             .fill(TRACK)
-            .stroke(Stroke::new(1.0_f32, BORDER))
+            .stroke(Stroke::new(
+                1.0_f32,
+                Color32::from_rgba_unmultiplied(255, 255, 255, 190),
+            ))
             .corner_radius(20)
             .inner_margin(egui::Margin::same(3))
             .show(ui, |ui| {
@@ -470,14 +564,13 @@ impl App {
                 ui.horizontal(|ui| {
                     let container = ui.max_rect();
                     let hover_idx = ui.painter().add(egui::Shape::Noop);
-                    let shadow_idx = ui.painter().add(egui::Shape::Noop);
-                    let pill_idx = ui.painter().add(egui::Shape::Noop);
                     let idle_font = FontId::proportional(13.5);
                     let active_font = medium_font(13.5);
 
                     let mut items = Vec::with_capacity(Section::NAV_ITEMS.len());
                     let mut selected_rect = egui::Rect::NOTHING;
                     let mut hovered_rect = None;
+                    let mut pointer_held = false;
 
                     for (index, (section, label)) in Section::NAV_ITEMS.iter().enumerate() {
                         let galley = ui.painter().layout_no_wrap(
@@ -489,6 +582,9 @@ impl App {
                         let (rect, response) =
                             ui.allocate_exact_size(desired, egui::Sense::click());
                         let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if response.is_pointer_button_down_on() {
+                            pointer_held = true;
+                        }
                         if response.clicked() {
                             self.section = *section;
                         }
@@ -508,7 +604,7 @@ impl App {
                             egui::Shape::rect_filled(
                                 rect,
                                 18.0,
-                                Color32::from_rgba_unmultiplied(20, 21, 25, 10),
+                                Color32::from_rgba_unmultiplied(20, 21, 25, 11),
                             ),
                         );
                     }
@@ -521,54 +617,65 @@ impl App {
                         now,
                         reduced_motion,
                     );
-                    if pill.rect.is_finite() {
-                        ui.painter().set(
-                            shadow_idx,
-                            egui::Shape::rect_filled(
-                                pill.rect.translate(Vec2::new(0.0, 1.0)),
-                                18.0,
-                                Color32::from_rgba_unmultiplied(
-                                    15,
-                                    23,
-                                    42,
-                                    (20.0 * pill.alpha) as u8,
-                                ),
-                            ),
-                        );
-                        ui.painter().set(
-                            pill_idx,
-                            egui::Shape::rect_filled(
-                                pill.rect,
-                                18.0,
-                                Color32::WHITE.gamma_multiply(pill.alpha),
-                            ),
-                        );
-                    }
 
-                    for (_, section, label, rect, hovered) in items {
-                        let overlap = if pill.rect.is_finite() && rect.area() > 0.0 {
-                            (pill.rect.intersect(rect).area() / rect.area()).clamp(0.0, 1.0)
-                                * pill.alpha
-                        } else if self.section == section {
-                            1.0
-                        } else {
-                            0.0
-                        };
-                        let idle_color = if hovered { INK } else { MUTED };
-                        let text_color = motion::lerp_color(idle_color, INK, overlap);
-                        let label_font = if overlap > 0.5 {
-                            active_font.clone()
-                        } else {
-                            idle_font.clone()
-                        };
+                    // 第 1 层：绘制轨道底层全部导航标签，供滑行中的清澈凸透镜实时放大折射
+                    for (_, _, label, rect, hovered) in &items {
+                        let idle_color = if *hovered { INK } else { MUTED };
                         ui.painter().text(
                             rect.center(),
                             egui::Align2::CENTER_CENTER,
-                            label,
-                            label_font,
-                            text_color,
+                            *label,
+                            idle_font.clone(),
+                            idle_color,
                         );
                     }
+
+                    // 第 2 层：GPU 液态玻璃滑动凸透镜（静止为高透白瓷胶囊，切换/按住时膨胀为清澈放大镜）
+                    let mut travel = 0.0_f32;
+                    if pill.rect.is_finite() {
+                        if let Ok(mut engine) = self.motion.glass.lock() {
+                            let (lens_shape, t) = engine.update_tab_lens(
+                                nav_id,
+                                pill.rect,
+                                pill.animating,
+                                pointer_held,
+                                false,
+                                pill.alpha,
+                            );
+                            travel = t;
+                            ui.painter().add(lens_shape);
+                        } else {
+                            ui.painter().rect_filled(
+                                pill.rect,
+                                18.0,
+                                Color32::WHITE.gamma_multiply(pill.alpha),
+                            );
+                        }
+                    }
+
+                    // 第 3 层：静止落稳后的锐利表层中粗体导航文字
+                    let resting_alpha = ((1.0 - travel).powi(2) * pill.alpha).clamp(0.0, 1.0);
+                    if resting_alpha > 0.01 {
+                        for (_, section, label, rect, _) in &items {
+                            let overlap = if pill.rect.is_finite() && rect.area() > 0.0 {
+                                (pill.rect.intersect(*rect).area() / rect.area()).clamp(0.0, 1.0)
+                            } else if self.section == *section {
+                                1.0
+                            } else {
+                                0.0
+                            };
+                            if overlap > 0.55 {
+                                ui.painter().text(
+                                    rect.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    *label,
+                                    active_font.clone(),
+                                    INK.gamma_multiply(resting_alpha * overlap),
+                                );
+                            }
+                        }
+                    }
+
                     animating = pill.animating;
                 });
             });
@@ -582,8 +689,11 @@ impl App {
         egui::TopBottomPanel::bottom("workspace_footer")
             .frame(
                 egui::Frame::new()
-                    .fill(Color32::WHITE)
-                    .stroke(Stroke::new(1.0_f32, BORDER))
+                    .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 200))
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 235),
+                    ))
                     .inner_margin(egui::Margin::symmetric(20, 8)),
             )
             .show(ctx, |ui| {
@@ -649,14 +759,15 @@ impl App {
                             ui.label(RichText::new(sharing).size(12.5).color(MUTED));
                             ui.label(RichText::new("· 暂无文件传输").size(12.5).color(MUTED));
                         }
-                        if ui
-                            .small_button(if pending > 0 {
+                        if compact_button(
+                            ui,
+                            if pending > 0 {
                                 "查看并确认"
                             } else {
                                 "共享记录"
-                            })
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .clicked()
+                            },
+                        )
+                        .clicked()
                         {
                             self.section = Section::Sharing;
                             self.motion.progress.trigger_transfer_highlight(now);
@@ -1007,8 +1118,11 @@ impl App {
                         "连接设备"
                     };
                     let enabled = running || !transfers::center().has_active();
+                    let droplet_merged = running && self.handle.status.connected();
                     if ui
-                        .add_enabled_ui(enabled, |ui| primary_button(ui, label))
+                        .add_enabled_ui(enabled, |ui| {
+                            action_droplet_button(ui, label, droplet_merged)
+                        })
                         .inner
                         .clicked()
                     {
@@ -1778,24 +1892,51 @@ impl App {
                                 .size(12.0)
                                 .color(MUTED),
                         );
-                        ui.add_space(6.0);
-                        if ui
-                            .add(
-                                egui::Slider::new(&mut cfg.edge_push, 0.0..=300.0)
-                                    .suffix(" px")
-                                    .text("进入对端"),
-                            )
+                        ui.add_space(8.0);
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(ui.available_width(), 22.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.label(medium_text("进入对端", 13.0));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    tag_pill(
+                                        ui,
+                                        &format!("{:.0} px", cfg.edge_push),
+                                        PURPLE,
+                                        PURPLE_WASH,
+                                    );
+                                });
+                            },
+                        );
+                        if glass_slider(ui, "edge_push", &mut cfg.edge_push, 0.0..=300.0, Some(1.0))
                             .changed()
                         {
                             *dirty = true;
                         }
-                        if ui
-                            .add(
-                                egui::Slider::new(&mut cfg.return_push, 0.0..=300.0)
-                                    .suffix(" px")
-                                    .text("返回本机"),
-                            )
-                            .changed()
+                        ui.add_space(6.0);
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(ui.available_width(), 22.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.label(medium_text("返回本机", 13.0));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    tag_pill(
+                                        ui,
+                                        &format!("{:.0} px", cfg.return_push),
+                                        PURPLE,
+                                        PURPLE_WASH,
+                                    );
+                                });
+                            },
+                        );
+                        if glass_slider(
+                            ui,
+                            "return_push",
+                            &mut cfg.return_push,
+                            0.0..=300.0,
+                            Some(1.0),
+                        )
+                        .changed()
                         {
                             *dirty = true;
                         }
@@ -1862,15 +2003,14 @@ impl App {
                     },
                 );
                 ui.add_space(6.0);
-                ui.spacing_mut().slider_width = (ui.available_width() - 62.0).max(120.0);
-                if ui
-                    .add(
-                        egui::Slider::new(&mut cfg.scroll_speed, 1.0..=3.0)
-                            .step_by(0.1)
-                            .fixed_decimals(1)
-                            .suffix(" ×"),
-                    )
-                    .changed()
+                if glass_slider(
+                    ui,
+                    "scroll_speed",
+                    &mut cfg.scroll_speed,
+                    1.0..=3.0,
+                    Some(0.1),
+                )
+                .changed()
                 {
                     cfg.scroll_speed = config::normalize_scroll_speed(cfg.scroll_speed);
                     *dirty = true;
@@ -2776,26 +2916,19 @@ impl App {
             .order(egui::Order::Foreground)
             .anchor(egui::Align2::CENTER_CENTER, frame.offset)
             .show(ctx, |ui| {
+                let glass_idx = ui.painter().add(egui::Shape::Noop);
                 let resp = ui.scope(|ui| {
                     if frame.content_alpha < 0.999 {
                         ui.multiply_opacity(frame.content_alpha);
                     }
                     egui::Frame::new()
-                        .fill(Color32::WHITE)
-                        .stroke(Stroke::new(1.0_f32, BORDER))
+                        .fill(Color32::TRANSPARENT)
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 230),
+                        ))
                         .corner_radius(22)
                         .inner_margin(22)
-                        .shadow(egui::epaint::Shadow {
-                            offset: [0, 12],
-                            blur: 28,
-                            spread: 0,
-                            color: Color32::from_rgba_unmultiplied(
-                                24,
-                                21,
-                                34,
-                                (36.0 * frame.backdrop_alpha).round() as u8,
-                            ),
-                        })
                         .show(ui, |ui| {
                             ui.set_width(350.0);
                             eyebrow(ui, "PAIR YOUR DEVICES");
@@ -2808,17 +2941,61 @@ impl App {
                             ui.add_space(12.0);
                             ui.add_enabled_ui(open, |ui| {
                                 ui.horizontal(|ui| {
-                                    if primary_button(ui, "一致，确认配对").clicked() {
-                                        self.handle.status.decide_pairing(true);
-                                    }
+                                    ui.spacing_mut().item_spacing.x = 10.0;
                                     if secondary_button(ui, "拒绝").clicked() {
                                         self.handle.status.decide_pairing(false);
+                                    }
+                                    if primary_button(ui, "一致，确认配对").clicked() {
+                                        self.handle.status.decide_pairing(true);
                                     }
                                 });
                             });
                         });
                 });
                 let panel_rect = resp.response.rect;
+                if panel_rect.is_finite()
+                    && let Ok(engine) = self.motion.glass.lock()
+                {
+                    let pad = Vec2::new(22.0, 26.0);
+                    let canvas_rect =
+                        egui::Rect::from_min_max(panel_rect.min - pad, panel_rect.max + pad);
+                    let params = liquid_glass::LensDrawParams {
+                        center_pt: panel_rect.center() - canvas_rect.min,
+                        half_pt: panel_rect.size() * 0.5,
+                        radius_pt: 22.0,
+                        bevel_pt: 20.0,
+                        refract_pt: 14.0,
+                        mag: 0.0,
+                        disp: 0.14,
+                        blur_c: 1.5,
+                        blur_e: 2.8,
+                        blur_sigma_pt: 9.0,
+                        frost: 0.74,
+                        frost_center: [0.99, 0.995, 1.0],
+                        frost_edge: [0.91, 0.93, 0.97],
+                        surface_rgb: [0.93, 0.94, 0.97],
+                        rim: 0.72,
+                        caustic: 0.07,
+                        inner: 0.06,
+                        top_refl: 0.18,
+                        shadow_opacity: 0.18,
+                        shadow_soft_pt: 18.0,
+                        shadow_off_pt: 9.0,
+                        stretch: Vec2::splat(1.0),
+                        shift_pt: Vec2::ZERO,
+                        light_dir: Vec2::new(0.4, -0.9),
+                        light_mix: 0.4,
+                        press_light: [0.0; 4],
+                        body_x_pt: 0.0,
+                        droplet_pt: [0.0; 3],
+                        near_count: 0,
+                        near_boxes_pt: [[0.0; 4]; 2],
+                        near_shapes_pt: [[0.0; 2]; 2],
+                        alpha: frame.content_alpha,
+                    };
+                    ui.painter()
+                        .set(glass_idx, engine.make_lens_shape(canvas_rect, params));
+                }
                 if (frame.scale - 1.0).abs() > 1e-3 && panel_rect.is_finite() {
                     let center = panel_rect.center().to_vec2();
                     let transform =
@@ -2875,26 +3052,19 @@ impl App {
             .order(egui::Order::Foreground)
             .anchor(egui::Align2::CENTER_CENTER, frame.offset)
             .show(ctx, |ui| {
+                let glass_idx = ui.painter().add(egui::Shape::Noop);
                 let resp = ui.scope(|ui| {
                     if frame.content_alpha < 0.999 {
                         ui.multiply_opacity(frame.content_alpha);
                     }
                     egui::Frame::new()
-                        .fill(Color32::WHITE)
-                        .stroke(Stroke::new(1.0_f32, BORDER))
+                        .fill(Color32::TRANSPARENT)
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 230),
+                        ))
                         .corner_radius(22)
                         .inner_margin(22)
-                        .shadow(egui::epaint::Shadow {
-                            offset: [0, 12],
-                            blur: 28,
-                            spread: 0,
-                            color: Color32::from_rgba_unmultiplied(
-                                24,
-                                21,
-                                34,
-                                (36.0 * frame.backdrop_alpha).round() as u8,
-                            ),
-                        })
                         .show(ui, |ui| {
                             ui.set_width(350.0);
                             ui.label(RichText::new("忘记已配对设备？").size(18.0).strong());
@@ -2910,6 +3080,10 @@ impl App {
                             ui.add_space(12.0);
                             ui.add_enabled_ui(open, |ui| {
                                 ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 10.0;
+                                    if secondary_button(ui, "取消").clicked() {
+                                        self.confirm_forget_devices = false;
+                                    }
                                     if primary_button(ui, "忘记并断开").clicked() {
                                         self.confirm_forget_devices = false;
                                         if self.ui_preview {
@@ -2925,14 +3099,54 @@ impl App {
                                             );
                                         }
                                     }
-                                    if secondary_button(ui, "取消").clicked() {
-                                        self.confirm_forget_devices = false;
-                                    }
                                 });
                             });
                         });
                 });
                 let panel_rect = resp.response.rect;
+                if panel_rect.is_finite()
+                    && let Ok(engine) = self.motion.glass.lock()
+                {
+                    let pad = Vec2::new(22.0, 26.0);
+                    let canvas_rect =
+                        egui::Rect::from_min_max(panel_rect.min - pad, panel_rect.max + pad);
+                    let params = liquid_glass::LensDrawParams {
+                        center_pt: panel_rect.center() - canvas_rect.min,
+                        half_pt: panel_rect.size() * 0.5,
+                        radius_pt: 22.0,
+                        bevel_pt: 20.0,
+                        refract_pt: 14.0,
+                        mag: 0.0,
+                        disp: 0.14,
+                        blur_c: 1.5,
+                        blur_e: 2.8,
+                        blur_sigma_pt: 9.0,
+                        frost: 0.74,
+                        frost_center: [0.99, 0.995, 1.0],
+                        frost_edge: [0.91, 0.93, 0.97],
+                        surface_rgb: [0.93, 0.94, 0.97],
+                        rim: 0.72,
+                        caustic: 0.07,
+                        inner: 0.06,
+                        top_refl: 0.18,
+                        shadow_opacity: 0.18,
+                        shadow_soft_pt: 18.0,
+                        shadow_off_pt: 9.0,
+                        stretch: Vec2::splat(1.0),
+                        shift_pt: Vec2::ZERO,
+                        light_dir: Vec2::new(0.4, -0.9),
+                        light_mix: 0.4,
+                        press_light: [0.0; 4],
+                        body_x_pt: 0.0,
+                        droplet_pt: [0.0; 3],
+                        near_count: 0,
+                        near_boxes_pt: [[0.0; 4]; 2],
+                        near_shapes_pt: [[0.0; 2]; 2],
+                        alpha: frame.content_alpha,
+                    };
+                    ui.painter()
+                        .set(glass_idx, engine.make_lens_shape(canvas_rect, params));
+                }
                 if (frame.scale - 1.0).abs() > 1e-3 && panel_rect.is_finite() {
                     let center = panel_rect.center().to_vec2();
                     let transform = egui::emath::TSTransform::from_translation(

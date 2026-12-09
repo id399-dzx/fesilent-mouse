@@ -1,18 +1,29 @@
-//! 方案 A · Apple 空间控制台视觉系统：冷瓷白底色、纯白发丝线卡片、深石板黑主控件与靛紫/翡翠绿功能点缀。
+//! 方案 A × Liquid Glass 视觉系统：空间柔光极光衬底、半透磨砂白卡与原生 OpenGL 液态折射控件。
 
-use egui::{Color32, FontId, RichText, Stroke, Vec2};
+use std::ops::RangeInclusive;
 
-pub(super) const INK: Color32 = Color32::from_rgb(20, 21, 25);
-pub(super) const MUTED: Color32 = Color32::from_rgb(113, 118, 132);
+use egui::{Color32, FontId, Pos2, RichText, Stroke, Vec2};
+
+use super::liquid_glass::{GlassButtonStyle, context_glass};
+
+const fn rgba(r: u8, g: u8, b: u8, a: u8) -> Color32 {
+    let pr = ((r as u16 * a as u16 + 127) / 255) as u8;
+    let pg = ((g as u16 * a as u16 + 127) / 255) as u8;
+    let pb = ((b as u16 * a as u16 + 127) / 255) as u8;
+    Color32::from_rgba_premultiplied(pr, pg, pb, a)
+}
+
+pub(super) const INK: Color32 = Color32::from_rgb(20, 22, 28);
+pub(super) const MUTED: Color32 = Color32::from_rgb(104, 110, 126);
 pub(super) const PURPLE: Color32 = Color32::from_rgb(79, 70, 229);
-pub(super) const PURPLE_WASH: Color32 = Color32::from_rgb(238, 242, 255);
-pub(super) const PURPLE_BORDER: Color32 = Color32::from_rgb(199, 210, 254);
-pub(super) const BORDER: Color32 = Color32::from_rgb(230, 232, 238);
-pub(super) const BORDER_SUBTLE: Color32 = Color32::from_rgb(240, 241, 245);
-pub(super) const BACKGROUND: Color32 = Color32::from_rgb(245, 246, 248);
-pub(super) const SURFACE_SUBTLE: Color32 = Color32::from_rgb(248, 249, 252);
-pub(super) const TRACK: Color32 = Color32::from_rgb(241, 242, 246);
-pub(super) const PRIMARY: Color32 = Color32::from_rgb(20, 21, 25);
+pub(super) const PURPLE_WASH: Color32 = rgba(235, 239, 255, 225);
+pub(super) const PURPLE_BORDER: Color32 = Color32::from_rgb(192, 204, 254);
+pub(super) const BORDER: Color32 = rgba(214, 220, 234, 215);
+pub(super) const BORDER_SUBTLE: Color32 = rgba(228, 232, 242, 195);
+pub(super) const BACKGROUND: Color32 = Color32::from_rgb(237, 240, 247);
+pub(super) const SURFACE_SUBTLE: Color32 = rgba(244, 246, 252, 195);
+pub(super) const TRACK: Color32 = rgba(217, 222, 235, 178);
+pub(super) const PRIMARY: Color32 = Color32::from_rgb(22, 24, 35);
 pub(super) const GREEN: Color32 = Color32::from_rgb(22, 163, 74);
 pub(super) const ERROR: Color32 = Color32::from_rgb(220, 38, 38);
 pub(super) const AMBER: Color32 = Color32::from_rgb(217, 119, 6);
@@ -83,53 +94,95 @@ pub(super) fn eyebrow(ui: &mut egui::Ui, value: &str) {
 }
 
 pub(super) fn primary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
-    ui.add(
-        egui::Button::new(
-            RichText::new(label)
-                .font(medium_font(13.5))
-                .color(Color32::WHITE),
-        )
-        .fill(PRIMARY)
-        .stroke(Stroke::NONE)
-        .corner_radius(20)
-        .min_size(Vec2::new(108.0, 36.0)),
+    let id = ui.make_persistent_id(("glass_primary_btn", label));
+    let glass = context_glass(ui.ctx());
+    let Ok(mut engine) = glass.lock() else {
+        return ui.button(label);
+    };
+    engine.button(
+        ui,
+        id,
+        label,
+        GlassButtonStyle::Primary,
+        Vec2::new(108.0, 36.0),
+        medium_font(13.5),
+        Color32::WHITE,
     )
-    .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// 带右侧分离/融合液态水滴的主操作按钮（对应 `GlassActionButton`）。
+pub(super) fn action_droplet_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    merged: bool,
+) -> egui::Response {
+    let id = ui.make_persistent_id("glass_hero_action_droplet_btn");
+    let glass = context_glass(ui.ctx());
+    let Ok(mut engine) = glass.lock() else {
+        return ui.button(label);
+    };
+    engine.button(
+        ui,
+        id,
+        label,
+        GlassButtonStyle::ActionDroplet { merged },
+        Vec2::new(132.0, 38.0),
+        medium_font(13.5),
+        Color32::WHITE,
+    )
 }
 
 pub(super) fn secondary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
-    ui.add(
-        egui::Button::new(RichText::new(label).font(medium_font(13.5)).color(INK))
-            .fill(Color32::from_rgb(243, 244, 248))
-            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(227, 229, 236)))
-            .corner_radius(20)
-            .min_size(Vec2::new(92.0, 36.0)),
+    let id = ui.make_persistent_id(("glass_secondary_btn", label));
+    let glass = context_glass(ui.ctx());
+    let Ok(mut engine) = glass.lock() else {
+        return ui.button(label);
+    };
+    engine.button(
+        ui,
+        id,
+        label,
+        GlassButtonStyle::Clear,
+        Vec2::new(92.0, 36.0),
+        medium_font(13.5),
+        INK,
     )
-    .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// 紧凑次级胶囊按钮（用于卡片标题行与列表行右侧操作）。
+/// 紧凑清澈液态玻璃胶囊按钮（用于卡片标题行与列表行右侧操作）。
 pub(super) fn compact_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
-    ui.add(
-        egui::Button::new(RichText::new(label).font(medium_font(12.5)).color(INK))
-            .fill(Color32::WHITE)
-            .stroke(Stroke::new(1.0_f32, BORDER))
-            .corner_radius(16)
-            .min_size(Vec2::new(68.0, 28.0)),
+    let id = ui.make_persistent_id(("glass_compact_btn", label));
+    let glass = context_glass(ui.ctx());
+    let Ok(mut engine) = glass.lock() else {
+        return ui.button(label);
+    };
+    engine.button(
+        ui,
+        id,
+        label,
+        GlassButtonStyle::CompactClear,
+        Vec2::new(72.0, 29.0),
+        medium_font(12.5),
+        INK,
     )
-    .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// 柔和危险操作胶囊按钮（用于移除配对、忘记全部设备）。
+/// 绯红液态玻璃危险操作胶囊按钮（用于移除配对、忘记全部设备、取消传输）。
 pub(super) fn danger_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
-    ui.add(
-        egui::Button::new(RichText::new(label).font(medium_font(12.5)).color(ERROR))
-            .fill(ERROR.gamma_multiply(0.07))
-            .stroke(Stroke::new(1.0_f32, ERROR.gamma_multiply(0.28)))
-            .corner_radius(16)
-            .min_size(Vec2::new(76.0, 28.0)),
+    let id = ui.make_persistent_id(("glass_danger_btn", label));
+    let glass = context_glass(ui.ctx());
+    let Ok(mut engine) = glass.lock() else {
+        return ui.button(label);
+    };
+    engine.button(
+        ui,
+        id,
+        label,
+        GlassButtonStyle::Danger,
+        Vec2::new(78.0, 29.0),
+        medium_font(12.5),
+        ERROR,
     )
-    .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// 小号圆角标签药丸（用于状态、方位、数量摘要）。
@@ -145,15 +198,18 @@ pub(super) fn tag_pill(ui: &mut egui::Ui, label: &str, fg: Color32, bg: Color32)
 
 fn card_frame(margin: egui::Margin) -> egui::Frame {
     egui::Frame::new()
-        .fill(Color32::WHITE)
-        .stroke(Stroke::new(1.0_f32, BORDER))
-        .corner_radius(16)
+        .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 214))
+        .stroke(Stroke::new(
+            1.0_f32,
+            Color32::from_rgba_unmultiplied(255, 255, 255, 240),
+        ))
+        .corner_radius(18)
         .inner_margin(margin)
         .shadow(egui::epaint::Shadow {
-            offset: [0, 2],
-            blur: 10,
+            offset: [0, 4],
+            blur: 16,
             spread: 0,
-            color: Color32::from_rgba_unmultiplied(15, 23, 42, 10),
+            color: Color32::from_rgba_unmultiplied(30, 41, 72, 14),
         })
 }
 
@@ -163,7 +219,7 @@ pub(super) fn card(
     subtitle: &str,
     content: impl FnOnce(&mut egui::Ui),
 ) {
-    card_frame(egui::Margin::same(18)).show(ui, |ui| {
+    let resp = card_frame(egui::Margin::same(18)).show(ui, |ui| {
         ui.set_min_width(ui.available_width());
         if !title.is_empty() {
             ui.label(medium_text(title, 16.0));
@@ -177,37 +233,109 @@ pub(super) fn card(
         }
         content(ui);
     });
+    // 外层微发丝玻璃轮廓，与内层高光白边形成双层玻璃切面感
+    ui.painter().rect_stroke(
+        resp.response.rect,
+        18,
+        Stroke::new(0.8_f32, Color32::from_rgba_unmultiplied(195, 203, 224, 155)),
+        egui::StrokeKind::Outside,
+    );
 }
 
-/// 无内边距圆角白卡，供顶部带标题栏+下方点阵画布的主角容器使用。
+/// 无内边距半透玻璃白卡，供顶部带标题栏+下方点阵画布的主角容器使用。
 pub(super) fn card_flush(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) {
-    card_frame(egui::Margin::ZERO).show(ui, |ui| {
+    let resp = card_frame(egui::Margin::ZERO).show(ui, |ui| {
         ui.set_min_width(ui.available_width());
         content(ui);
     });
+    ui.painter().rect_stroke(
+        resp.response.rect,
+        18,
+        Stroke::new(0.8_f32, Color32::from_rgba_unmultiplied(195, 203, 224, 155)),
+        egui::StrokeKind::Outside,
+    );
 }
 
-/// 浅灰内凹槽（用于 IP 地址复制条、设备清单项、次级信息条）。
+/// 半透玻璃内凹槽（用于 IP 地址复制条、设备清单项、设置开关行）。
 pub(super) fn surface_well(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::new()
         .fill(SURFACE_SUBTLE)
         .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-        .corner_radius(11)
-        .inner_margin(egui::Margin::symmetric(12, 8))
+        .corner_radius(12)
+        .inner_margin(egui::Margin::symmetric(12, 9))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             content(ui);
         });
 }
 
-/// 方案 A 保持清透冷瓷白底面，不铺漂浮色块光斑。
+/// 绘制低饱和空间柔光极光底纹与微点阵，为清澈液态玻璃 (`clear glass`) 提供可折射的光影梯度与微几何参照。
+pub(super) fn paint_window_backdrop(ctx: &egui::Context) {
+    let screen = ctx.screen_rect();
+    if !screen.is_positive() {
+        return;
+    }
+    let painter = ctx.layer_painter(egui::LayerId::background());
+    painter.rect_filled(screen, 0.0, BACKGROUND);
+
+    let draw_orb = |center: Pos2, max_r: f32, rgb: [u8; 3], peak_alpha: f32| {
+        let rings = 10;
+        for i in 0..rings {
+            let t = i as f32 / rings as f32;
+            let r = max_r * (1.0 - t * 0.82);
+            let a = (peak_alpha * (1.0 / rings as f32) * (1.4 - t * 0.6))
+                .round()
+                .clamp(1.0, 255.0) as u8;
+            painter.circle_filled(
+                center,
+                r,
+                Color32::from_rgba_unmultiplied(rgb[0], rgb[1], rgb[2], a),
+            );
+        }
+    };
+
+    let w = screen.width();
+    let h = screen.height();
+    draw_orb(
+        screen.min + Vec2::new(w * 0.16, h * 0.14),
+        w.max(h) * 0.44,
+        [99, 102, 241],
+        30.0,
+    );
+    draw_orb(
+        screen.min + Vec2::new(w * 0.84, h * 0.18),
+        w.max(h) * 0.40,
+        [56, 189, 248],
+        26.0,
+    );
+    draw_orb(
+        screen.min + Vec2::new(w * 0.62, h * 0.86),
+        w.max(h) * 0.42,
+        [168, 85, 247],
+        20.0,
+    );
+
+    // 细腻建筑感微点阵（间距 26pt），让滑动透镜经过时产生肉眼可见的光学放大与边缘折射弯曲
+    let step = 26.0;
+    let dot_col = Color32::from_rgba_unmultiplied(99, 108, 145, 22);
+    let mut y = (screen.top() / step).ceil() * step;
+    while y < screen.bottom() {
+        let mut x = (screen.left() / step).ceil() * step;
+        while x < screen.right() {
+            painter.circle_filled(Pos2::new(x, y), 1.0, dot_col);
+            x += step;
+        }
+        y += step;
+    }
+}
+
 pub(super) fn page_background(_ui: &egui::Ui) {}
 
 pub(super) fn notice(ui: &mut egui::Ui, text: &str, color: Color32) {
     egui::Frame::new()
-        .fill(color.gamma_multiply(0.08))
-        .stroke(Stroke::new(1.0_f32, color.gamma_multiply(0.22)))
-        .corner_radius(11)
+        .fill(color.gamma_multiply(0.09))
+        .stroke(Stroke::new(1.0_f32, color.gamma_multiply(0.24)))
+        .corner_radius(12)
         .inner_margin(egui::Margin::symmetric(12, 9))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
@@ -215,69 +343,17 @@ pub(super) fn notice(ui: &mut egui::Ui, text: &str, color: Color32) {
         });
 }
 
-/// 方案 A 胶囊开关：与 macOS 系统设置一致的 38×22 圆角滑块开关。
+/// 液态玻璃胶囊开关 (`Switch.tsx`)：跨越轨道或拖拽时滑块膨胀为清澈高折射水滴透镜。
 pub(super) fn toggle_switch(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
-    let desired = Vec2::new(38.0, 22.0);
-    let (rect, mut response) = ui.allocate_exact_size(desired, egui::Sense::click());
-    if response.clicked() {
-        *on = !*on;
-        response.mark_changed();
-    }
-    response.widget_info(|| {
-        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, ui.is_enabled(), *on, "")
-    });
-    if ui.is_rect_visible(rect) {
-        let t = ui.ctx().animate_bool_with_time(response.id, *on, 0.14);
-        let enabled = ui.is_enabled();
-        let off_fill = Color32::from_rgb(212, 216, 226);
-        let on_fill = PURPLE;
-        let track_color = Color32::from_rgb(
-            (off_fill.r() as f32 + (on_fill.r() as f32 - off_fill.r() as f32) * t).round() as u8,
-            (off_fill.g() as f32 + (on_fill.g() as f32 - off_fill.g() as f32) * t).round() as u8,
-            (off_fill.b() as f32 + (on_fill.b() as f32 - off_fill.b() as f32) * t).round() as u8,
-        );
-        let track_fill = if enabled {
-            track_color
-        } else {
-            track_color.gamma_multiply(0.55)
-        };
-        let radius = rect.height() * 0.5;
-        let painter = ui.painter();
-        painter.rect_filled(rect, radius, track_fill);
-        if response.hovered() && enabled {
-            painter.rect_stroke(
-                rect,
-                radius,
-                Stroke::new(1.0_f32, PURPLE_BORDER),
-                egui::StrokeKind::Outside,
-            );
-        }
-        let knob_r = radius - 2.5;
-        let cx = egui::lerp((rect.left() + radius)..=(rect.right() - radius), t);
-        let center = egui::pos2(cx, rect.center().y);
-        painter.circle_filled(
-            center,
-            knob_r,
-            if enabled {
-                Color32::WHITE
-            } else {
-                Color32::from_rgb(246, 247, 250)
-            },
-        );
-        painter.circle_stroke(
-            center,
-            knob_r,
-            Stroke::new(0.6_f32, Color32::from_rgba_unmultiplied(15, 23, 42, 28)),
-        );
-    }
-    if ui.is_enabled() {
-        response.on_hover_cursor(egui::CursorIcon::PointingHand)
-    } else {
-        response
-    }
+    let id = ui.next_auto_id();
+    let glass = context_glass(ui.ctx());
+    let Ok(mut engine) = glass.lock() else {
+        return ui.checkbox(on, "");
+    };
+    engine.switch(ui, id, on)
 }
 
-/// 统一设置项行：浅灰圆角槽内顶部标题与右侧开关严格居中，下方整宽说明文字。
+/// 统一设置项行：半透玻璃槽内顶部标题与右侧液态玻璃开关严格居中，下方整宽说明文字。
 pub(super) fn setting_toggle_row(
     ui: &mut egui::Ui,
     title: &str,
@@ -286,24 +362,43 @@ pub(super) fn setting_toggle_row(
 ) -> bool {
     let mut changed = false;
     surface_well(ui, |ui| {
-        ui.allocate_ui_with_layout(
-            Vec2::new(ui.available_width(), 24.0),
-            egui::Layout::left_to_right(egui::Align::Center),
-            |ui| {
-                ui.label(medium_text(title, 13.5));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if toggle_switch(ui, value).changed() {
-                        changed = true;
-                    }
-                });
-            },
-        );
-        if !subtitle.is_empty() {
-            ui.add_space(3.0);
-            ui.label(RichText::new(subtitle).size(12.0).color(MUTED));
-        }
+        ui.push_id(title, |ui| {
+            ui.allocate_ui_with_layout(
+                Vec2::new(ui.available_width(), 24.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.label(medium_text(title, 13.5));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if toggle_switch(ui, value).changed() {
+                            changed = true;
+                        }
+                    });
+                },
+            );
+            if !subtitle.is_empty() {
+                ui.add_space(3.0);
+                ui.label(RichText::new(subtitle).size(12.0).color(MUTED));
+            }
+        });
     });
     changed
+}
+
+/// 液态玻璃范围滑块 (`RangeSlider.tsx`)：按住拖动时白瓷胶囊滑块膨胀为清澈折射放大镜。
+pub(super) fn glass_slider(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    value: &mut f64,
+    range: RangeInclusive<f64>,
+    step: Option<f64>,
+) -> egui::Response {
+    let id = ui.make_persistent_id(("glass_range_slider", id_salt));
+    let width = ui.available_width();
+    let glass = context_glass(ui.ctx());
+    let Ok(mut engine) = glass.lock() else {
+        return ui.add(egui::Slider::new(value, range));
+    };
+    engine.slider(ui, id, value, range, step, width)
 }
 
 /// 6px 纤细圆角进度条（用于文件传输进度）。
@@ -322,22 +417,27 @@ pub(super) fn progress_bar_sleek(ui: &mut egui::Ui, fraction: f32) {
     }
 }
 
-/// 胶囊外链按钮（用于关于页项目链接）。
+/// 清澈液态玻璃外链胶囊按钮（用于关于页项目链接）。
 pub(super) fn link_pill(ui: &mut egui::Ui, label: &str, url: &str) {
-    let resp = ui
-        .add(
-            egui::Button::new(
-                RichText::new(format!("{label} ↗"))
-                    .font(medium_font(12.5))
-                    .color(PURPLE),
+    let id = ui.make_persistent_id(("glass_link_pill", label));
+    let text = format!("{label} ↗");
+    let resp = {
+        let glass = context_glass(ui.ctx());
+        if let Ok(mut engine) = glass.lock() {
+            engine.button(
+                ui,
+                id,
+                &text,
+                GlassButtonStyle::Link,
+                Vec2::new(88.0, 31.0),
+                medium_font(12.5),
+                PURPLE,
             )
-            .fill(SURFACE_SUBTLE)
-            .stroke(Stroke::new(1.0_f32, BORDER))
-            .corner_radius(16)
-            .min_size(Vec2::new(84.0, 30.0)),
-        )
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(url);
+        } else {
+            ui.button(text)
+        }
+    }
+    .on_hover_text(url);
     if resp.clicked() {
         ui.ctx().open_url(egui::OpenUrl::new_tab(url));
     }
