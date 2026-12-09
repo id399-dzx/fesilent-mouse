@@ -35,6 +35,7 @@ struct LiveSettings {
     invert_scroll: bool,
     scroll_speed: f64,
     swap_modifiers: bool,
+    smooth_scroll: bool,
     edge_push: f64,
     return_push: f64,
     shortcuts: Option<(Shortcut, Shortcut)>,
@@ -52,6 +53,7 @@ impl LiveSettings {
             invert_scroll: c.invert_scroll,
             scroll_speed: crate::config::normalize_scroll_speed(c.scroll_speed),
             swap_modifiers: c.swap_modifiers,
+            smooth_scroll: c.smooth_scroll,
             edge_push: c.edge_push,
             return_push: c.return_push,
             shortcuts: c
@@ -1053,6 +1055,7 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
     // 平台层
     let mut capture = platform.input_capture().map_err(|e| e.to_string())?;
     let mut inject = platform.input_inject().map_err(|e| e.to_string())?;
+    inject.set_smooth_scroll(LiveSettings::from_config(config).smooth_scroll);
 
     // 本机屏幕：自动检测（开机过渡值会重试校验，T-509），失败回退 CLI --screen
     let own = detect_own_screen(
@@ -1333,6 +1336,7 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
                         engine.set_local_lock(status.local_locked());
                     }
                     cur.apply(&mut engine);
+                    inject.set_smooth_scroll(cur.smooth_scroll);
                     live = cur;
                     tracing::info!(
                         target: "mouseshare::app",

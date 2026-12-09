@@ -7,6 +7,7 @@
 use std::ffi::c_void;
 
 use ms_platform::scroll::ScrollAccumulator;
+use ms_platform::smooth_scroll::{SmoothScroller, take_whole};
 use ms_platform::synthetic::OWN_EVENT_MARKER;
 use ms_platform::{Button, HidKey, InputInject, PlatformError, Result};
 
@@ -60,6 +61,15 @@ const FIELD_CLICK_STATE: u32 = 1;
 // 收不到 delta 就永远唤不出（T-610）。
 const FIELD_DELTA_X: u32 = 4;
 const FIELD_DELTA_Y: u32 = 5;
+// kCGScrollWheelEvent{Delta,FixedPtDelta,PointDelta}Axis{1,2}：行事件的整数行、
+// 小数行（应用读取的 deltaY 来源）与点数（实测 1 行 = 10 点）。
+const FIELD_SCROLL_DELTA_1: u32 = 11;
+const FIELD_SCROLL_DELTA_2: u32 = 12;
+const FIELD_SCROLL_FIXED_1: u32 = 93;
+const FIELD_SCROLL_FIXED_2: u32 = 94;
+const FIELD_SCROLL_POINT_1: u32 = 96;
+const FIELD_SCROLL_POINT_2: u32 = 97;
+const POINTS_PER_LINE: f64 = 10.0;
 
 /// 贴边推挤的合成 delta 量（像素/事件）：位置被 clamp 在屏幕边缘、控制端仍在推
 /// （连续同位置移动）时，朝所贴边合成此推挤量，模拟硬件「顶着边继续推」。
@@ -211,6 +221,7 @@ unsafe extern "C" {
         ...
     ) -> CGEventRef;
     fn CGEventSetIntegerValueField(event: CGEventRef, field: u32, value: i64);
+    fn CGEventSetDoubleValueField(event: CGEventRef, field: u32, value: f64);
     fn CGEventSetFlags(event: CGEventRef, flags: u64);
     fn CGEventPost(tap: u32, event: CGEventRef);
     fn CGWarpMouseCursorPosition(point: CGPoint) -> i32;
@@ -237,6 +248,9 @@ pub struct MacInject {
     last_click: Option<(Button, std::time::Instant, CGPoint)>,
     click_count: i64,
     scroll: ScrollAccumulator,
+    /// 普通滚轮平滑滚动（默认开）；线程不可用时回退为一次性行事件。
+    smooth: Option<SmoothScroller>,
+    smooth_enabled: bool,
 }
 
 // CGEventSourceRef 为不可变的 CF 对象指针，注入器自身在单线程使用（核心层串行调用），
@@ -262,7 +276,23 @@ impl MacInject {
             last_click: None,
             click_count: 0,
             scroll: ScrollAccumulator::default(),
+            smooth: None,
+            smooth_enabled: true,
         })
+    }
+
+    fn smooth_scroller(&mut self) -> Option<&SmoothScroller> {
+        if self.smooth.is_none() {
+            match SmoothScroller::spawn(LineScrollPoster::spawn_poster) {
+                Ok(scroller) => self.smooth = Some(scroller),
+                Err(error) => {
+                    tracing::warn!(target: "mouseshare::mac", %error, "平滑滚动线程启动失败，改为逐格滚动");
+                    self.smooth_enabled = false;
+                    return None;
+                }
+            }
+        }
+        self.smooth.as_ref().filter(|s| s.is_running())
     }
 
     fn post_key(&self, vk: u16, down: bool) {
@@ -368,6 +398,58 @@ fn derive_click_count(
     if continued { prev_count + 1 } else { 1 }
 }
 
+/// 平滑滚动线程专用的行事件发送器：独立事件源，整数/点数字段按余量累计。
+struct LineScrollPoster {
+    source: CGEventSourceRef,
+    residual: [f64; 4],
+}
+
+impl LineScrollPoster {
+    fn spawn_poster() -> Option<impl FnMut(f64, f64)> {
+        // SAFETY: 创建 HID 状态事件源；失败返回空指针
+        let source = unsafe { CGEventSourceCreate(SOURCE_STATE_HID) };
+        if source.is_null() {
+            return None;
+        }
+        let mut poster = Self {
+            source,
+            residual: [0.0; 4],
+        };
+        Some(move |dx: f64, dy: f64| poster.post(dx, dy))
+    }
+
+    fn post(&mut self, lines_x: f64, lines_y: f64) {
+        let [whole_y, whole_x, point_y, point_x] = &mut self.residual;
+        let delta_1 = take_whole(whole_y, lines_y);
+        let delta_2 = take_whole(whole_x, lines_x);
+        let point_1 = take_whole(point_y, lines_y * POINTS_PER_LINE);
+        let point_2 = take_whole(point_x, lines_x * POINTS_PER_LINE);
+        // SAFETY: source 有效；事件创建后只写滚动字段与自家标记，post 后释放一次。
+        unsafe {
+            let ev = CGEventCreateScrollWheelEvent(self.source, SCROLL_UNIT_LINE, 2, 0, 0i32);
+            if ev.is_null() {
+                return;
+            }
+            CGEventSetIntegerValueField(ev, FIELD_SCROLL_DELTA_1, delta_1);
+            CGEventSetIntegerValueField(ev, FIELD_SCROLL_DELTA_2, delta_2);
+            CGEventSetDoubleValueField(ev, FIELD_SCROLL_FIXED_1, lines_y);
+            CGEventSetDoubleValueField(ev, FIELD_SCROLL_FIXED_2, lines_x);
+            CGEventSetIntegerValueField(ev, FIELD_SCROLL_POINT_1, point_1);
+            CGEventSetIntegerValueField(ev, FIELD_SCROLL_POINT_2, point_2);
+            CGEventSetIntegerValueField(ev, FIELD_SOURCE_USER_DATA, OWN_EVENT_MARKER as i64);
+            CGEventPost(POST_TAP_HID, ev);
+            CFRelease(ev as CFTypeRef);
+        }
+    }
+}
+
+impl Drop for LineScrollPoster {
+    fn drop(&mut self) {
+        // SAFETY: source 由 CGEventSourceCreate 得到，释放一次
+        unsafe { CFRelease(self.source as CFTypeRef) };
+    }
+}
+
 impl Drop for MacInject {
     fn drop(&mut self) {
         let _ = self.release_all();
@@ -467,7 +549,22 @@ impl InputInject for MacInject {
         Ok(())
     }
 
+    fn set_smooth_scroll(&mut self, enabled: bool) {
+        self.smooth_enabled = enabled;
+        if !enabled && let Some(smooth) = &self.smooth {
+            smooth.reset();
+        }
+    }
+
     fn scroll(&mut self, dx: f64, dy: f64, precise: bool) -> Result<()> {
+        if !precise
+            && self.smooth_enabled
+            && let Some(smooth) = self.smooth_scroller()
+        {
+            // 行单位小数步：各应用按自身「每行」倍率换算，总滚动距离与逐格注入一致。
+            smooth.push(dx, dy);
+            return Ok(());
+        }
         let unit = if precise {
             SCROLL_UNIT_PIXEL
         } else {
@@ -492,6 +589,9 @@ impl InputInject for MacInject {
 
     fn release_all(&mut self) -> Result<()> {
         self.scroll.reset();
+        if let Some(smooth) = &self.smooth {
+            smooth.reset();
+        }
         let (keys, buttons) = self.tracker.drain_pressed();
         for key in keys {
             // 抬起修饰键时同步清除其 flags，使递减后的 up 事件 flags 正确，最终归 0

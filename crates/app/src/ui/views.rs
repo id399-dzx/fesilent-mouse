@@ -2131,6 +2131,17 @@ impl App {
             ) {
                 *dirty = true;
             }
+            if cfg!(target_os = "macos") {
+                ui.add_space(10.0);
+                if setting_toggle_row(
+                    ui,
+                    "平滑滚动",
+                    "在接收端生效：Windows 滚轮每一格在 Mac 上连贯滑过，滚动距离不变。",
+                    &mut cfg.smooth_scroll,
+                ) {
+                    *dirty = true;
+                }
+            }
         });
     }
 

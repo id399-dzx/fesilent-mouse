@@ -5,6 +5,7 @@
 //! 左上原点、y 向下、f64 物理像素；键码统一 USB HID Usage ID（page 0x07）。
 
 pub mod scroll;
+pub mod smooth_scroll;
 pub mod stub;
 pub mod synthetic;
 
@@ -186,6 +187,8 @@ pub trait InputInject: Send {
     }
     fn mouse_button(&mut self, btn: Button, down: bool) -> Result<()>;
     fn scroll(&mut self, dx: f64, dy: f64, precise: bool) -> Result<()>;
+    /// 普通滚轮是否平滑滚动（只影响非精密滚动的到达方式，不改变总量）。默认不支持。
+    fn set_smooth_scroll(&mut self, _enabled: bool) {}
     /// 释放所有按下状态。断连/切换/权限回退的安全事务成员（FR-305），
     /// 实现必须幂等且尽力而为（单键失败不中断其余释放）。
     fn release_all(&mut self) -> Result<()>;

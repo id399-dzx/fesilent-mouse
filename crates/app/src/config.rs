@@ -183,6 +183,9 @@ pub struct Config {
     /// 交换 Ctrl↔Cmd（默认开）。
     #[serde(default = "default_true")]
     pub swap_modifiers: bool,
+    /// 作为被控端时，普通滚轮平滑滚动（总量不变，默认开）。
+    #[serde(default = "default_true")]
+    pub smooth_scroll: bool,
     /// 打开软件即自动开始互控，由设置中的复选框决定。
     #[serde(default)]
     pub auto_start: bool,
@@ -222,6 +225,7 @@ impl Default for Config {
             invert_scroll: false,
             scroll_speed: default_scroll_speed(),
             swap_modifiers: true,
+            smooth_scroll: true,
             auto_start: false,
             clipboard: true,
             edge_push: default_edge_push(),
@@ -394,6 +398,10 @@ mod tests {
         assert_eq!(cfg.side, "top");
         assert!(cfg.no_takeover);
         assert!(cfg.swap_modifiers, "缺失的 swap_modifiers 应默认 true");
+        assert!(
+            cfg.smooth_scroll,
+            "缺失的 smooth_scroll 应默认 true（旧配置升级后默认平滑）"
+        );
         assert_eq!(cfg.connect, None);
         assert_eq!(cfg.edge_push, 100.0, "缺失的 edge_push 应默认 100");
         assert_eq!(cfg.return_push, 60.0, "缺失的 return_push 应默认 60");
