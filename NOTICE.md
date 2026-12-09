@@ -10,3 +10,31 @@ Fesilent Mouse 是 [Yujay-Z/MouseShare](https://github.com/Yujay-Z/MouseShare) �
 上游公开仓库未附加开源许可证，并在 README 中声明其他权利保留。本 Fork 没有为上游代码或图标追加许可证，也不声称取得这些内容的著作权或商用授权。若需要再发布、商用或采用特定开源许可，请向相应权利人取得授权。
 
 本文件用于保留来源和说明修改范围，不是新的开源许可证。
+
+## 第三方代码
+
+`crates/app/src/ui/liquid_glass.rs` 的液态玻璃光学着色器与阻尼弹簧系统移植自 [bilalgursen/liquid-glass](https://github.com/bilalgursen/liquid-glass)，该项目以 MIT 许可证发布。按其许可要求，原版权与许可声明全文保留如下：
+
+```text
+MIT License
+
+Copyright (c) 2026 Bilal Abdullah Gürşen
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
