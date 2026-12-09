@@ -205,3 +205,4 @@
 | F-1038 | Mac设置窗口改用系统原生毛玻璃材质 | fmt/strict Clippy/workspace tests；独立bundle预览截图核对工作空间/使用偏好页、标题栏与玻璃按钮；[HUMAN H-5]不同壁纸/降低透明度下的观感 | 待人工 | 2026-12-09。用户要求把背景改为原生材质。macOS窗口改透明+透明GL表面，在内容视图之下（窗口框架视图内）插入NSVisualEffectView（侧栏材质、behindWindow、常激活、固定浅色外观），标题栏透明并隐藏系统标题文字；材质安装成功才清屏为全透明、背景只画半透明薄雾并去掉自绘光晕，失败保持原不透明背景。液态玻璃着色器改为预乘alpha输出并在绘制时关闭混合，玻璃周围不再留不透明方框。系统「降低透明度」由NSVisualEffectView自动呈现实色。Windows暂保持不透明（WGL与DWM Mica透明合成无法在本机验证）。 |
 | F-1039 | UI：空间排列卡片圆角修复 + 透明液态玻璃背景 | fmt/clippy/test 全绿；预览截图确认 | 待人工 | 需人看真实桌面壁纸下的通透度是否合适；不合适可调 theme.rs 的 MATERIAL_HAZE/card_fill 透明度 |
 | F-1040 | UI：我的设备编辑区重做 + 按真实机型与屏幕比例绘制设备 | fmt/clippy/test 全绿；windows 平台 crate 交叉检查；预览截图确认 | 待人工 | 对端机型需协议扩展（待用户确认）；Windows 端机型识别需真机验证（H-2） |
+| F-1041 | 协议 v3：DeviceInfo 互发机型，界面按对端真实机型绘制 | fmt/clippy(all-targets)/test 全绿 353；loopback 版本协商与会话测试 | 待人工 | 需 Windows 端也换上本版本才能看到对端机型（H-2）；旧版对端保持 v1/v2 行为 |

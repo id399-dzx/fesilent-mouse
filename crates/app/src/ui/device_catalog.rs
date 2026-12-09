@@ -253,11 +253,22 @@ impl App {
             },
         );
         ui.add_space(2.0);
-        let summary = match &record.address {
-            Some(address) => RichText::new(address).monospace().size(12.0),
-            None => RichText::new("局域网自动发现 · 按设备身份连接").size(12.0),
-        };
-        ui.label(summary.color(MUTED));
+        let model = record
+            .id()
+            .ok()
+            .and_then(|id| self.handle.status.peer_model(id.fingerprint()));
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            if let Some(model) = &model {
+                ui.label(RichText::new(&model.name).size(12.0).color(INK));
+                ui.label(RichText::new("·").size(12.0).color(MUTED));
+            }
+            let summary = match &record.address {
+                Some(address) => RichText::new(address).monospace().size(12.0),
+                None => RichText::new("局域网自动发现 · 按设备身份连接").size(12.0),
+            };
+            ui.label(summary.color(MUTED));
+        });
         toggle
     }
 

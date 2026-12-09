@@ -1676,19 +1676,23 @@ impl App {
             },
             local_weight,
         );
-        let peer_name = cfg
-            .devices
-            .active()
-            .map(|d| d.name.as_str())
-            .unwrap_or("对端设备");
+        let active_record = cfg.devices.active();
+        let peer_name = active_record.map_or("对端设备", |d| d.name.as_str());
+        // v3 对端会报告真实机型；旧版本对端没有，按系统画成显示器。
+        let peer_model = active_record
+            .and_then(|record| record.id().ok())
+            .and_then(|id| self.handle.status.peer_model(id.fingerprint()));
+        let peer_os = if mac_ui { "Windows" } else { "macOS" };
         draw_screen(
             &painter,
             frame.mac_rect,
             &ScreenVisual {
                 title: peer_name,
-                badge: if mac_ui { "Windows" } else { "macOS" },
+                badge: peer_model.as_ref().map_or(peer_os, |m| m.name.as_str()),
                 role: "当前连接目标",
-                form: crate::device_model::DeviceForm::Display,
+                form: peer_model
+                    .as_ref()
+                    .map_or(crate::device_model::DeviceForm::Display, |m| m.form),
                 aspect: screens.and_then(|pair| aspect(pair.peer)),
             },
             peer_weight,

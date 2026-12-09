@@ -59,6 +59,8 @@ pub struct ConnStatus {
     add_device: AtomicBool,
     /// 最近一次会话两端的屏幕尺寸（逻辑像素 宽, 高），供界面按真实比例画屏幕。
     screens: Mutex<Option<ScreenPair>>,
+    /// 对端（证书指纹）通过 DeviceInfo 报告的机型；旧版本对端不发送。
+    peer_model: Mutex<Option<([u8; 32], crate::device_model::DeviceModel)>>,
 }
 
 /// 本机与对端屏幕尺寸。
@@ -87,6 +89,7 @@ impl ConnStatus {
             lock_request: AtomicU8::new(0),
             add_device: AtomicBool::new(false),
             screens: Mutex::new(None),
+            peer_model: Mutex::new(None),
         }
     }
 
@@ -94,6 +97,20 @@ impl ConnStatus {
     /// 握手交换屏幕尺寸后记录；断开后保留，界面继续按最近一次真实比例显示。
     pub fn set_screens(&self, pair: ScreenPair) {
         *self.screens.lock().unwrap_or_else(|e| e.into_inner()) = Some(pair);
+    }
+
+    pub fn set_peer_model(&self, fingerprint: [u8; 32], model: crate::device_model::DeviceModel) {
+        *self.peer_model.lock().unwrap_or_else(|e| e.into_inner()) = Some((fingerprint, model));
+    }
+
+    /// 指定对端最近一次报告的机型；断开后保留，供界面继续显示。
+    pub fn peer_model(&self, fingerprint: [u8; 32]) -> Option<crate::device_model::DeviceModel> {
+        self.peer_model
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .filter(|(fp, _)| *fp == fingerprint)
+            .map(|(_, model)| model.clone())
     }
 
     pub fn screens(&self) -> Option<ScreenPair> {

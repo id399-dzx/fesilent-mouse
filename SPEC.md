@@ -4,7 +4,7 @@
 
 > 本文件固化所有跨会话必须一致的命名、常量与接口契约。
 >
-> **Fork 交互与可靠性修订（2026-10-19，用户授权按 Deskflow 对比建议1–4推进）**：Linux按用户选择暂缓。配置仍为 `config_ver:1`，新增字段均有serde默认：`mac_control`默认false保留旧Mac从属行为；`shortcuts_enabled`、`switch_shortcut`、`lock_shortcut`；`onboarding_done`；`display_offset`默认0保留比例映射、非零为沿边物理像素；`devices`保存完整SHA256身份、名称、可选监听地址、四向位置和活动目标。记录不等同信任，trust.json仍独立pinning；单次一个活动会话，切换必须结束旧会话。无新依赖、协议版本/编号/端口不变。当前运行中的键鼠、控制、心跳共用持久可靠QUIC流。**2026-12-09（F-1035，用户要求继续全部优化）**：新增 ALPN `mouseshare/2`（本端偏好 v2、兼容 v1），线路格式、消息编号、端口均不变；两端协商到 v2 时，未按住鼠标键的 MouseMove 按本表走 Datagram，拖动与其余消息仍走可靠流，移动静止 40ms 后经可靠流补发最后一帧；v2 下控制端序号跨轮次连续、被控端不随 EnterScreen 清空序号门。任一端为旧版即协商为 v1，保持原全可靠流行为。临时文件只自动清理带内部前缀和UUID的过期暂存，不再按扩展名删除任意文件。
+> **Fork 交互与可靠性修订（2026-10-19，用户授权按 Deskflow 对比建议1–4推进）**：Linux按用户选择暂缓。配置仍为 `config_ver:1`，新增字段均有serde默认：`mac_control`默认false保留旧Mac从属行为；`shortcuts_enabled`、`switch_shortcut`、`lock_shortcut`；`onboarding_done`；`display_offset`默认0保留比例映射、非零为沿边物理像素；`devices`保存完整SHA256身份、名称、可选监听地址、四向位置和活动目标。记录不等同信任，trust.json仍独立pinning；单次一个活动会话，切换必须结束旧会话。无新依赖、协议版本/编号/端口不变。当前运行中的键鼠、控制、心跳共用持久可靠QUIC流。**2026-12-09（F-1035，用户要求继续全部优化）**：新增 ALPN `mouseshare/2`（本端偏好 v2、兼容 v1），线路格式、消息编号、端口均不变；两端协商到 v2 时，未按住鼠标键的 MouseMove 按本表走 Datagram，拖动与其余消息仍走可靠流，移动静止 40ms 后经可靠流补发最后一帧；v2 下控制端序号跨轮次连续、被控端不随 EnterScreen 清空序号门。任一端为旧版即协商为 v1，保持原全可靠流行为。**2026-12-09（F-1041，用户确认扩展协议）**：新增 ALPN `mouseshare/3`（偏好 v3→v2→v1），v3 = v2 + 消息 0x0C DeviceInfo `{form:u8, model:String}`：握手发完 ScreenInfo 后各发一次，供界面按真实机型绘制；form 0 未知/显示器、1 笔记本、2 一体机、3 小主机、4 塔式，未知编号按 0 处理；model ≤64 字符。只在协商到 v3 时发送，v1/v2 对端不会收到；端口与既有编号不变。临时文件只自动清理带内部前缀和UUID的过期暂存，不再按扩展名删除任意文件。
 > **修改本文件中任何条目须经人确认**（见 CLAUDE.md §2），修改后需全仓搜索同步引用处。
 
 > **启动与连接修订（2026-10-20，用户要求重复启动统一窗口及自动地址/端口）**：当前开发候选版本 `0.2.2`。同一用户普通GUI启动使用应用目录内独占文件锁与鉴权loopback通知，重复启动恢复已有工作台；显式headless/回环、录制、自检和隔离预览不进入此实例范围。`config_ver:1`新增可选`port`字段，默认空表示监听UDP53728；自动显示本机物理网卡IPv4和监听端口；裸IPv4及IPv4后空冒号自动补53728，显式非零端口保留。配置路径、网络协议与已保存设备单活动会话规则不变。使用标准库文件锁，最低Rust声明1.89，无新增依赖。
@@ -66,6 +66,7 @@
 | 0x09 | Pong | Stream 0 |
 | 0x0A | ReleaseAll | Stream 0 |
 | 0x0B | Suspend（睡眠预告） | Stream 0 |
+| 0x0C | DeviceInfo（本机机型，仅 ALPN v3） | Stream 0 |
 | 0x10 | KeyEvent | Stream 1 |
 | 0x11 | MouseButton | Stream 1 |
 | 0x12 | Scroll | Stream 1 |

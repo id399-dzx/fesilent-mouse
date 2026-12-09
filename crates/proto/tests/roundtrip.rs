@@ -73,6 +73,14 @@ fn 全消息样本_roundtrip_且编号锁定() {
         (ReleaseAll {}.into(), 0x0A),
         (Suspend {}.into(), 0x0B),
         (
+            DeviceInfo {
+                form: 1,
+                model: "MacBook Pro".into(),
+            }
+            .into(),
+            0x0C,
+        ),
+        (
             KeyEvent {
                 hid: 0x04,
                 down: true,
@@ -139,7 +147,11 @@ fn 全消息样本_roundtrip_且编号锁定() {
         (FileDone { id: Uuid::new_v4() }.into(), 0x33),
         (FileCancel { id: Uuid::new_v4() }.into(), 0x34),
     ];
-    assert_eq!(samples.len(), 21, "SPEC §3 共 21 种消息，缺一不可");
+    assert_eq!(
+        samples.len(),
+        22,
+        "SPEC §3 共 22 种消息（含 v3 的 DeviceInfo），缺一不可"
+    );
     for (msg, expect_code) in samples {
         assert_eq!(msg.msg_type(), expect_code, "{msg:?} 编号与 SPEC §3 不符");
         assert_eq!(roundtrip(msg.clone()), msg);

@@ -93,6 +93,16 @@ pub struct ReleaseAll {}
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Suspend {}
 
+/// 本机机型（ALPN v3 起，握手交换 ScreenInfo 之后各发一次）：供对端界面按真实外观绘制。
+/// `form` 用原始编号而非枚举，未来新增外观时旧版本按「未知」处理而不会解码失败：
+/// 0 未知/仅显示器，1 笔记本，2 一体机，3 小主机，4 塔式主机。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceInfo {
+    pub form: u8,
+    /// 展示用型号名（如「MacBook Pro」），发送端截断到 64 字符。
+    pub model: String,
+}
+
 // ── Stream 1 键鼠（可靠有序）──
 
 /// 键盘事件；冗余携带影子坐标，注入端先校正位置（TECH-REVIEW A-4）。

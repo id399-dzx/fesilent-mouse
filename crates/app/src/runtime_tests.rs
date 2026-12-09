@@ -198,6 +198,8 @@ struct Session {
     commands: mpsc::UnboundedSender<Msg>,
     task: JoinHandle<Result<(), String>>,
     peer_task: JoinHandle<()>,
+    /// 假对端从可靠流收到的消息编号，按到达顺序。
+    peer_received: Arc<Mutex<Vec<u8>>>,
 }
 
 impl Session {
@@ -229,6 +231,8 @@ impl Session {
         let (commands, mut messages) = mpsc::unbounded_channel::<Msg>();
         let responding = commands.clone();
         let peer_connection = peer.clone();
+        let peer_received = Arc::new(Mutex::new(Vec::new()));
+        let received_log = peer_received.clone();
         let peer_task = tokio::spawn(async move {
             let mut sender = peer_connection.open_msg_stream().await.unwrap();
             sender
@@ -247,6 +251,7 @@ impl Session {
             // 独立读任务持有 recv future，不因测试命令或心跳定时器取消半帧读取。
             let reader = tokio::spawn(async move {
                 while let Ok(Some(message)) = receiver.recv().await {
+                    received_log.lock().unwrap().push(message.msg_type());
                     if let Msg::Ping(ping) = message {
                         let _ = responding.send(Msg::Pong(Pong {
                             seq: ping.seq,
@@ -310,6 +315,7 @@ impl Session {
             commands,
             task,
             peer_task,
+            peer_received,
         }
     }
 
@@ -572,6 +578,65 @@ async fn 会话_新版对端移动走数据报_点击落点正确且迟到旧帧
         !calls.contains(&PointerCall::Move(700.0, 40.0)),
         "迟到的上一轮数据报不得把光标拉回"
     );
+    session.running.store(false, Ordering::Release);
+    session.finish(None).await;
+}
+
+#[tokio::test]
+async fn 会话_v3对端互发机型_本端记录对端机型() {
+    let session = Session::start_with(true).await;
+    assert_eq!(session.own.protocol_version(), 3);
+    assert!(session.own.device_info() && session.peer.device_info());
+    until(|| {
+        session.peer_received.lock().unwrap().contains(
+            &Msg::from(ms_proto::DeviceInfo {
+                form: 0,
+                model: String::new(),
+            })
+            .msg_type(),
+        )
+    })
+    .await;
+    let peer_fp = session.own.peer_fingerprint().expect("双向证书");
+    session
+        .commands
+        .send(Msg::DeviceInfo(ms_proto::DeviceInfo {
+            form: 1,
+            model: "ThinkPad X1 Carbon".into(),
+        }))
+        .unwrap();
+    until(|| session.status.peer_model(peer_fp).is_some()).await;
+    let model = session.status.peer_model(peer_fp).unwrap();
+    assert_eq!(model.name, "ThinkPad X1 Carbon");
+    assert_eq!(model.form, crate::device_model::DeviceForm::Laptop);
+    assert!(
+        session.status.peer_model([0; 32]).is_none(),
+        "机型只对应发来它的设备"
+    );
+    session.running.store(false, Ordering::Release);
+    session.finish(None).await;
+}
+
+#[tokio::test]
+async fn 会话_v1对端不会收到机型消息() {
+    let session = Session::start().await;
+    assert_eq!(session.own.protocol_version(), 1);
+    assert!(!session.own.device_info());
+    // 心跳 Ping 到达说明握手后的消息已开始流动，此时仍不应出现 DeviceInfo。
+    until(|| {
+        session
+            .peer_received
+            .lock()
+            .unwrap()
+            .contains(&Msg::from(Ping { seq: 0, t0: 0 }).msg_type())
+    })
+    .await;
+    let device_info = Msg::from(ms_proto::DeviceInfo {
+        form: 0,
+        model: String::new(),
+    })
+    .msg_type();
+    assert!(!session.peer_received.lock().unwrap().contains(&device_info));
     session.running.store(false, Ordering::Release);
     session.finish(None).await;
 }

@@ -193,3 +193,28 @@ async fn 任一端为旧版时回落可靠流且仍能连接() {
     let (client_conn, server_conn) = pair_with(server, client).await;
     assert!(!client_conn.motion_datagrams() && !server_conn.motion_datagrams());
 }
+
+#[tokio::test]
+async fn 协商到两端共同最高版本() {
+    // 新版 ↔ 新版：v3，可发机型与移动数据报
+    let server = Endpoint::new(loopback(), &Identity::generate().unwrap()).unwrap();
+    let client = Endpoint::new(loopback(), &Identity::generate().unwrap()).unwrap();
+    let (client_conn, server_conn) = pair_with(server, client).await;
+    assert_eq!(client_conn.protocol_version(), 3);
+    assert_eq!(server_conn.protocol_version(), 3);
+    assert!(client_conn.device_info() && client_conn.motion_datagrams());
+    // v2 版本 ↔ 新版：v2，保留数据报、不发机型
+    for v2_is_server in [true, false] {
+        let v2 = Endpoint::new_legacy_v2(loopback(), &Identity::generate().unwrap()).unwrap();
+        let v3 = Endpoint::new(loopback(), &Identity::generate().unwrap()).unwrap();
+        let (client_conn, server_conn) = if v2_is_server {
+            pair_with(v2, v3).await
+        } else {
+            pair_with(v3, v2).await
+        };
+        for conn in [&client_conn, &server_conn] {
+            assert_eq!(conn.protocol_version(), 2);
+            assert!(!conn.device_info() && conn.motion_datagrams());
+        }
+    }
+}

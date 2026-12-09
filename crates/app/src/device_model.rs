@@ -47,6 +47,66 @@ pub fn local() -> Option<&'static DeviceModel> {
     LOCAL.get()
 }
 
+/// 本机机型，尚未识别时就地识别（阻塞约 70ms，只在后台线程调用）。
+pub fn local_or_detect() -> &'static DeviceModel {
+    LOCAL.get_or_init(detect)
+}
+
+/// 线上编号（SPEC §3 DeviceInfo.form）。
+impl DeviceForm {
+    pub fn code(self) -> u8 {
+        match self {
+            Self::Display => 0,
+            Self::Laptop => 1,
+            Self::AllInOne => 2,
+            Self::CompactDesktop => 3,
+            Self::Tower => 4,
+        }
+    }
+
+    /// 未知编号（更新版本新增的外观）按仅显示器处理。
+    pub fn from_code(code: u8) -> Self {
+        match code {
+            1 => Self::Laptop,
+            2 => Self::AllInOne,
+            3 => Self::CompactDesktop,
+            4 => Self::Tower,
+            _ => Self::Display,
+        }
+    }
+}
+
+/// 型号名上线长度。
+const MODEL_MAX_CHARS: usize = 64;
+
+impl DeviceModel {
+    pub fn to_wire(&self) -> ms_proto::DeviceInfo {
+        ms_proto::DeviceInfo {
+            form: self.form.code(),
+            model: self.name.chars().take(MODEL_MAX_CHARS).collect(),
+        }
+    }
+
+    /// 对端发来的机型：去掉控制字符并截断，空名回落为「对端设备」。
+    pub fn from_wire(info: &ms_proto::DeviceInfo) -> Self {
+        let name: String = info
+            .model
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(MODEL_MAX_CHARS)
+            .collect();
+        let name = name.trim();
+        Self {
+            form: DeviceForm::from_code(info.form),
+            name: if name.is_empty() {
+                "对端设备".to_owned()
+            } else {
+                name.to_owned()
+            },
+        }
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn detect() -> DeviceModel {
     let output = std::process::Command::new("/usr/sbin/system_profiler")
@@ -214,6 +274,33 @@ mod tests {
         );
         assert_eq!(desktop.form, DeviceForm::Tower);
         assert_eq!(desktop.name, "Windows 台式机");
+    }
+
+    #[test]
+    fn 线上编号往返且未知编号按显示器处理() {
+        for form in [
+            DeviceForm::Display,
+            DeviceForm::Laptop,
+            DeviceForm::AllInOne,
+            DeviceForm::CompactDesktop,
+            DeviceForm::Tower,
+        ] {
+            assert_eq!(DeviceForm::from_code(form.code()), form);
+        }
+        assert_eq!(DeviceForm::from_code(200), DeviceForm::Display);
+        let model = DeviceModel::from_wire(&ms_proto::DeviceInfo {
+            form: 1,
+            model: format!("  Mac\u{7}Book {}  ", "x".repeat(100)),
+        });
+        assert_eq!(model.form, DeviceForm::Laptop);
+        assert!(model.name.starts_with("MacBook"));
+        assert!(model.name.chars().count() <= MODEL_MAX_CHARS);
+        let empty = DeviceModel::from_wire(&ms_proto::DeviceInfo {
+            form: 9,
+            model: " ".into(),
+        });
+        assert_eq!(empty.name, "对端设备");
+        assert_eq!(empty.form, DeviceForm::Display);
     }
 
     #[test]

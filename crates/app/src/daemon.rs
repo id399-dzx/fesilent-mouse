@@ -140,6 +140,8 @@ pub fn run_until(
 ) -> bool {
     status.set_connected(false);
     status.clear_error();
+    // 提前在后台识别本机机型，握手时 DeviceInfo 不必等待。
+    crate::device_model::spawn_detect_local();
     // UI 与 CLI 共用此入口：先验证，再创建身份/监听端点，非法地址不能进入重试循环。
     let mut args = args.clone();
     args.connect = match normalize_peer_address(args.connect.as_deref().unwrap_or_default()) {
@@ -1199,6 +1201,18 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
         return Ok(());
     };
     sent?;
+    // v3：紧随 ScreenInfo 报告本机机型（对端首条仍是 ScreenInfo，顺序由可靠流保证）。
+    if conn.device_info() {
+        let local = tokio::task::spawn_blocking(crate::device_model::local_or_detect)
+            .await
+            .map_err(|e| e.to_string())?;
+        let info = Msg::from(local.to_wire());
+        let Some(sent) = handshake_step(send_bounded(&mut send_stream, &info), running).await?
+        else {
+            return Ok(());
+        };
+        sent?;
+    }
 
     let peer_fallback = Rect {
         x: 0.0,
@@ -1267,7 +1281,7 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
     engine.set_datagram_motion(motion_datagrams);
     let mut datagrams_open = motion_datagrams;
     let mut sender = InputSender::new(send_stream, conn.clone(), motion_datagrams);
-    tracing::info!(target: "mouseshare::app", motion_datagrams, "鼠标移动通道");
+    tracing::info!(target: "mouseshare::app", motion_datagrams, protocol = conn.protocol_version(), "鼠标移动通道");
     tracing::info!(
         target: "mouseshare::app",
         own_scale, peer_scale, motion_scale = engine.motion_scale(),
@@ -1556,6 +1570,13 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
                         break;
                     }
                     Ok(Some(Msg::ScreenInfo(_))) => return Err("对端屏幕发生变化，正在重连。".into()),
+                    Ok(Some(Msg::DeviceInfo(info))) => {
+                        let model = crate::device_model::DeviceModel::from_wire(&info);
+                        tracing::info!(target: "mouseshare::app", name = %model.name, form = ?model.form, "对端机型");
+                        if let Some(fp) = conn.peer_fingerprint() {
+                            status.set_peer_model(fp, model);
+                        }
+                    }
                     Ok(Some(msg)) => {
                         if matches!(msg, Msg::KeyEvent(_)) {
                             key_stats.recv += 1;
