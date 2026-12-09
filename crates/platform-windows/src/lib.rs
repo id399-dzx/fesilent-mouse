@@ -8,6 +8,7 @@ pub mod autostart;
 pub mod clipboard_fmt;
 pub mod event_decode;
 pub mod keymap;
+pub mod system_info;
 
 #[cfg(any(target_os = "windows", test))]
 mod inject_state;

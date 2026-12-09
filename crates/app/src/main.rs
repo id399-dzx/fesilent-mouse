@@ -14,6 +14,7 @@ mod clip;
 mod cliphist;
 mod config;
 mod daemon;
+mod device_model;
 mod devices;
 mod diag;
 mod input_metrics;

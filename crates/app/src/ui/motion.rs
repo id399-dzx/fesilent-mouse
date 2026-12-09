@@ -54,6 +54,9 @@ pub(in crate::ui) struct MotionState {
     pub(super) side_pill: SlidingPill,
     pub(super) discovery_pill: SlidingPill,
     pub(super) preset_pill: SlidingPill,
+    /// 「我的设备」编辑区：方位与对齐方式（同一时间只展开一台设备）。
+    pub(super) device_side_pill: SlidingPill,
+    pub(super) device_align_pill: SlidingPill,
     pub(super) workspace: WorkspaceMotion,
     pub(super) local_focus: AnimatedScalar,
     pub(super) peer_focus: AnimatedScalar,
@@ -76,6 +79,8 @@ impl MotionState {
             side_pill: SlidingPill::new(),
             discovery_pill: SlidingPill::new(),
             preset_pill: SlidingPill::new(),
+            device_side_pill: SlidingPill::new(),
+            device_align_pill: SlidingPill::new(),
             workspace: WorkspaceMotion::new(),
             local_focus: AnimatedScalar::new(STATUS_DURATION),
             peer_focus: AnimatedScalar::new(STATUS_DURATION),
@@ -1122,28 +1127,7 @@ struct CollapsingMemory {
 }
 
 /// 条目 5（模式 f）：平滑折叠面板，支持旋转箭头、高度裁剪过渡、内容轻移淡入与减弱动态效果降级。
-pub(super) fn animated_collapsing(
-    ui: &mut egui::Ui,
-    id: egui::Id,
-    title: &str,
-    default_open: bool,
-    force_open: Option<bool>,
-    reduced_motion: bool,
-    body: impl FnOnce(&mut egui::Ui),
-) {
-    animated_collapsing_with_summary(
-        ui,
-        id,
-        title,
-        None,
-        default_open,
-        force_open,
-        reduced_motion,
-        body,
-    );
-}
-
-/// 带右侧摘要胶囊的平滑折叠面板，用于收起态仍需一眼可见当前配置的区域。
+/// 可带右侧摘要胶囊，收起态仍一眼可见当前配置。
 #[allow(clippy::too_many_arguments)]
 pub(super) fn animated_collapsing_with_summary(
     ui: &mut egui::Ui,

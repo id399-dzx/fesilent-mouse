@@ -48,6 +48,7 @@ impl Section {
 }
 
 pub(super) fn install_theme(ctx: &egui::Context, native_material: bool) {
+    crate::device_model::spawn_detect_local();
     theme::set_native_material(native_material);
     theme::install(ctx);
 }
@@ -59,6 +60,30 @@ fn draw_segmented_pill(
     pill: &mut motion::SlidingPill,
     labels: &[&str],
     selected: Option<usize>,
+    min_size: Vec2,
+    now: f64,
+    reduced_motion: bool,
+) -> Option<usize> {
+    draw_segmented_pill_with(
+        ui,
+        pill,
+        labels,
+        selected,
+        &[],
+        min_size,
+        now,
+        reduced_motion,
+    )
+}
+
+/// `marked` 中为 true 的选项文字淡化（如已被其他设备占用），仍可点击，由调用方决定含义。
+#[allow(clippy::too_many_arguments)]
+fn draw_segmented_pill_with(
+    ui: &mut egui::Ui,
+    pill: &mut motion::SlidingPill,
+    labels: &[&str],
+    selected: Option<usize>,
+    marked: &[bool],
     min_size: Vec2,
     now: f64,
     reduced_motion: bool,
@@ -141,8 +166,13 @@ fn draw_segmented_pill(
                 );
 
                 // 第 1 层：先绘制全部选项的轨道底层文字，供滑动中的清澈凸透镜实时采样放大与折射
-                for (_, label, rect, hovered) in &items {
+                for (idx, label, rect, hovered) in &items {
                     let base_col = if *hovered { INK } else { MUTED };
+                    let base_col = if marked.get(*idx).copied().unwrap_or(false) {
+                        base_col.gamma_multiply(0.45)
+                    } else {
+                        base_col
+                    };
                     ui.painter().text(
                         rect.center(),
                         egui::Align2::CENTER_CENTER,
@@ -1628,13 +1658,23 @@ impl App {
             self.motion
                 .peer_focus
                 .update(if peer_active { 1.0 } else { 0.0 }, now, reduced_motion);
+        let mac_ui = self.is_mac_ui();
+        let screens = self.handle.status.screens();
+        let aspect = |(w, h): (f32, f32)| (h > 0.0).then_some(w / h);
+        let local_model = crate::device_model::local();
+        let local_os = if mac_ui { "macOS" } else { "Windows" };
         draw_screen(
             &painter,
             frame.windows_rect,
-            if self.is_mac_ui() { "Mac" } else { "Windows" },
-            "本机",
+            &ScreenVisual {
+                title: local_model
+                    .map_or(if mac_ui { "Mac" } else { "Windows" }, |m| m.name.as_str()),
+                badge: local_os,
+                role: "本机",
+                form: local_model.map_or(crate::device_model::DeviceForm::Display, |m| m.form),
+                aspect: screens.and_then(|pair| aspect(pair.local)),
+            },
             local_weight,
-            self.is_mac_ui(),
         );
         let peer_name = cfg
             .devices
@@ -1644,10 +1684,14 @@ impl App {
         draw_screen(
             &painter,
             frame.mac_rect,
-            peer_name,
-            "当前连接目标",
+            &ScreenVisual {
+                title: peer_name,
+                badge: if mac_ui { "Windows" } else { "macOS" },
+                role: "当前连接目标",
+                form: crate::device_model::DeviceForm::Display,
+                aspect: screens.and_then(|pair| aspect(pair.peer)),
+            },
             peer_weight,
-            !self.is_mac_ui(),
         );
         if editable {
             painter.line_segment(frame.crossing_segment, Stroke::new(4.0_f32, PURPLE));
@@ -3260,35 +3304,195 @@ fn shortcut_editor(
     *shortcut != before
 }
 
+/// 工作区里一台设备的展示信息。
+pub(super) struct ScreenVisual<'a> {
+    /// 屏内主标题（本机为型号名，对端为用户命名）。
+    pub title: &'a str,
+    /// 屏内胶囊（系统或型号）。
+    pub badge: &'a str,
+    /// 屏幕下方角色说明。
+    pub role: &'a str,
+    pub form: crate::device_model::DeviceForm,
+    /// 真实屏幕宽高比；未知时用 16:10。
+    pub aspect: Option<f32>,
+}
+
+/// 屏幕面板在设备占位矩形里的实际位置：按真实宽高比收进占位框、顶部对齐，
+/// 笔记本给键盘底座留出高度。
+fn screen_panel(
+    rect: egui::Rect,
+    form: crate::device_model::DeviceForm,
+    aspect: Option<f32>,
+) -> egui::Rect {
+    let aspect = aspect
+        .filter(|a| a.is_finite())
+        .unwrap_or(1.6)
+        .clamp(1.2, 2.4);
+    let reserve = if form == crate::device_model::DeviceForm::Laptop {
+        7.0
+    } else {
+        0.0
+    };
+    let max_h = rect.height() - reserve;
+    let mut size = Vec2::new(max_h * aspect, max_h);
+    if size.x > rect.width() {
+        size = Vec2::new(rect.width(), rect.width() / aspect);
+    }
+    egui::Rect::from_min_size(
+        egui::pos2(
+            rect.center().x - size.x * 0.5,
+            rect.top() + (max_h - size.y) * 0.5,
+        ),
+        size,
+    )
+}
+
 fn draw_screen(
     painter: &egui::Painter,
     rect: egui::Rect,
-    name: &str,
-    role: &str,
+    visual: &ScreenVisual<'_>,
     active_weight: f32,
-    mac: bool,
 ) {
+    use crate::device_model::DeviceForm;
     let active_weight = active_weight.clamp(0.0, 1.0);
-    // 柔和多层硬件投影 + 激活态淡靛紫光圈
+    let panel = screen_panel(rect, visual.form, visual.aspect);
+    let body = Color32::from_rgb(212, 217, 227);
+    let body_dark = Color32::from_rgb(190, 196, 209);
+
+    // 硬件（先画，屏幕面板压在上面）
+    let stand = |painter: &egui::Painter| {
+        let neck = egui::Rect::from_center_size(
+            panel.center_bottom() + Vec2::new(0.0, 4.5),
+            Vec2::new(14.0, 7.0),
+        );
+        painter.rect_filled(neck, 1.5, body);
+        let foot = egui::Rect::from_center_size(
+            panel.center_bottom() + Vec2::new(0.0, 9.5),
+            Vec2::new(42.0, 4.0),
+        );
+        painter.rect_filled(foot, 2.0, body);
+        foot
+    };
+    match visual.form {
+        DeviceForm::Laptop => {
+            // 键盘底座：比屏幕略宽的扁梯形 + 开合凹口
+            let top_y = panel.bottom();
+            let bottom_y = top_y + 6.0;
+            let half_top = panel.width() * 0.5 + 6.0;
+            let half_bottom = panel.width() * 0.5 + 12.0;
+            let cx = panel.center().x;
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    egui::pos2(cx - half_top, top_y),
+                    egui::pos2(cx + half_top, top_y),
+                    egui::pos2(cx + half_bottom, bottom_y - 1.5),
+                    egui::pos2(cx + half_bottom - 2.0, bottom_y),
+                    egui::pos2(cx - half_bottom + 2.0, bottom_y),
+                    egui::pos2(cx - half_bottom, bottom_y - 1.5),
+                ],
+                body,
+                Stroke::NONE,
+            ));
+            let notch = egui::Rect::from_center_size(
+                egui::pos2(cx, top_y + 1.2),
+                Vec2::new(panel.width() * 0.16, 2.4),
+            );
+            painter.rect_filled(notch, 1.2, body_dark);
+        }
+        DeviceForm::AllInOne => {
+            // 一体机：斜置支架
+            let neck = egui::Rect::from_center_size(
+                panel.center_bottom() + Vec2::new(0.0, 5.0),
+                Vec2::new(panel.width() * 0.2, 10.0),
+            );
+            painter.rect_filled(neck, 1.0, body);
+            let foot = egui::Rect::from_center_size(
+                panel.center_bottom() + Vec2::new(0.0, 10.5),
+                Vec2::new(panel.width() * 0.32, 3.0),
+            );
+            painter.rect_filled(foot, 1.5, body_dark);
+        }
+        DeviceForm::CompactDesktop => {
+            let foot = stand(painter);
+            // 小主机：显示器脚边的扁圆角方盒
+            let mini = egui::Rect::from_min_size(
+                egui::pos2(foot.right() + 10.0, foot.bottom() - 9.0),
+                Vec2::new(30.0, 9.0),
+            );
+            painter.rect_filled(
+                mini.translate(Vec2::new(0.0, 1.5)),
+                3.0,
+                Color32::from_rgba_unmultiplied(15, 23, 42, 14),
+            );
+            painter.rect_filled(mini, 3.0, body);
+            painter.circle_filled(
+                egui::pos2(mini.left() + 5.0, mini.center().y),
+                0.9,
+                Color32::WHITE,
+            );
+        }
+        DeviceForm::Tower => {
+            let foot = stand(painter);
+            // 塔式机箱：立在屏幕右侧
+            let tower_h = (panel.height() * 0.55).clamp(30.0, 46.0);
+            let tower = egui::Rect::from_min_size(
+                egui::pos2(panel.right() + 8.0, foot.bottom() - tower_h),
+                Vec2::new(16.0, tower_h),
+            );
+            painter.rect_filled(
+                tower.translate(Vec2::new(0.0, 1.5)),
+                3.0,
+                Color32::from_rgba_unmultiplied(15, 23, 42, 14),
+            );
+            painter.rect_filled(tower, 3.0, body);
+            painter.circle_filled(
+                egui::pos2(tower.center().x, tower.top() + 6.0),
+                1.4,
+                Color32::WHITE,
+            );
+        }
+        DeviceForm::Display => {
+            stand(painter);
+        }
+    }
+
+    // 柔和多层投影 + 激活态淡靛紫光圈
     painter.rect_filled(
-        rect.translate(Vec2::new(0.0, 5.0)).expand(2.0),
+        panel.translate(Vec2::new(0.0, 5.0)).expand(2.0),
         14,
         Color32::from_rgba_unmultiplied(15, 23, 42, (12.0 + 12.0 * active_weight) as u8),
     );
     if active_weight > 0.01 {
         painter.rect_filled(
-            rect.expand(3.5 + 2.0 * active_weight),
+            panel.expand(3.5 + 2.0 * active_weight),
             16,
             PURPLE.gamma_multiply(0.09 * active_weight),
         );
     }
-    // 纯白精致机身屏幕面板
-    painter.rect_filled(rect, 13, Color32::WHITE);
-    // 顶部极淡内高光线
-    let bezel = rect.shrink(3.5);
+    painter.rect_filled(panel, 13, Color32::WHITE);
+    // 一体机：屏幕下方铝制下巴
+    let glass_area = if visual.form == DeviceForm::AllInOne {
+        let chin_h = (panel.height() * 0.17).clamp(10.0, 16.0);
+        let chin =
+            egui::Rect::from_min_max(egui::pos2(panel.left(), panel.bottom() - chin_h), panel.max);
+        painter.rect_filled(
+            chin,
+            egui::CornerRadius {
+                nw: 0,
+                ne: 0,
+                sw: 13,
+                se: 13,
+            },
+            Color32::from_rgb(226, 230, 238),
+        );
+        egui::Rect::from_min_max(panel.min, egui::pos2(panel.right(), chin.top()))
+    } else {
+        panel
+    };
+    let bezel = glass_area.shrink(3.5);
     painter.rect_filled(bezel, 9.5, SURFACE_SUBTLE);
     painter.rect_stroke(
-        rect,
+        panel,
         13,
         Stroke::new(
             motion::lerp_f32(1.15, 1.85, active_weight),
@@ -3297,28 +3501,48 @@ fn draw_screen(
         egui::StrokeKind::Inside,
     );
 
-    // 居中主标题：设备名称（PingFang SC Medium）
-    painter.text(
-        rect.center() - Vec2::new(0.0, 12.0),
-        egui::Align2::CENTER_CENTER,
-        name,
-        medium_font(15.0),
-        INK,
-    );
+    // 屏内主标题与胶囊（过长时按宽度截断）
+    let center = glass_area.center();
+    let max_text_w = (glass_area.width() - 16.0).max(40.0);
+    let title_galley = painter.layout(visual.title.to_owned(), medium_font(15.0), INK, max_text_w);
+    let title_galley = if title_galley.rows.len() > 1 {
+        let mut job = egui::text::LayoutJob::simple_singleline(
+            visual.title.to_owned(),
+            medium_font(15.0),
+            INK,
+        );
+        job.wrap = egui::text::TextWrapping::truncate_at_width(max_text_w);
+        painter.layout_job(job)
+    } else {
+        title_galley
+    };
+    let title_pos = center
+        - Vec2::new(
+            title_galley.size().x * 0.5,
+            12.0 + title_galley.size().y * 0.5,
+        );
+    painter.galley(title_pos, title_galley, INK);
 
-    // 内部状态药丸（防重影：激活态“正在使用”与常规态系统标签错峰切换）
-    let badge_center = rect.center() + Vec2::new(0.0, 15.0);
-    let badge_rect = egui::Rect::from_center_size(badge_center, Vec2::new(76.0, 22.0));
-    let badge_fill = motion::lerp_color(TRACK, PURPLE_WASH, active_weight);
-    painter.rect_filled(badge_rect, 11.0, badge_fill);
+    let badge_center = center + Vec2::new(0.0, 15.0);
     let idle_alpha = 1.0 - (active_weight / 0.45).clamp(0.0, 1.0);
     let active_alpha = ((active_weight - 0.55) / 0.45).clamp(0.0, 1.0);
+    let badge_text_w = painter
+        .layout_no_wrap(visual.badge.to_owned(), medium_font(11.5), MUTED)
+        .size()
+        .x
+        .max(48.0);
+    let badge_w = (badge_text_w + 22.0).min(max_text_w + 8.0);
+    let badge_rect = egui::Rect::from_center_size(badge_center, Vec2::new(badge_w, 22.0));
+    painter.rect_filled(
+        badge_rect,
+        11.0,
+        motion::lerp_color(TRACK, PURPLE_WASH, active_weight),
+    );
     if idle_alpha > 0.01 {
-        let short_role = if mac { "Mac" } else { "Windows" };
         painter.text(
             badge_center,
             egui::Align2::CENTER_CENTER,
-            short_role,
+            visual.badge,
             medium_font(11.5),
             MUTED.gamma_multiply(idle_alpha),
         );
@@ -3333,32 +3557,10 @@ fn draw_screen(
         );
     }
 
-    // 硬件底座剪影：Mac 为宽机身铝条，Windows 为居中显示器支架
-    let stand_color = Color32::from_rgb(212, 217, 227);
-    if mac {
-        let base = egui::Rect::from_center_size(
-            rect.center_bottom() + Vec2::new(0.0, 7.0),
-            Vec2::new(rect.width() * 0.52, 4.5),
-        );
-        painter.rect_filled(base, 2.5, stand_color);
-    } else {
-        let neck = egui::Rect::from_center_size(
-            rect.center_bottom() + Vec2::new(0.0, 4.5),
-            Vec2::new(14.0, 7.0),
-        );
-        painter.rect_filled(neck, 1.5, stand_color);
-        let foot = egui::Rect::from_center_size(
-            rect.center_bottom() + Vec2::new(0.0, 9.5),
-            Vec2::new(42.0, 4.0),
-        );
-        painter.rect_filled(foot, 2.0, stand_color);
-    }
-
-    // 底部仅保留角色说明，避免与屏内设备名重复堆叠
     painter.text(
         rect.center_bottom() + Vec2::new(0.0, 26.0),
         egui::Align2::CENTER_CENTER,
-        role,
+        visual.role,
         FontId::proportional(12.5),
         MUTED,
     );

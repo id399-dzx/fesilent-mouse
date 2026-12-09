@@ -1348,6 +1348,10 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
 
     tracing::info!(target: "mouseshare::app", side = %args.side, "MouseShare 运行中：鼠标移到该侧边缘即可穿越到对端");
     // 连接质量：标记已连，初始记一次 RTT（供托盘显示，FR-606）
+    status.set_screens(crate::status::ScreenPair {
+        local: (own.w as f32, own.h as f32),
+        peer: (peer.w as f32, peer.h as f32),
+    });
     status.set_connected(true);
     status.set_control_state(engine.state());
     status.set_rtt_ms(conn.rtt_ms());

@@ -57,6 +57,15 @@ pub struct ConnStatus {
     locked: AtomicBool,
     lock_request: AtomicU8,
     add_device: AtomicBool,
+    /// 最近一次会话两端的屏幕尺寸（逻辑像素 宽, 高），供界面按真实比例画屏幕。
+    screens: Mutex<Option<ScreenPair>>,
+}
+
+/// 本机与对端屏幕尺寸。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScreenPair {
+    pub local: (f32, f32),
+    pub peer: (f32, f32),
 }
 
 impl ConnStatus {
@@ -77,10 +86,20 @@ impl ConnStatus {
             locked: AtomicBool::new(false),
             lock_request: AtomicU8::new(0),
             add_device: AtomicBool::new(false),
+            screens: Mutex::new(None),
         }
     }
 
     /// 标记连接状态。断开时 RTT 复位为未知。
+    /// 握手交换屏幕尺寸后记录；断开后保留，界面继续按最近一次真实比例显示。
+    pub fn set_screens(&self, pair: ScreenPair) {
+        *self.screens.lock().unwrap_or_else(|e| e.into_inner()) = Some(pair);
+    }
+
+    pub fn screens(&self) -> Option<ScreenPair> {
+        *self.screens.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub fn set_connected(&self, on: bool) {
         if on {
             *self.retry_at.lock().unwrap_or_else(|e| e.into_inner()) = None;

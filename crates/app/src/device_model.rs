@@ -1,0 +1,229 @@
+//! 本机真实机型识别：界面据此绘制笔记本、一体机、小主机等外观，并显示型号名。
+//!
+//! 识别在后台线程做一次（macOS `system_profiler` 约 70ms），结果缓存；
+//! 识别完成前界面按系统给出通用外观，不阻塞首帧。
+
+use std::sync::OnceLock;
+
+/// 设备外观类别。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceForm {
+    /// 笔记本：屏幕 + 键盘底座。
+    Laptop,
+    /// 一体机（iMac）：带下巴的屏幕 + 支架。
+    AllInOne,
+    /// 小主机（Mac mini / Mac Studio）：显示器 + 扁平主机。
+    CompactDesktop,
+    /// 塔式主机（Mac Pro / PC 台式机）：显示器 + 立式机箱。
+    Tower,
+    /// 型号未知：只画显示器。
+    Display,
+}
+
+/// 机型摘要。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceModel {
+    pub form: DeviceForm,
+    /// 展示用型号名，如「Mac mini」「ThinkPad X1 Carbon」。
+    pub name: String,
+}
+
+static LOCAL: OnceLock<DeviceModel> = OnceLock::new();
+
+/// 启动后台识别；重复调用无副作用。
+pub fn spawn_detect_local() {
+    if LOCAL.get().is_some() {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("device-model".into())
+        .spawn(|| {
+            let _ = LOCAL.set(detect());
+        });
+}
+
+/// 本机机型；识别尚未完成时为 `None`。
+pub fn local() -> Option<&'static DeviceModel> {
+    LOCAL.get()
+}
+
+#[cfg(target_os = "macos")]
+fn detect() -> DeviceModel {
+    let output = std::process::Command::new("/usr/sbin/system_profiler")
+        .args(["SPHardwareDataType", "-json"])
+        .output()
+        .ok()
+        .filter(|out| out.status.success());
+    let (name, identifier) = output
+        .and_then(|out| serde_json::from_slice::<serde_json::Value>(&out.stdout).ok())
+        .and_then(|json| {
+            let item = json.get("SPHardwareDataType")?.get(0)?.clone();
+            let field = |key: &str| {
+                item.get(key)
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_owned()
+            };
+            Some((field("machine_name"), field("machine_model")))
+        })
+        .unwrap_or_default();
+    let model = mac_model(&name, &identifier);
+    tracing::info!(target: "mouseshare::app", name = %model.name, identifier = %identifier, form = ?model.form, "本机机型");
+    model
+}
+
+#[cfg(target_os = "windows")]
+fn detect() -> DeviceModel {
+    let info = ms_platform_windows::system_info::system_model();
+    let model = windows_model(
+        &info.manufacturer,
+        &info.product,
+        &info.family,
+        info.has_battery,
+    );
+    tracing::info!(target: "mouseshare::app", name = %model.name, form = ?model.form, "本机机型");
+    model
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn detect() -> DeviceModel {
+    DeviceModel {
+        form: DeviceForm::Display,
+        name: "本机".into(),
+    }
+}
+
+/// 由 macOS 型号名（优先）或型号标识推断外观。
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn mac_model(name: &str, identifier: &str) -> DeviceModel {
+    let name = name.trim();
+    let key = if name.is_empty() { identifier } else { name };
+    let lower = key.to_ascii_lowercase().replace(' ', "");
+    let form = if lower.starts_with("macbook") {
+        DeviceForm::Laptop
+    } else if lower.starts_with("imac") {
+        DeviceForm::AllInOne
+    } else if lower.starts_with("macmini") || lower.starts_with("macstudio") {
+        DeviceForm::CompactDesktop
+    } else if lower.starts_with("macpro") {
+        DeviceForm::Tower
+    } else {
+        DeviceForm::Display
+    };
+    let name = if !name.is_empty() {
+        name.to_owned()
+    } else {
+        match form {
+            DeviceForm::Laptop => "MacBook",
+            DeviceForm::AllInOne => "iMac",
+            DeviceForm::CompactDesktop => "Mac mini",
+            DeviceForm::Tower => "Mac Pro",
+            DeviceForm::Display => "Mac",
+        }
+        .to_owned()
+    };
+    DeviceModel { form, name }
+}
+
+/// OEM 未填写型号时常见的占位串。
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn is_placeholder(value: &str) -> bool {
+    let lower = value.trim().to_ascii_lowercase();
+    lower.is_empty()
+        || lower.contains("to be filled")
+        || lower.contains("system product name")
+        || lower.contains("default string")
+        || lower.contains("not applicable")
+        || lower == "none"
+        || lower == "o.e.m."
+}
+
+/// 由 BIOS 字符串与电池推断 Windows 机型。联想把可读型号写在 SystemFamily，
+/// 其余厂商写在 SystemProductName。
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub fn windows_model(
+    manufacturer: &str,
+    product: &str,
+    family: &str,
+    has_battery: Option<bool>,
+) -> DeviceModel {
+    let form = match has_battery {
+        Some(true) => DeviceForm::Laptop,
+        Some(false) => DeviceForm::Tower,
+        None => DeviceForm::Display,
+    };
+    let lenovo = manufacturer.trim().eq_ignore_ascii_case("lenovo");
+    let candidates = if lenovo {
+        [family, product]
+    } else {
+        [product, family]
+    };
+    let name = candidates
+        .into_iter()
+        .map(str::trim)
+        .find(|value| !is_placeholder(value))
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            match form {
+                DeviceForm::Laptop => "Windows 笔记本",
+                DeviceForm::Tower => "Windows 台式机",
+                _ => "Windows",
+            }
+            .to_owned()
+        });
+    DeviceModel { form, name }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mac_型号名决定外观() {
+        assert_eq!(
+            mac_model("Mac mini", "Mac16,10").form,
+            DeviceForm::CompactDesktop
+        );
+        assert_eq!(mac_model("MacBook Pro", "Mac15,6").form, DeviceForm::Laptop);
+        assert_eq!(mac_model("iMac", "Mac15,4").form, DeviceForm::AllInOne);
+        assert_eq!(
+            mac_model("Mac Studio", "Mac14,13").form,
+            DeviceForm::CompactDesktop
+        );
+        assert_eq!(mac_model("Mac Pro", "Mac14,8").form, DeviceForm::Tower);
+    }
+
+    #[test]
+    fn mac_型号名缺失时用旧标识回退() {
+        let model = mac_model("", "MacBookAir10,1");
+        assert_eq!(model.form, DeviceForm::Laptop);
+        assert_eq!(model.name, "MacBook");
+        assert_eq!(mac_model("", "Mac16,10").form, DeviceForm::Display);
+    }
+
+    #[test]
+    fn windows_电池判断笔记本并跳过占位型号() {
+        let laptop = windows_model("Dell Inc.", "XPS 13 9310", "XPS", Some(true));
+        assert_eq!(laptop.form, DeviceForm::Laptop);
+        assert_eq!(laptop.name, "XPS 13 9310");
+        let desktop = windows_model(
+            "System manufacturer",
+            "System Product Name",
+            "To be filled by O.E.M.",
+            Some(false),
+        );
+        assert_eq!(desktop.form, DeviceForm::Tower);
+        assert_eq!(desktop.name, "Windows 台式机");
+    }
+
+    #[test]
+    fn windows_联想优先使用系列名() {
+        let model = windows_model(
+            "LENOVO",
+            "20XW0026CD",
+            "ThinkPad X1 Carbon Gen 9",
+            Some(true),
+        );
+        assert_eq!(model.name, "ThinkPad X1 Carbon Gen 9");
+    }
+}
