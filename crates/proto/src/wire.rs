@@ -101,6 +101,7 @@ messages! {
     0x34 => FileCancel,
     0x35 => DragHold,
     0x36 => DragPull,
+    0x37 => DragCarry,
 }
 
 /// 编码为完整帧。

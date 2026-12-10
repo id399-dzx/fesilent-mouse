@@ -25,7 +25,7 @@ use crate::verify::{AnyClientCert, AnyServerCert};
 /// 互发 DeviceInfo（0x0C）；v4：在 v3 基础上同步设备名称（DeviceName 0x0D）；v5：线路
 /// 格式不变，另声明本端监听 [`ALPN_FILES`] 文件专用连接；v6：在 v5 基础上支持跨屏拖放
 /// 落点消息（DragDrop 0x0E）；v7：另支持被控端拖起文件、回到控制端松手（DragHold 0x35 /
-/// DragPull 0x36）。两端按 TLS ALPN 协商到共同
+/// DragPull 0x36）；v8：另支持拖动中告知对端显示文件图标（DragCarry 0x37）。两端按 TLS ALPN 协商到共同
 /// 最高版本，新消息只发给支持它的对端。
 const ALPN_V1: &[u8] = b"mouseshare/1";
 const ALPN_V2: &[u8] = b"mouseshare/2";
@@ -34,6 +34,7 @@ const ALPN_V4: &[u8] = b"mouseshare/4";
 const ALPN_V5: &[u8] = b"mouseshare/5";
 const ALPN_V6: &[u8] = b"mouseshare/6";
 const ALPN_V7: &[u8] = b"mouseshare/7";
+const ALPN_V8: &[u8] = b"mouseshare/8";
 /// 文件专用连接：发送方从低优先级（DSCP CS1）socket 拨向对端监听端口，只承载文件
 /// 流（FileOffer/FileChunk/FileDone，线路格式同主连接），拥塞窗口与键鼠主连接分开。
 const ALPN_FILES: &[u8] = b"mouseshare-files/1";
@@ -41,7 +42,7 @@ const ALPN_FILES: &[u8] = b"mouseshare-files/1";
 const MOTION_DATAGRAM_SEND_BUFFER: usize = 4 * 1024;
 /// 本版本支持的 ALPN，优先级从高到低。
 const SUPPORTED_ALPN: &[&[u8]] = &[
-    ALPN_V7, ALPN_V6, ALPN_V5, ALPN_V4, ALPN_V3, ALPN_V2, ALPN_V1,
+    ALPN_V8, ALPN_V7, ALPN_V6, ALPN_V5, ALPN_V4, ALPN_V3, ALPN_V2, ALPN_V1,
 ];
 /// 监听端额外接受的 ALPN：v5 端点接受文件专用连接。
 const SERVER_EXTRA_ALPN: &[&[u8]] = &[ALPN_FILES];
@@ -170,7 +171,10 @@ impl Endpoint {
         let socket = DscpUdpSocket::bind(bind, DSCP_EF)?;
         // 只有支持 v5 的端点才接受文件专用连接，旧版模拟端点保持旧的 ALPN 集合。
         let mut server_alpn = alpn.to_vec();
-        if alpn.iter().any(|p| [ALPN_V5, ALPN_V6, ALPN_V7].contains(p)) {
+        if alpn
+            .iter()
+            .any(|p| [ALPN_V5, ALPN_V6, ALPN_V7, ALPN_V8].contains(p))
+        {
             server_alpn.extend_from_slice(SERVER_EXTRA_ALPN);
         }
         let mut ep = QuinnEndpoint::new_with_abstract_socket(
@@ -295,7 +299,7 @@ impl Conn {
         self.conn.remote_address()
     }
 
-    /// 协商到的协议版本（1–7）；未协商 ALPN 视为 1。
+    /// 协商到的协议版本（1–8）；未协商 ALPN 视为 1。
     pub fn protocol_version(&self) -> u8 {
         let protocol = self
             .conn
@@ -303,6 +307,7 @@ impl Conn {
             .and_then(|data| data.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
             .and_then(|data| data.protocol);
         match protocol.as_deref() {
+            Some(p) if p == ALPN_V8 => 8,
             Some(p) if p == ALPN_V7 => 7,
             Some(p) if p == ALPN_V6 => 6,
             Some(p) if p == ALPN_V5 => 5,
@@ -341,6 +346,11 @@ impl Conn {
     /// 对端是否支持「被控端拖起、控制端松手」（v7+）。
     pub fn drag_hold(&self) -> bool {
         self.protocol_version() >= 7
+    }
+
+    /// 对端是否支持拖动中显示文件图标（v8+）。
+    pub fn drag_feedback(&self) -> bool {
+        self.protocol_version() >= 8
     }
 
     /// 本连接是否为文件专用连接（对端经 [`FilesEndpoint`] 拨入）。

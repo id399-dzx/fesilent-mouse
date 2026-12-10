@@ -300,6 +300,36 @@ fn compile(gl: &glow::Context, kind: u32, source: &str) -> Result<glow::Shader, 
 }
 
 fn build_pipeline(gl: &glow::Context) -> Result<Pipeline, String> {
+    let quad = build_quad_program(gl, FRAG_BODY)?;
+    let program = quad.program;
+    // SAFETY: 在本浮层的当前 GL 上下文中查询刚链接程序的 uniform 位置。
+    let u = |name: &str| unsafe { gl.get_uniform_location(program, name) };
+    Ok(Pipeline {
+        program,
+        vao: quad.vao,
+        _vbo: quad.vbo,
+        u_res: u("uRes"),
+        u_anchor: u("uAnchor"),
+        u_cursor: u("uCursor"),
+        u_normal: u("uNormal"),
+        u_edge_d: u("uEdgeD"),
+        u_time: u("uTime"),
+        u_s: u("uS"),
+        u_reduced: u("uReduced"),
+    })
+}
+
+/// 画一个全屏矩形的程序（共用顶点着色器 + 给定片元着色器主体）。
+pub(super) struct QuadProgram {
+    pub(super) program: glow::Program,
+    pub(super) vao: glow::VertexArray,
+    pub(super) vbo: glow::Buffer,
+}
+
+pub(super) fn build_quad_program(
+    gl: &glow::Context,
+    frag_body: &str,
+) -> Result<QuadProgram, String> {
     let version = egui_glow::ShaderVersion::get(gl);
     if !version.is_new_shader_interface() {
         return Err(format!("GLSL 版本过低：{version:?}"));
@@ -310,7 +340,7 @@ fn build_pipeline(gl: &glow::Context) -> Result<Pipeline, String> {
         "#version 140\n"
     };
     let vert = compile(gl, glow::VERTEX_SHADER, &format!("{header}{VERT_BODY}"))?;
-    let frag = match compile(gl, glow::FRAGMENT_SHADER, &format!("{header}{FRAG_BODY}")) {
+    let frag = match compile(gl, glow::FRAGMENT_SHADER, &format!("{header}{frag_body}")) {
         Ok(frag) => frag,
         Err(error) => {
             // SAFETY: vert 刚由本函数创建，链接前失败须释放。
@@ -357,20 +387,7 @@ fn build_pipeline(gl: &glow::Context) -> Result<Pipeline, String> {
             gl.vertex_attrib_pointer_f32(loc, 2, glow::FLOAT, false, 8, 0);
         }
         gl.bind_vertex_array(None);
-        let u = |name: &str| gl.get_uniform_location(program, name);
-        Ok(Pipeline {
-            program,
-            vao,
-            _vbo: vbo,
-            u_res: u("uRes"),
-            u_anchor: u("uAnchor"),
-            u_cursor: u("uCursor"),
-            u_normal: u("uNormal"),
-            u_edge_d: u("uEdgeD"),
-            u_time: u("uTime"),
-            u_s: u("uS"),
-            u_reduced: u("uReduced"),
-        })
+        Ok(QuadProgram { program, vao, vbo })
     }
 }
 
@@ -430,114 +447,15 @@ impl CrossingOverlay {
     /// 调用 glutin 的 GL 上下文/表面创建 FFI；入参均为本函数构造的合法句柄。
     /// 返回后当前 GL 上下文是浮层的，调用方须在绘制主窗口前切回主窗口上下文。
     pub(super) unsafe fn new(event_loop: &ActiveEventLoop) -> Result<Self, String> {
-        let attrs = Window::default_attributes()
-            .with_title("Fesilent Mouse 穿越提示")
-            .with_decorations(false)
-            .with_resizable(false)
-            .with_transparent(true)
-            .with_visible(false)
-            .with_active(false)
-            .with_window_level(WindowLevel::AlwaysOnTop)
-            .with_inner_size(winit::dpi::LogicalSize::new(DEPTH, ALONG));
-        #[cfg(target_os = "windows")]
-        let attrs = {
-            use winit::platform::windows::WindowAttributesExtWindows as _;
-            attrs.with_skip_taskbar(true)
-        };
-        let template = glutin::config::ConfigTemplateBuilder::new()
-            .with_alpha_size(8)
-            .with_depth_size(0)
-            .with_stencil_size(0)
-            .with_transparency(true);
-        let (window, config) = glutin_winit::DisplayBuilder::new()
-            .with_preference(glutin_winit::ApiPreference::FallbackEgl)
-            .with_window_attributes(Some(attrs.clone()))
-            .build(event_loop, template, |configs| {
-                // 选透明能力最好的配置；并列时保持 glutin 给出的顺序（max_by_key 取最后一个，故用 rev）。
-                let configs: Vec<_> = configs.collect();
-                configs
-                    .into_iter()
-                    .rev()
-                    .max_by_key(|c| {
-                        transparency_rank(
-                            c.supports_transparency(),
-                            c.alpha_size(),
-                            COMPOSITOR_ALPHA,
-                        )
-                    })
-                    .unwrap_or_else(|| unreachable!("glutin 保证候选非空"))
-            })
-            .map_err(|e| format!("浮层 GL 配置失败：{e}"))?;
-        if transparency_rank(
-            config.supports_transparency(),
-            config.alpha_size(),
-            COMPOSITOR_ALPHA,
-        ) == 0
-        {
-            return Err(format!(
-                "无可用的透明 GL 配置（transparency={:?}, alpha={}）",
-                config.supports_transparency(),
-                config.alpha_size()
-            ));
-        }
-        let display = config.display();
-        let window = match window {
-            Some(window) => window,
-            None => glutin_winit::finalize_window(event_loop, attrs, &config)
-                .map_err(|e| format!("创建浮层窗口失败：{e}"))?,
-        };
-        let raw = window
-            .window_handle()
-            .map_err(|e| format!("取浮层句柄失败：{e}"))?
-            .as_raw();
-        let ctx_attrs = glutin::context::ContextAttributesBuilder::new().build(Some(raw));
-        let fallback = glutin::context::ContextAttributesBuilder::new()
-            .with_context_api(glutin::context::ContextApi::Gles(None))
-            .build(Some(raw));
-        // SAFETY: config/raw 句柄由上方合法构造；失败回退 GLES。
-        let not_current = unsafe {
-            display
-                .create_context(&config, &ctx_attrs)
-                .or_else(|_| display.create_context(&config, &fallback))
-                .map_err(|e| format!("创建浮层 GL 上下文失败：{e}"))?
-        };
-        let (w, h): (u32, u32) = window.inner_size().into();
-        let surf_attrs =
-            glutin::surface::SurfaceAttributesBuilder::<glutin::surface::WindowSurface>::new()
-                .build(
-                    raw,
-                    NonZeroU32::new(w).unwrap_or(NonZeroU32::MIN),
-                    NonZeroU32::new(h).unwrap_or(NonZeroU32::MIN),
-                );
-        // SAFETY: surf_attrs 引用 window 的合法句柄，window 与 surface 同生命周期（同属本结构）。
-        let gl_surface = unsafe {
-            display
-                .create_window_surface(&config, &surf_attrs)
-                .map_err(|e| format!("创建浮层 GL 表面失败：{e}"))?
-        };
-        let gl_context = not_current
-            .make_current(&gl_surface)
-            .map_err(|e| format!("激活浮层 GL 上下文失败：{e}"))?;
-        // Windows 由 FRAME_INTERVAL 自己定时，交换缓冲不再等垂直同步，避免阻塞 UI 线程；
-        // macOS 保持垂直同步。
-        let interval = if cfg!(target_os = "windows") {
-            glutin::surface::SwapInterval::DontWait
-        } else {
-            glutin::surface::SwapInterval::Wait(NonZeroU32::MIN)
-        };
-        let _ = gl_surface.set_swap_interval(&gl_context, interval);
-        // SAFETY: 用本浮层 glutin display 的 proc 加载器构造 glow 上下文（当前上下文即本浮层）。
-        let gl = unsafe {
-            glow::Context::from_loader_function(|s| {
-                std::ffi::CString::new(s)
-                    .map(|c| display.get_proc_address(&c))
-                    .unwrap_or(std::ptr::null())
-            })
-        };
+        // SAFETY: 见本函数约定。
+        let GlWindow {
+            window,
+            gl_context,
+            gl_surface,
+            gl,
+        } = unsafe { create_gl_window(event_loop, "Fesilent Mouse 穿越提示", (DEPTH, ALONG))? };
         let pipeline = build_pipeline(&gl)?;
         log_gl_renderer(&gl, "穿越提示浮层");
-        let _ = window.set_cursor_hittest(false);
-        configure_native(&window);
         Ok(Self {
             window,
             gl_context,
@@ -765,6 +683,133 @@ impl CrossingOverlay {
     }
 }
 
+/// 一个透明、置顶、鼠标穿透、不激活的 GL 窗口及其上下文（穿越提示与拖放图标共用）。
+pub(super) struct GlWindow {
+    pub(super) window: Window,
+    pub(super) gl_context: glutin::context::PossiblyCurrentContext,
+    pub(super) gl_surface: glutin::surface::Surface<glutin::surface::WindowSurface>,
+    pub(super) gl: glow::Context,
+}
+
+/// 创建隐藏的透明浮层窗口与它自己的 GL 上下文。
+///
+/// # Safety
+/// 调用 glutin 的 GL 上下文/表面创建 FFI；入参均为本函数构造的合法句柄。
+/// 返回后当前 GL 上下文是新窗口的。
+pub(super) unsafe fn create_gl_window(
+    event_loop: &ActiveEventLoop,
+    title: &str,
+    size: (f64, f64),
+) -> Result<GlWindow, String> {
+    let attrs = Window::default_attributes()
+        .with_title(title)
+        .with_decorations(false)
+        .with_resizable(false)
+        .with_transparent(true)
+        .with_visible(false)
+        .with_active(false)
+        .with_window_level(WindowLevel::AlwaysOnTop)
+        .with_inner_size(winit::dpi::LogicalSize::new(size.0, size.1));
+    #[cfg(target_os = "windows")]
+    let attrs = {
+        use winit::platform::windows::WindowAttributesExtWindows as _;
+        attrs.with_skip_taskbar(true)
+    };
+    let template = glutin::config::ConfigTemplateBuilder::new()
+        .with_alpha_size(8)
+        .with_depth_size(0)
+        .with_stencil_size(0)
+        .with_transparency(true);
+    let (window, config) = glutin_winit::DisplayBuilder::new()
+        .with_preference(glutin_winit::ApiPreference::FallbackEgl)
+        .with_window_attributes(Some(attrs.clone()))
+        .build(event_loop, template, |configs| {
+            // 选透明能力最好的配置；并列时保持 glutin 给出的顺序（max_by_key 取最后一个，故用 rev）。
+            let configs: Vec<_> = configs.collect();
+            configs
+                .into_iter()
+                .rev()
+                .max_by_key(|c| {
+                    transparency_rank(c.supports_transparency(), c.alpha_size(), COMPOSITOR_ALPHA)
+                })
+                .unwrap_or_else(|| unreachable!("glutin 保证候选非空"))
+        })
+        .map_err(|e| format!("浮层 GL 配置失败：{e}"))?;
+    if transparency_rank(
+        config.supports_transparency(),
+        config.alpha_size(),
+        COMPOSITOR_ALPHA,
+    ) == 0
+    {
+        return Err(format!(
+            "无可用的透明 GL 配置（transparency={:?}, alpha={}）",
+            config.supports_transparency(),
+            config.alpha_size()
+        ));
+    }
+    let display = config.display();
+    let window = match window {
+        Some(window) => window,
+        None => glutin_winit::finalize_window(event_loop, attrs, &config)
+            .map_err(|e| format!("创建浮层窗口失败：{e}"))?,
+    };
+    let raw = window
+        .window_handle()
+        .map_err(|e| format!("取浮层句柄失败：{e}"))?
+        .as_raw();
+    let ctx_attrs = glutin::context::ContextAttributesBuilder::new().build(Some(raw));
+    let fallback = glutin::context::ContextAttributesBuilder::new()
+        .with_context_api(glutin::context::ContextApi::Gles(None))
+        .build(Some(raw));
+    // SAFETY: config/raw 句柄由上方合法构造；失败回退 GLES。
+    let not_current = unsafe {
+        display
+            .create_context(&config, &ctx_attrs)
+            .or_else(|_| display.create_context(&config, &fallback))
+            .map_err(|e| format!("创建浮层 GL 上下文失败：{e}"))?
+    };
+    let (w, h): (u32, u32) = window.inner_size().into();
+    let surf_attrs =
+        glutin::surface::SurfaceAttributesBuilder::<glutin::surface::WindowSurface>::new().build(
+            raw,
+            NonZeroU32::new(w).unwrap_or(NonZeroU32::MIN),
+            NonZeroU32::new(h).unwrap_or(NonZeroU32::MIN),
+        );
+    // SAFETY: surf_attrs 引用 window 的合法句柄，window 与 surface 同生命周期（同属本结构）。
+    let gl_surface = unsafe {
+        display
+            .create_window_surface(&config, &surf_attrs)
+            .map_err(|e| format!("创建浮层 GL 表面失败：{e}"))?
+    };
+    let gl_context = not_current
+        .make_current(&gl_surface)
+        .map_err(|e| format!("激活浮层 GL 上下文失败：{e}"))?;
+    // Windows 由 FRAME_INTERVAL 自己定时，交换缓冲不再等垂直同步，避免阻塞 UI 线程；
+    // macOS 保持垂直同步。
+    let interval = if cfg!(target_os = "windows") {
+        glutin::surface::SwapInterval::DontWait
+    } else {
+        glutin::surface::SwapInterval::Wait(NonZeroU32::MIN)
+    };
+    let _ = gl_surface.set_swap_interval(&gl_context, interval);
+    // SAFETY: 用本浮层 glutin display 的 proc 加载器构造 glow 上下文（当前上下文即本浮层）。
+    let gl = unsafe {
+        glow::Context::from_loader_function(|s| {
+            std::ffi::CString::new(s)
+                .map(|c| display.get_proc_address(&c))
+                .unwrap_or(std::ptr::null())
+        })
+    };
+    let _ = window.set_cursor_hittest(false);
+    configure_native(&window);
+    Ok(GlWindow {
+        window,
+        gl_context,
+        gl_surface,
+        gl,
+    })
+}
+
 /// 记录 GL 上下文所在显卡，排查双显卡机器上的跨显卡拷贝。
 pub(super) fn log_gl_renderer(gl: &glow::Context, which: &str) {
     // SAFETY: 调用方保证 gl 对应的上下文是当前上下文；只读取驱动字符串。
@@ -777,7 +822,7 @@ pub(super) fn log_gl_renderer(gl: &glow::Context, which: &str) {
     tracing::info!(target: "mouseshare::ui", which, %vendor, %renderer, "GL 显卡");
 }
 
-fn platform_cursor() -> Option<(f64, f64)> {
+pub(super) fn platform_cursor() -> Option<(f64, f64)> {
     #[cfg(target_os = "macos")]
     {
         ms_platform_macos::window::cursor_position()
@@ -792,7 +837,7 @@ fn platform_cursor() -> Option<(f64, f64)> {
     }
 }
 
-fn configure_native(window: &Window) {
+pub(super) fn configure_native(window: &Window) {
     use winit::raw_window_handle::RawWindowHandle;
     let Ok(handle) = window.window_handle() else {
         return;
@@ -811,7 +856,7 @@ fn configure_native(window: &Window) {
 }
 
 /// 显示但不激活：mac 用 orderFrontRegardless，Windows 用 SW_SHOWNOACTIVATE。
-fn show_native(window: &Window) {
+pub(super) fn show_native(window: &Window) {
     use winit::raw_window_handle::RawWindowHandle;
     let Ok(handle) = window.window_handle() else {
         return;
@@ -829,7 +874,7 @@ fn show_native(window: &Window) {
     }
 }
 
-fn hide_native(window: &Window) {
+pub(super) fn hide_native(window: &Window) {
     use winit::raw_window_handle::RawWindowHandle;
     let Ok(handle) = window.window_handle() else {
         return;

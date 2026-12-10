@@ -38,6 +38,7 @@ use crate::status::{ConnStatus, ConnectionPhase};
 use crate::transfers::{self, Dir, Phase};
 
 mod crossing_overlay;
+mod drag_badge;
 mod views;
 
 /// 独立 UI 预览不读取用户设置、不发起连接，也不申请输入权限。
@@ -929,6 +930,8 @@ enum UserEvent {
     TrayActivity(TrayActivity),
     /// 光标刚穿过屏幕边界，落点为本机平台坐标：播放穿越提示。
     Crossing(f64, f64),
+    /// 跨屏拖放中：在光标旁显示 / 收起文件图标（T-508）。
+    DragBadge(Option<u32>),
     QuitReady,
 }
 
@@ -943,7 +946,10 @@ struct App {
     crossing_overlay_failed: bool,
     /// 当前绑定的是浮层的 GL 上下文：只在两个窗口之间切换时才 make_current
     /// （Windows WGL 上重复 make_current 也会触发驱动同步）。
-    overlay_context_current: bool,
+    /// 当前 GL 上下文属于哪个浮层（None = 主窗口）。各窗口绘制前据此决定是否切换上下文。
+    current_overlay: Option<OverlayKind>,
+    drag_badge: Option<drag_badge::DragBadge>,
+    drag_badge_failed: bool,
     /// 主窗口自己的下一次唤醒时间：浮层定时器把事件循环叫醒时，主窗口未到期就不重绘。
     main_wake_at: Option<std::time::Instant>,
     gl: Option<Arc<egui_glow::glow::Context>>,
@@ -1080,7 +1086,9 @@ impl App {
             gl_window: None,
             crossing_overlay: None,
             crossing_overlay_failed: false,
-            overlay_context_current: false,
+            current_overlay: None,
+            drag_badge: None,
+            drag_badge_failed: false,
             main_wake_at: None,
             gl: None,
             egui_glow: None,
@@ -1289,9 +1297,9 @@ impl App {
         else {
             return;
         };
-        if self.overlay_context_current {
+        if self.current_overlay.is_some() {
             gl_window.make_current();
-            self.overlay_context_current = false;
+            self.current_overlay = None;
         }
         egui_glow.run(gl_window.window(), |ctx| self.draw(ctx));
         if let Some(gl) = &self.gl {
@@ -1428,6 +1436,30 @@ impl App {
         }
     }
 
+    fn show_drag_badge(&mut self, event_loop: &ActiveEventLoop, files: Option<u32>) {
+        if files.is_none() && self.drag_badge.is_none() {
+            return;
+        }
+        if self.drag_badge.is_none() && !self.drag_badge_failed {
+            // SAFETY: 在事件循环回调（主线程、循环活跃）中创建图标窗口的 GL 上下文。
+            match unsafe { drag_badge::DragBadge::new(event_loop) } {
+                Ok(badge) => {
+                    self.drag_badge = Some(badge);
+                    self.current_overlay = Some(OverlayKind::Badge);
+                }
+                Err(error) => {
+                    tracing::warn!(target: "mouseshare::ui", %error, "拖放图标不可用，本次运行不再尝试");
+                    self.drag_badge_failed = true;
+                    // 失败前可能已切到新窗口的 GL 上下文：让主窗口下次绘制前切回。
+                    self.current_overlay = Some(OverlayKind::Badge);
+                }
+            }
+        }
+        if let Some(badge) = self.drag_badge.as_mut() {
+            badge.set(files);
+        }
+    }
+
     fn play_crossing(&mut self, event_loop: &ActiveEventLoop, x: f64, y: f64) {
         let enabled = self
             .config
@@ -1443,11 +1475,13 @@ impl App {
                 Ok(overlay) => {
                     // 创建时浮层上下文已设为当前。
                     self.crossing_overlay = Some(overlay);
-                    self.overlay_context_current = true;
+                    self.current_overlay = Some(OverlayKind::Crossing);
                 }
                 Err(error) => {
                     tracing::warn!(target: "mouseshare::ui", %error, "穿越提示浮层不可用，本次运行不再尝试");
                     self.crossing_overlay_failed = true;
+                    // 失败前可能已切到新窗口的 GL 上下文：让主窗口下次绘制前切回。
+                    self.current_overlay = Some(OverlayKind::Crossing);
                     return;
                 }
             }
@@ -1457,6 +1491,13 @@ impl App {
             overlay.trigger(x, y, reduced);
         }
     }
+}
+
+/// 拥有独立 GL 上下文的浮层窗口。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OverlayKind {
+    Crossing,
+    Badge,
 }
 
 fn prefers_reduced_motion_now() -> bool {
@@ -1517,10 +1558,23 @@ impl ApplicationHandler<UserEvent> for App {
         {
             match event {
                 WindowEvent::RedrawRequested => {
-                    overlay.draw(!self.overlay_context_current);
-                    self.overlay_context_current = true;
+                    overlay.draw(self.current_overlay != Some(OverlayKind::Crossing));
+                    self.current_overlay = Some(OverlayKind::Crossing);
                 }
                 WindowEvent::Resized(size) => overlay.resized(size),
+                _ => {}
+            }
+            return;
+        }
+        if let Some(badge) = self.drag_badge.as_mut()
+            && badge.id() == id
+        {
+            match event {
+                WindowEvent::RedrawRequested => {
+                    badge.draw(self.current_overlay != Some(OverlayKind::Badge));
+                    self.current_overlay = Some(OverlayKind::Badge);
+                }
+                WindowEvent::Resized(size) => badge.resized(size),
                 _ => {}
             }
             return;
@@ -1577,6 +1631,7 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             UserEvent::Crossing(x, y) => self.play_crossing(event_loop, x, y),
+            UserEvent::DragBadge(files) => self.show_drag_badge(event_loop, files),
             UserEvent::TrayActivity(activity) => {
                 if let Some(tray) = &self.tray {
                     let _ = tray.set_icon(tray_icon_for(activity));
@@ -1630,13 +1685,19 @@ impl ApplicationHandler<UserEvent> for App {
     /// 放在这里而不是 new_events：trigger/draw 都发生在 new_events 之后，且 Windows 上
     /// 事件循环常因其他消息醒来（WaitCancelled），这里每轮都会检查。
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        let Some(overlay) = self.crossing_overlay.as_mut() else {
-            return;
-        };
-        if overlay.frame_due(std::time::Instant::now()) {
-            overlay.request_frame();
+        let now = std::time::Instant::now();
+        let mut wakes = Vec::new();
+        if let Some(badge) = self.drag_badge.as_mut() {
+            badge.tick(now);
+            wakes.extend(badge.next_wake());
         }
-        if let Some(wake) = overlay.next_wake() {
+        if let Some(overlay) = self.crossing_overlay.as_mut() {
+            if overlay.frame_due(now) {
+                overlay.request_frame();
+            }
+            wakes.extend(overlay.next_wake());
+        }
+        if let Some(wake) = wakes.into_iter().min() {
             let cf = match event_loop.control_flow() {
                 ControlFlow::Poll => ControlFlow::Poll,
                 ControlFlow::Wait => ControlFlow::WaitUntil(wake),
@@ -1815,6 +1876,21 @@ pub fn run(
                     let _ = proxy.send_event(UserEvent::Crossing(x, y));
                 }
             })));
+        let badge_proxy = std::sync::Mutex::new(proxy.clone());
+        app.handle
+            .status
+            .set_drag_badge_listener(Some(Box::new(move |files| {
+                if let Ok(proxy) = badge_proxy.lock() {
+                    let _ = proxy.send_event(UserEvent::DragBadge(files));
+                }
+            })));
+    }
+    // 演示用：FESILENT_DEMO_DRAG_BADGE=文件数 启动后在光标旁显示拖放图标（单机检查效果）。
+    if let Some(files) = std::env::var("FESILENT_DEMO_DRAG_BADGE")
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+    {
+        let _ = proxy.send_event(UserEvent::DragBadge(Some(files)));
     }
     // 演示用：FESILENT_DEMO_CROSSING="x,y" 每 2.5 秒在该点播放一次穿越提示（单机检查效果）。
     if let Some((x, y)) = std::env::var("FESILENT_DEMO_CROSSING").ok().and_then(|v| {

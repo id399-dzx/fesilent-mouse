@@ -128,6 +128,13 @@ pub struct DragHold {
     pub files: Vec<Uuid>,
 }
 
+/// 控制端拖着文件进入被控端屏幕（ALPN v8 起）：被控端在光标旁显示文件图标，
+/// 收到 DragDrop 或控制权离开时收起。`files` 为文件数。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DragCarry {
+    pub files: u32,
+}
+
 /// 控制端已在本机松手（ALPN v7 起）：请被控端按 `files` 发送暂存的文件。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DragPull {

@@ -54,6 +54,8 @@ pub struct DragTracker {
     held: Option<(Vec<(PathBuf, Uuid)>, Instant)>,
     /// B 的控制端：对端暂存、等本机松手的文件 id。
     awaiting_release: Option<(Vec<Uuid>, Instant)>,
+    /// A：刚开始带着文件进入对端、尚未告知对端（上层取走后发 DragCarry）。
+    carry_started: Option<u32>,
 }
 
 impl DragTracker {
@@ -67,6 +69,7 @@ impl DragTracker {
             count_at_injected_press: None,
             held: None,
             awaiting_release: None,
+            carry_started: None,
         }
     }
 
@@ -143,6 +146,7 @@ impl DragTracker {
         }
         if let Some(files) = carried {
             tracing::info!(target: "mouseshare::clip", files = files.len(), "拖着文件穿过屏幕边缘");
+            self.carry_started = Some(files.len() as u32);
             self.carrying = Some(files);
         }
     }
@@ -180,6 +184,19 @@ impl DragTracker {
             }
             _ => None,
         }
+    }
+
+    /// A：刚带着文件进入对端，返回文件数（只返回一次），上层据此让对端显示图标。
+    pub fn take_carry_started(&mut self) -> Option<u32> {
+        self.carry_started.take()
+    }
+
+    /// B 的控制端：正等本机松手的对端暂存文件数（本机光标旁显示图标）。
+    pub fn awaiting_files(&self) -> Option<u32> {
+        self.awaiting_release
+            .as_ref()
+            .filter(|(_, at)| at.elapsed() < HOLD_TTL)
+            .map(|(ids, _)| ids.len() as u32)
     }
 
     /// B 的控制端：对端告知暂存了这些文件，等本机松手。

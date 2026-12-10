@@ -67,6 +67,7 @@ pub struct ConnStatus {
     pair_target: Mutex<Option<String>>,
     /// 光标穿过屏幕边界（入屏/交还）时的回调，界面据此播放穿越提示。
     crossing_listener: Mutex<Option<CrossingListener>>,
+    drag_badge_listener: Mutex<Option<DragBadgeListener>>,
     /// 名称同步：界面 → 守护（待发给对端）。
     name_outbox: Mutex<Vec<ms_proto::DeviceName>>,
     /// 名称同步：守护 → 界面（对端报来的自己的名字）。
@@ -77,6 +78,8 @@ pub struct ConnStatus {
 
 /// 穿越回调：参数为本机落点（平台全局坐标：macOS 点、Windows 物理像素）。
 pub type CrossingListener = Box<dyn Fn(f64, f64) + Send + Sync>;
+/// 跨屏拖放图标回调（守护线程 → UI 事件循环）。
+pub type DragBadgeListener = Box<dyn Fn(Option<u32>) + Send + Sync>;
 
 /// 本机与对端屏幕尺寸。
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -108,6 +111,7 @@ impl ConnStatus {
             nearby: Mutex::new(std::collections::BTreeMap::new()),
             pair_target: Mutex::new(None),
             crossing_listener: Mutex::new(None),
+            drag_badge_listener: Mutex::new(None),
             name_outbox: Mutex::new(Vec::new()),
             peer_reported_name: Mutex::new(None),
             local_rename_request: Mutex::new(None),
@@ -314,6 +318,25 @@ impl ConnStatus {
             .as_ref()
         {
             listener(x, y);
+        }
+    }
+
+    pub fn set_drag_badge_listener(&self, listener: Option<DragBadgeListener>) {
+        *self
+            .drag_badge_listener
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = listener;
+    }
+
+    /// 跨屏拖放中：`Some(文件数)` 在本机光标旁显示文件图标，`None` 收起（T-508）。
+    pub fn notify_drag_badge(&self, files: Option<u32>) {
+        if let Some(listener) = self
+            .drag_badge_listener
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            listener(files);
         }
     }
 

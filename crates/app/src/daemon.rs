@@ -1540,8 +1540,19 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
     let mut key_stats = KeyLinkStats::default();
     let mut key_stats_logged = (KeyLinkStats::default(), 0u64);
 
+    // 拖放图标：对端告知它正带着文件进入本机（DragCarry），或对端暂存的文件等本机松手。
+    let mut peer_carry: Option<u32> = None;
+    let mut badge_shown: Option<u32> = None;
     let session_result: Result<(), String> = async {
     while running.load(Ordering::Acquire) {
+        if engine.state() != ms_core::control::ControlState::Controlled {
+            peer_carry = None;
+        }
+        let badge = drag_tracker.awaiting_files().or(peer_carry);
+        if badge != badge_shown {
+            status.notify_drag_badge(badge);
+            badge_shown = badge;
+        }
         let settle_at = sender.settle_at;
         tokio::select! {
             _ = sleep_until_opt(settle_at) => {
@@ -1706,6 +1717,12 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
                     drag_tracker.on_transition(prev, now);
                 }
                 clip::on_transition(prev, now, conn, files_link, clip_read.as_mut(), &clip_state, file_transfer);
+                // 刚带着文件进入对端：让对端在光标旁显示文件图标。
+                if let Some(files) = drag_tracker.take_carry_started()
+                    && conn.drag_feedback()
+                {
+                    sender.send(&Msg::from(ms_proto::DragCarry { files }), &mut input_stats).await?;
+                }
                 // 在对端松手：左键抬起已随上面的 apply 发出，再告知落点并发送文件。
                 match dropped {
                     Some(crate::drag::LocalOutcome::Drop(files)) => {
@@ -1750,7 +1767,11 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
                     }
                     Ok(Some(Msg::DragDrop(drop))) => {
                         // 对端拖着文件在本机松手：先登记，再在阻塞线程上求光标下的文件夹。
+                        peer_carry = None;
                         resolve_drop_here(platform, drop.files);
+                    }
+                    Ok(Some(Msg::DragCarry(carry))) => {
+                        peer_carry = (carry.files > 0).then_some(carry.files);
                     }
                     Ok(Some(Msg::DragHold(hold))) => {
                         tracing::info!(target: "mouseshare::clip", files = hold.files.len(), "对端拖着文件回到本机，等本机松手");
@@ -1806,6 +1827,9 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
     Ok(())
     }.await;
 
+    if badge_shown.is_some() {
+        status.notify_drag_badge(None);
+    }
     // 所有退出（包括注入/网络错误）都经过同一无网络等待的安全事务。
     let _ = engine.on_disconnect();
     let cleanup_errors = session_safety::cleanup(capture.as_mut(), inject.as_mut());

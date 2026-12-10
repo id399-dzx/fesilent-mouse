@@ -20,7 +20,9 @@
 >   - Windows 源端：左键拖动超过 8px 后在四条屏幕边放 2px 近透明 OLE 接收条，`DragEnter` 读 `CF_HDROP`；
 >     穿越后 SendInput Esc 取消资源管理器拖放。见 `platform-windows/drag_source.rs`（手写 IDropTarget vtable）。
 >   - macOS 目标端：CGWindowList 判断光标下窗口，Finder 窗口经 osascript 取目录，无窗口即桌面。
-> - 仍待做：拖动过程中的落点反馈。
+> - **拖动反馈**（真机回报：Windows→Mac 识别和发送都通了，但到了 Mac 上光标旁什么都没有，
+>   看起来像没拖着东西，于是移回了 Windows）：ALPN v8 DragCarry；拖着文件到另一台时，那台光标
+>   右下方显示跟随的文件卡片（多个文件叠层并标数量），松手或回到源端即收起。见 `ui/drag_badge.rs`。
 
 ## 1. 目标与用户故事
 
