@@ -23,6 +23,12 @@
 > - **拖动反馈**（真机回报：Windows→Mac 识别和发送都通了，但到了 Mac 上光标旁什么都没有，
 >   看起来像没拖着东西，于是移回了 Windows）：ALPN v8 DragCarry；拖着文件到另一台时，那台光标
 >   右下方显示跟随的文件卡片（多个文件叠层并标数量），松手或回到源端即收起。见 `ui/drag_badge.rs`。
+> - **体验优化**（真机：能拖了但源端弹回、松手无反馈、跟随不顺、落点不准）：
+>   - 不弹回：Windows 用边缘接收条「接住」（`drag_source.rs` WM_COMPLETE/WM_FINISH），macOS 用 UI 的
+>     接收窗口接住（`ui/drop_catcher.rs`），都让源应用以「已复制」正常结束，原文件不动；超时退回 Esc。
+>   - 落地反馈：图标停在落点、进度环、收缩淡出（`DragBadgeState::Landing`）；落地后在文件管理器里选中。
+>   - 跟随：图标窗口启动时预建，120 Hz 跟随。
+>   - 落点：子文件夹命中（Windows UIA / macOS AX）；桌面按松手处摆放。
 
 ## 1. 目标与用户故事
 

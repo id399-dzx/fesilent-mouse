@@ -13,6 +13,8 @@ use glutin::prelude::GlSurface as _;
 use winit::event_loop::ActiveEventLoop;
 use winit::window::WindowId;
 
+use crate::status::DragBadgeState;
+
 use super::crossing_overlay::{
     GlWindow, QuadProgram, build_quad_program, create_gl_window, hide_native, platform_cursor,
     show_native,
@@ -22,14 +24,19 @@ use super::crossing_overlay::{
 const SIZE: f64 = 64.0;
 /// 图标相对光标尖端的偏移（逻辑点），避开箭头本体。
 const OFFSET: (f64, f64) = (14.0, 16.0);
-/// 跟随光标的移动间隔（约 60 FPS）。
-const FOLLOW_INTERVAL: Duration = Duration::from_micros(16_667);
+/// 跟随光标与动画的帧间隔（约 120 FPS，配合高刷新率屏幕跟手）。
+const FRAME: Duration = Duration::from_micros(8_333);
 
 /// 片元着色器：物理像素、GL 坐标（左下原点），输出预乘 alpha。
 const FRAG_BODY: &str = r#"
 uniform vec2 uRes;
 uniform float uS;
 uniform float uCount;
+// 进度 0..1；小于 0 表示不画进度环。
+uniform float uProgress;
+// 整体透明度与缩放（出现/落地动画）。
+uniform float uAlpha;
+uniform float uScale;
 out vec4 outColor;
 
 float sdRound(vec2 p, vec2 hs, float r) {
@@ -90,7 +97,9 @@ vec4 card(vec2 p, vec2 c, float s, float shade) {
 }
 
 void main() {
-    vec2 p = gl_FragCoord.xy;
+    vec2 mid = uRes * 0.5;
+    // 以窗口中心缩放：把像素反向缩放到未缩放的坐标里再画。
+    vec2 p = mid + (gl_FragCoord.xy - mid) / max(uScale, 0.01);
     float s = uS;
     vec2 c = vec2(uRes.x * 0.5 - 2.0 * s, uRes.y * 0.5 + 2.0 * s);
     vec4 col = vec4(0.0);
@@ -114,9 +123,68 @@ void main() {
         vec3 rgb = mix(brand, vec3(1.0), glyph);
         col = over(vec4(rgb * disc, disc), col);
     }
-    outColor = col;
+    if (uProgress >= 0.0) {
+        // 进度环：卡片外一圈，浅色底环 + 品牌色已完成弧（从 12 点顺时针）。
+        vec2 q = p - c;
+        float r = 27.0 * s;
+        float ring = 1.0 - smoothstep(1.2 * s, 2.2 * s, abs(length(q) - r));
+        float ang = atan(q.x, q.y);
+        float t = ang < 0.0 ? ang / 6.2831853 + 1.0 : ang / 6.2831853;
+        float done = step(t, uProgress);
+        vec3 rgb = mix(vec3(0.82, 0.84, 0.90), vec3(0.31, 0.27, 0.90), done);
+        col = over(vec4(rgb * ring, ring), col);
+    }
+    outColor = col * uAlpha;
 }
 "#;
+
+/// 图标所处阶段。
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Mode {
+    Hidden,
+    /// 跟随光标。
+    Following {
+        files: u32,
+        since: Instant,
+    },
+    /// 停在落点，等本机接收完成。
+    Landing {
+        files: u32,
+        since: Instant,
+    },
+    /// 收缩淡出。
+    Leaving {
+        files: u32,
+        since: Instant,
+        progress: f32,
+    },
+}
+
+/// 出现动画时长。
+const APPEAR: Duration = Duration::from_millis(140);
+/// 收缩淡出时长。
+const LEAVE: Duration = Duration::from_millis(220);
+/// 落地后至少停留，让人看清「放在这里了」。
+const LAND_MIN: Duration = Duration::from_millis(350);
+/// 落地后一直没有接收任务登记时的等待上限（极小文件可能已瞬间完成）。
+const LAND_GRACE: Duration = Duration::from_millis(900);
+
+/// 本机正在接收的文件的总进度；没有进行中的接收返回 None。
+fn receive_progress() -> Option<f32> {
+    let views = crate::transfers::center().snapshot();
+    let active: Vec<_> = views
+        .iter()
+        .filter(|v| {
+            v.dir == crate::transfers::Dir::Recv && v.phase == crate::transfers::Phase::Active
+        })
+        .collect();
+    if active.is_empty() {
+        return None;
+    }
+    let total: u64 = active.iter().map(|v| v.total.max(1)).sum();
+    let done: u64 = active.iter().map(|v| v.transferred.min(v.total)).sum();
+    Some((done as f64 / total as f64) as f32)
+}
 
 pub(super) struct DragBadge {
     gl: GlWindow,
@@ -124,12 +192,14 @@ pub(super) struct DragBadge {
     u_res: Option<glow::UniformLocation>,
     u_s: Option<glow::UniformLocation>,
     u_count: Option<glow::UniformLocation>,
-    /// 当前要显示的文件数；None 表示隐藏。
-    count: Option<u32>,
-    /// 已画出的数量（数量不变时只移动窗口、不重画）。
-    drawn: Option<u32>,
-    next_follow: Option<Instant>,
-    redraw_pending: bool,
+    u_progress: Option<glow::UniformLocation>,
+    u_alpha: Option<glow::UniformLocation>,
+    u_scale: Option<glow::UniformLocation>,
+    mode: Mode,
+    shown: bool,
+    next_tick: Option<Instant>,
+    /// 落地后最近一次读到的接收进度。
+    last_progress: Option<f32>,
 }
 
 impl DragBadge {
@@ -143,16 +213,20 @@ impl DragBadge {
         // SAFETY: 本窗口上下文为当前；查询刚链接程序的 uniform 位置。
         let u = |name: &str| unsafe { gl.gl.get_uniform_location(p, name) };
         let (u_res, u_s, u_count) = (u("uRes"), u("uS"), u("uCount"));
+        let (u_progress, u_alpha, u_scale) = (u("uProgress"), u("uAlpha"), u("uScale"));
         Ok(Self {
             gl,
             program,
             u_res,
             u_s,
             u_count,
-            count: None,
-            drawn: None,
-            next_follow: None,
-            redraw_pending: false,
+            u_progress,
+            u_alpha,
+            u_scale,
+            mode: Mode::Hidden,
+            shown: false,
+            next_tick: None,
+            last_progress: None,
         })
     }
 
@@ -160,29 +234,39 @@ impl DragBadge {
         self.gl.window.id()
     }
 
-    /// 显示 `Some(文件数)` 或隐藏（`None`）。
-    pub(super) fn set(&mut self, count: Option<u32>) {
-        if count == self.count {
-            return;
-        }
-        self.count = count;
-        match count {
-            Some(_) => {
+    pub(super) fn set(&mut self, state: DragBadgeState) {
+        let now = Instant::now();
+        self.mode = match (state, self.mode) {
+            (DragBadgeState::Hidden, _) => {
+                self.hide();
+                return;
+            }
+            (DragBadgeState::Carry(files), Mode::Following { since, .. }) => {
+                Mode::Following { files, since }
+            }
+            (DragBadgeState::Carry(files), _) => {
                 self.follow();
-                self.next_follow = Some(Instant::now() + FOLLOW_INTERVAL);
-                self.request_redraw();
+                Mode::Following { files, since: now }
             }
-            None => {
-                self.next_follow = None;
-                self.drawn = None;
-                hide_native(&self.gl.window);
+            (DragBadgeState::Landing, Mode::Following { files, .. }) => {
+                Mode::Landing { files, since: now }
             }
-        }
+            (DragBadgeState::Landing, mode) => mode,
+        };
+        self.next_tick = Some(now);
     }
 
-    fn request_redraw(&mut self) {
-        self.redraw_pending = true;
-        self.gl.window.request_redraw();
+    fn saw_progress(&self) -> bool {
+        self.last_progress.is_some()
+    }
+
+    fn hide(&mut self) {
+        self.mode = Mode::Hidden;
+        self.next_tick = None;
+        if self.shown {
+            hide_native(&self.gl.window);
+            self.shown = false;
+        }
     }
 
     /// 把窗口移到光标右下方（平台坐标：Windows 物理像素，macOS 逻辑点）。
@@ -205,19 +289,53 @@ impl DragBadge {
         }
     }
 
-    /// 事件循环每轮调用：到点就跟随光标移动一次。
+    /// 事件循环每轮调用：到点就推进一帧（跟随移动 / 动画重画）。
     pub(super) fn tick(&mut self, now: Instant) {
-        if self.count.is_none() {
+        if !self.next_tick.is_some_and(|due| now >= due) {
             return;
         }
-        if self.next_follow.is_some_and(|due| now >= due) {
-            self.follow();
-            self.next_follow = Some(now + FOLLOW_INTERVAL);
+        match self.mode {
+            Mode::Hidden => {
+                self.next_tick = None;
+                return;
+            }
+            Mode::Following { since, .. } => {
+                self.follow();
+                // 出现动画期间需要重画，之后只移动窗口。
+                if now.duration_since(since) <= APPEAR + FRAME {
+                    self.gl.window.request_redraw();
+                }
+            }
+            Mode::Landing { files, since } => {
+                let progress = receive_progress();
+                let elapsed = now.duration_since(since);
+                let finished = progress.is_none()
+                    && (elapsed >= LAND_GRACE || (elapsed >= LAND_MIN && self.saw_progress()));
+                if finished {
+                    self.mode = Mode::Leaving {
+                        files,
+                        since: now,
+                        progress: if self.saw_progress() { 1.0 } else { -1.0 },
+                    };
+                } else if let Some(p) = progress {
+                    self.last_progress = Some(p);
+                }
+                self.gl.window.request_redraw();
+            }
+            Mode::Leaving { since, .. } => {
+                if now.duration_since(since) >= LEAVE {
+                    self.hide();
+                    self.last_progress = None;
+                    return;
+                }
+                self.gl.window.request_redraw();
+            }
         }
+        self.next_tick = Some(now + FRAME);
     }
 
     pub(super) fn next_wake(&self) -> Option<Instant> {
-        self.next_follow
+        self.next_tick
     }
 
     pub(super) fn resized(&self, size: winit::dpi::PhysicalSize<u32>) {
@@ -229,10 +347,26 @@ impl DragBadge {
         );
     }
 
-    /// 画一帧（只在数量变化后）。返回后当前 GL 上下文是本窗口的。
+    /// 画一帧。返回后当前 GL 上下文是本窗口的。
     pub(super) fn draw(&mut self, make_current: bool) {
-        self.redraw_pending = false;
-        let Some(count) = self.count else { return };
+        let now = Instant::now();
+        let ease_out = |t: f32| 1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3);
+        let (files, progress, alpha, scale) = match self.mode {
+            Mode::Hidden => return,
+            Mode::Following { files, since } => {
+                let t = ease_out(now.duration_since(since).as_secs_f32() / APPEAR.as_secs_f32());
+                (files, -1.0, t, 0.7 + 0.3 * t)
+            }
+            Mode::Landing { files, .. } => (files, self.last_progress.unwrap_or(-1.0), 1.0, 1.0),
+            Mode::Leaving {
+                files,
+                since,
+                progress,
+            } => {
+                let t = ease_out(now.duration_since(since).as_secs_f32() / LEAVE.as_secs_f32());
+                (files, progress, 1.0 - t, 1.0 - 0.45 * t)
+            }
+        };
         if make_current
             && self
                 .gl
@@ -243,7 +377,7 @@ impl DragBadge {
             return;
         }
         let size = self.gl.window.inner_size();
-        let scale = self.gl.window.scale_factor() as f32;
+        let s = self.gl.window.scale_factor() as f32;
         let gl = &self.gl.gl;
         // SAFETY: 本窗口上下文已为当前；只设置视口、清屏并画一个全屏矩形。
         unsafe {
@@ -253,17 +387,20 @@ impl DragBadge {
             gl.clear(glow::COLOR_BUFFER_BIT);
             gl.use_program(Some(self.program.program));
             gl.uniform_2_f32(self.u_res.as_ref(), size.width as f32, size.height as f32);
-            gl.uniform_1_f32(self.u_s.as_ref(), scale);
-            gl.uniform_1_f32(self.u_count.as_ref(), count as f32);
+            gl.uniform_1_f32(self.u_s.as_ref(), s);
+            gl.uniform_1_f32(self.u_count.as_ref(), files as f32);
+            gl.uniform_1_f32(self.u_progress.as_ref(), progress);
+            gl.uniform_1_f32(self.u_alpha.as_ref(), alpha);
+            gl.uniform_1_f32(self.u_scale.as_ref(), scale);
             gl.bind_vertex_array(Some(self.program.vao));
             gl.draw_arrays(glow::TRIANGLES, 0, 6);
             gl.bind_vertex_array(None);
             gl.use_program(None);
         }
         let _ = self.gl.gl_surface.swap_buffers(&self.gl.gl_context);
-        if self.drawn.is_none() {
+        if !self.shown {
             show_native(&self.gl.window);
+            self.shown = true;
         }
-        self.drawn = Some(count);
     }
 }

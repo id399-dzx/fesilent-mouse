@@ -39,6 +39,8 @@ use crate::transfers::{self, Dir, Phase};
 
 mod crossing_overlay;
 mod drag_badge;
+#[cfg(target_os = "macos")]
+mod drop_catcher;
 mod views;
 
 /// 独立 UI 预览不读取用户设置、不发起连接，也不申请输入权限。
@@ -930,8 +932,11 @@ enum UserEvent {
     TrayActivity(TrayActivity),
     /// 光标刚穿过屏幕边界，落点为本机平台坐标：播放穿越提示。
     Crossing(f64, f64),
-    /// 跨屏拖放中：在光标旁显示 / 收起文件图标（T-508）。
-    DragBadge(Option<u32>),
+    /// 跨屏拖放图标状态（T-508）。
+    DragBadge(crate::status::DragBadgeState),
+    /// macOS：把本机正在进行的拖放交给接收窗口「接住」（T-508）。
+    #[cfg(target_os = "macos")]
+    CatchDrop,
     QuitReady,
 }
 
@@ -950,6 +955,8 @@ struct App {
     current_overlay: Option<OverlayKind>,
     drag_badge: Option<drag_badge::DragBadge>,
     drag_badge_failed: bool,
+    #[cfg(target_os = "macos")]
+    drop_catcher: Option<drop_catcher::DropCatcher>,
     /// 主窗口自己的下一次唤醒时间：浮层定时器把事件循环叫醒时，主窗口未到期就不重绘。
     main_wake_at: Option<std::time::Instant>,
     gl: Option<Arc<egui_glow::glow::Context>>,
@@ -1089,6 +1096,8 @@ impl App {
             current_overlay: None,
             drag_badge: None,
             drag_badge_failed: false,
+            #[cfg(target_os = "macos")]
+            drop_catcher: None,
             main_wake_at: None,
             gl: None,
             egui_glow: None,
@@ -1436,11 +1445,10 @@ impl App {
         }
     }
 
-    fn show_drag_badge(&mut self, event_loop: &ActiveEventLoop, files: Option<u32>) {
-        if files.is_none() && self.drag_badge.is_none() {
-            return;
-        }
-        if self.drag_badge.is_none() && !self.drag_badge_failed {
+    /// 预先创建拖放图标窗口：首次拖到本机时不必当场建 GL 上下文（会卡一下）。
+    fn ensure_drag_badge(&mut self, event_loop: &ActiveEventLoop) {
+        // 主窗口建好之前不建：各窗口 GL 上下文的切换以主窗口为基准。
+        if self.drag_badge.is_none() && !self.drag_badge_failed && self.gl_window.is_some() {
             // SAFETY: 在事件循环回调（主线程、循环活跃）中创建图标窗口的 GL 上下文。
             match unsafe { drag_badge::DragBadge::new(event_loop) } {
                 Ok(badge) => {
@@ -1455,8 +1463,19 @@ impl App {
                 }
             }
         }
+    }
+
+    fn show_drag_badge(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        state: crate::status::DragBadgeState,
+    ) {
+        if state == crate::status::DragBadgeState::Hidden && self.drag_badge.is_none() {
+            return;
+        }
+        self.ensure_drag_badge(event_loop);
         if let Some(badge) = self.drag_badge.as_mut() {
-            badge.set(files);
+            badge.set(state);
         }
     }
 
@@ -1530,6 +1549,18 @@ impl ApplicationHandler<UserEvent> for App {
             }
         };
         self.tray = build_tray();
+        if self.gl_window.is_some() {
+            self.ensure_drag_badge(event_loop);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            match drop_catcher::DropCatcher::new(event_loop) {
+                Ok(catcher) => self.drop_catcher = Some(catcher),
+                Err(error) => {
+                    tracing::warn!(target: "mouseshare::ui", %error, "拖放接收窗口不可用，源端改为取消拖放");
+                }
+            }
+        }
         if self.activation_pending && self.gl_window.is_some() {
             self.activate_window();
         }
@@ -1563,6 +1594,15 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 WindowEvent::Resized(size) => overlay.resized(size),
                 _ => {}
+            }
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(catcher) = self.drop_catcher.as_mut()
+            && catcher.id() == id
+        {
+            if let WindowEvent::DroppedFile(_) = event {
+                catcher.on_dropped();
             }
             return;
         }
@@ -1632,6 +1672,11 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::Crossing(x, y) => self.play_crossing(event_loop, x, y),
             UserEvent::DragBadge(files) => self.show_drag_badge(event_loop, files),
+            #[cfg(target_os = "macos")]
+            UserEvent::CatchDrop => match self.drop_catcher.as_mut() {
+                Some(catcher) => catcher.catch(),
+                None => ms_platform_macos::drag::abort_held_drag(),
+            },
             UserEvent::TrayActivity(activity) => {
                 if let Some(tray) = &self.tray {
                     let _ = tray.set_icon(tray_icon_for(activity));
@@ -1690,6 +1735,11 @@ impl ApplicationHandler<UserEvent> for App {
         if let Some(badge) = self.drag_badge.as_mut() {
             badge.tick(now);
             wakes.extend(badge.next_wake());
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(catcher) = self.drop_catcher.as_mut() {
+            catcher.tick(now);
+            wakes.extend(catcher.next_wake());
         }
         if let Some(overlay) = self.crossing_overlay.as_mut() {
             if overlay.frame_due(now) {
@@ -1876,6 +1926,16 @@ pub fn run(
                     let _ = proxy.send_event(UserEvent::Crossing(x, y));
                 }
             })));
+        #[cfg(target_os = "macos")]
+        {
+            let catch_proxy = std::sync::Mutex::new(proxy.clone());
+            ms_platform_macos::drag::set_drop_catcher(Some(Box::new(move || {
+                catch_proxy
+                    .lock()
+                    .map(|proxy| proxy.send_event(UserEvent::CatchDrop).is_ok())
+                    .unwrap_or(false)
+            })));
+        }
         let badge_proxy = std::sync::Mutex::new(proxy.clone());
         app.handle
             .status
@@ -1890,7 +1950,16 @@ pub fn run(
         .ok()
         .and_then(|v| v.trim().parse::<u32>().ok())
     {
-        let _ = proxy.send_event(UserEvent::DragBadge(Some(files)));
+        let _ = proxy.send_event(UserEvent::DragBadge(crate::status::DragBadgeState::Carry(
+            files,
+        )));
+        // 2.5 秒后演示落地动画。
+        let landing = proxy.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(2500));
+            let _ =
+                landing.send_event(UserEvent::DragBadge(crate::status::DragBadgeState::Landing));
+        });
     }
     // 演示用：FESILENT_DEMO_CROSSING="x,y" 每 2.5 秒在该点播放一次穿越提示（单机检查效果）。
     if let Some((x, y)) = std::env::var("FESILENT_DEMO_CROSSING").ok().and_then(|v| {

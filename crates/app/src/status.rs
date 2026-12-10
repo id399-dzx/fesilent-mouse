@@ -78,8 +78,19 @@ pub struct ConnStatus {
 
 /// 穿越回调：参数为本机落点（平台全局坐标：macOS 点、Windows 物理像素）。
 pub type CrossingListener = Box<dyn Fn(f64, f64) + Send + Sync>;
+/// 跨屏拖放图标状态（T-508）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DragBadgeState {
+    /// 收起（拖回源端、放弃）。
+    Hidden,
+    /// 带着这么多文件，图标跟随光标。
+    Carry(u32),
+    /// 已在本机松手：图标停在落点，传输中显示进度，完成后收缩消失。
+    Landing,
+}
+
 /// 跨屏拖放图标回调（守护线程 → UI 事件循环）。
-pub type DragBadgeListener = Box<dyn Fn(Option<u32>) + Send + Sync>;
+pub type DragBadgeListener = Box<dyn Fn(DragBadgeState) + Send + Sync>;
 
 /// 本机与对端屏幕尺寸。
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -328,15 +339,15 @@ impl ConnStatus {
             .unwrap_or_else(|e| e.into_inner()) = listener;
     }
 
-    /// 跨屏拖放中：`Some(文件数)` 在本机光标旁显示文件图标，`None` 收起（T-508）。
-    pub fn notify_drag_badge(&self, files: Option<u32>) {
+    /// 跨屏拖放图标状态变化（T-508）。
+    pub fn notify_drag_badge(&self, state: DragBadgeState) {
         if let Some(listener) = self
             .drag_badge_listener
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
         {
-            listener(files);
+            listener(state);
         }
     }
 

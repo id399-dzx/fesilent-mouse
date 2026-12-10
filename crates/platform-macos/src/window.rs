@@ -144,6 +144,35 @@ pub fn configure_overlay(ns_view: *mut c_void) -> bool {
     true
 }
 
+/// 把 `ns_view` 所在窗口设为跨屏拖放的「接收窗口」：与浮层同层级、出现在所有桌面空间、
+/// 无阴影，但**接受**鼠标与拖放，背景几乎透明（alpha 0.02，完全透明的像素不参与命中）。
+/// 约定同 [`configure_overlay`]。
+pub fn configure_drop_catcher(ns_view: *mut c_void) -> bool {
+    use objc2_app_kit::{NSColor, NSWindowCollectionBehavior};
+
+    if ns_view.is_null() {
+        return false;
+    }
+    // SAFETY: 按约定，ns_view 为主线程上有效的 NSView*；仅借用不转移所有权。
+    let view = unsafe { &*(ns_view as *const NSView) };
+    let Some(window) = view.window() else {
+        return false;
+    };
+    const SCREEN_SAVER_LEVEL: isize = 1000;
+    window.setLevel(SCREEN_SAVER_LEVEL);
+    window.setCollectionBehavior(
+        NSWindowCollectionBehavior::CanJoinAllSpaces
+            | NSWindowCollectionBehavior::Stationary
+            | NSWindowCollectionBehavior::FullScreenAuxiliary
+            | NSWindowCollectionBehavior::IgnoresCycle,
+    );
+    window.setIgnoresMouseEvents(false);
+    window.setHasShadow(false);
+    window.setOpaque(false);
+    window.setBackgroundColor(Some(&NSColor::colorWithWhite_alpha(1.0, 0.02)));
+    true
+}
+
 /// 隐藏浮层（`orderOut`），不影响其他窗口与焦点。主线程调用，约定同上。
 pub fn order_out(ns_view: *mut c_void) {
     if ns_view.is_null() {

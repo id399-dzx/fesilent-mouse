@@ -100,6 +100,12 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
             let grabbed = ctx.grabbed();
             if message == wm::MOUSEMOVE {
                 let (x, y) = (ms.pt.x, ms.pt.y);
+                if grabbed && crate::drag_source::holding_cursor() {
+                    // 正在把跨屏拖放「放」到边缘接收条上（光标被临时移到接收条）：
+                    // 吞掉移动、不拉回中心也不计位移，结束后重新建立基准。
+                    ctx.last_mouse = None;
+                    return true;
+                }
                 if grabbed {
                     // REMOTE：FPS 式相对捕获——用「与上一帧基准的差值」算位移，再把
                     // 光标拉回中心并以**真实落点**为下一帧基准。关键：不能假设

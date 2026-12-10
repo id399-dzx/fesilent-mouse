@@ -56,6 +56,8 @@ pub struct DragTracker {
     awaiting_release: Option<(Vec<Uuid>, Instant)>,
     /// A：刚开始带着文件进入对端、尚未告知对端（上层取走后发 DragCarry）。
     carry_started: Option<u32>,
+    /// 最近一次结束本机拖放时，拖放桥承诺自己抬起左键（上层让注入器忘掉该左键）。
+    bridge_releases: bool,
 }
 
 impl DragTracker {
@@ -70,6 +72,7 @@ impl DragTracker {
             held: None,
             awaiting_release: None,
             carry_started: None,
+            bridge_releases: false,
         }
     }
 
@@ -83,7 +86,7 @@ impl DragTracker {
         if files.is_empty() {
             return None;
         }
-        self.bridge.cancel_local_drag();
+        self.bridge_releases = self.bridge.cancel_local_drag();
         Some(files)
     }
 
@@ -186,6 +189,11 @@ impl DragTracker {
         }
     }
 
+    /// 拖放桥是否承诺自己抬起被拖住的左键（只返回一次）。
+    pub fn take_bridge_releases(&mut self) -> bool {
+        std::mem::take(&mut self.bridge_releases)
+    }
+
     /// A：刚带着文件进入对端，返回文件数（只返回一次），上层据此让对端显示图标。
     pub fn take_carry_started(&mut self) -> Option<u32> {
         self.carry_started.take()
@@ -241,8 +249,9 @@ mod tests {
         fn dragged_files(&mut self) -> Vec<PathBuf> {
             self.0.lock().unwrap().files.clone()
         }
-        fn cancel_local_drag(&mut self) {
+        fn cancel_local_drag(&mut self) -> bool {
             self.0.lock().unwrap().cancelled += 1;
+            false
         }
     }
 

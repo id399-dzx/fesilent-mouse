@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use ms_net::quic::MsgRecvStream;
 use ms_net::transfer::{self, TransferError};
 use ms_net::{Conn, FilesEndpoint};
+use ms_platform::DropTarget;
 use ms_proto::FileOffer;
 use uuid::Uuid;
 
@@ -156,16 +157,25 @@ fn apply_background_qos(endpoint: &FilesEndpoint, conn: &Conn) {
 // ── 跨屏拖放落点（T-508）──
 
 /// 一次拖放落点：对端松手后先登记为「解析中」，光标下文件夹解析完再填入。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 enum DropState {
     Resolving,
     /// `None`：光标下不是文件夹窗口，落到默认接收目录。
-    Ready(Option<PathBuf>),
+    Ready(Option<DropTarget>),
 }
 
 struct DropEntry {
     state: DropState,
     at: Instant,
+    /// 同一次拖放的文件共用的序号计数（桌面摆放时依次错开）。
+    order: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+/// 收到 FileOffer 时得到的拖放落点：目标（`None` 为默认接收目录）与本文件在这次拖放中的序号。
+#[derive(Debug, Clone, PartialEq)]
+pub struct DropSlot {
+    pub target: Option<DropTarget>,
+    pub index: usize,
 }
 
 /// 落点登记保留时长：远超文件开始传输的间隔，过期即清理。
@@ -187,67 +197,97 @@ fn drops() -> std::sync::MutexGuard<'static, HashMap<Uuid, DropEntry>> {
 pub fn begin_drop(ids: &[Uuid]) {
     let mut map = drops();
     map.retain(|_, entry| entry.at.elapsed() < DROP_TTL);
+    let order = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     for id in ids {
         map.insert(
             *id,
             DropEntry {
                 state: DropState::Resolving,
                 at: Instant::now(),
+                order: Arc::clone(&order),
             },
         );
     }
 }
 
 /// 落点解析完成。
-pub fn finish_drop(ids: &[Uuid], folder: Option<PathBuf>) {
+pub fn finish_drop(ids: &[Uuid], target: Option<DropTarget>) {
     let mut map = drops();
     for id in ids {
         if let Some(entry) = map.get_mut(id) {
-            entry.state = DropState::Ready(folder.clone());
+            entry.state = DropState::Ready(target.clone());
         }
     }
 }
 
-/// 这个文件是否属于一次拖放：是则等到落点解析完成，返回落点目录（`None` 为默认目录）。
-async fn drop_target(id: Uuid) -> Option<Option<PathBuf>> {
+/// 这个文件是否属于一次拖放：是则等到落点解析完成，返回落点与序号。
+async fn drop_slot(id: Uuid) -> Option<DropSlot> {
     let deadline = Instant::now() + DROP_RESOLVE_TIMEOUT;
     loop {
         // 先取出状态再匹配：锁不能跨 await 持有。
-        let state = drops().get(&id).map(|entry| entry.state.clone());
+        let state = drops()
+            .get(&id)
+            .map(|entry| (entry.state.clone(), Arc::clone(&entry.order)));
         match state {
             None => return None,
-            Some(DropState::Ready(folder)) => {
+            Some((DropState::Ready(target), order)) => {
                 drops().remove(&id);
-                return Some(folder);
+                let index = order.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return Some(DropSlot { target, index });
             }
-            Some(DropState::Resolving) if Instant::now() >= deadline => {
+            Some((DropState::Resolving, order)) if Instant::now() >= deadline => {
                 drops().remove(&id);
-                return Some(None);
+                let index = order.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return Some(DropSlot {
+                    target: None,
+                    index,
+                });
             }
-            Some(DropState::Resolving) => tokio::time::sleep(Duration::from_millis(20)).await,
+            Some((DropState::Resolving, _)) => tokio::time::sleep(Duration::from_millis(20)).await,
         }
     }
 }
 
 /// 收到 FileOffer 时：属于拖放则返回落点（等解析完成）。
-pub async fn drop_target_for(offer: &FileOffer) -> Option<Option<PathBuf>> {
-    drop_target(offer.id).await
+pub async fn drop_target_for(offer: &FileOffer) -> Option<DropSlot> {
+    drop_slot(offer.id).await
 }
 
 /// 文件刚收完（`started` 为收到 offer 的时刻）而当时尚未见到 DragDrop：补等片刻，
 /// 若确属拖放则返回落点。仅极小文件可能先于 DragDrop 收完，大文件不会补等。
-pub async fn late_drop_target(id: Uuid, started: Instant) -> Option<Option<PathBuf>> {
+pub async fn late_drop_target(id: Uuid, started: Instant) -> Option<DropSlot> {
     let remaining = LATE_DROP_GRACE.saturating_sub(started.elapsed());
     let deadline = Instant::now() + remaining;
     loop {
         let known = drops().contains_key(&id);
         if known {
-            return drop_target(id).await;
+            return drop_slot(id).await;
         }
         if Instant::now() >= deadline {
             return None;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// 文件落地后的平台动作（选中 / 桌面摆放），由守护进程按平台安装。
+type AfterDropHook = Box<dyn Fn(PathBuf, DropTarget, usize) + Send + Sync>;
+
+fn after_drop_hook() -> std::sync::MutexGuard<'static, Option<AfterDropHook>> {
+    static HOOK: std::sync::OnceLock<Mutex<Option<AfterDropHook>>> = std::sync::OnceLock::new();
+    HOOK.get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+pub fn set_after_drop_hook(hook: Option<AfterDropHook>) {
+    *after_drop_hook() = hook;
+}
+
+/// 拖放文件已落到 `target`：交给平台在文件管理器里选中 / 摆放（尽力而为）。
+pub fn after_drop(path: PathBuf, target: DropTarget, index: usize) {
+    if let Some(hook) = after_drop_hook().as_ref() {
+        hook(path, target, index);
     }
 }
 

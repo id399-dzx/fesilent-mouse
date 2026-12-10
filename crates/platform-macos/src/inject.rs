@@ -587,6 +587,13 @@ impl InputInject for MacInject {
         Ok(())
     }
 
+    fn forget_button(&mut self, btn: Button) {
+        self.tracker.on_button(btn, false);
+        if btn == Button::Left {
+            self.drag = None;
+        }
+    }
+
     fn release_all(&mut self) -> Result<()> {
         self.scroll.reset();
         if let Some(smooth) = &self.smooth {

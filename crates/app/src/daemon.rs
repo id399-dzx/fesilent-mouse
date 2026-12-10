@@ -1432,6 +1432,15 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
     let file_transfer = !args.no_clipboard;
     // 跨屏拖放（T-508）源端状态机：识别拖着文件穿过边缘。
     let mut drag_tracker = crate::drag::DragTracker::new(platform.drag());
+    // 拖放文件落地后：在文件管理器里选中 / 桌面摆到松手处（阻塞线程，尽力而为）。
+    {
+        // 钩子须 Sync：平台句柄只需 Send，用互斥锁包一层，每次克隆出来再交给阻塞线程。
+        let platform = Mutex::new(platform.clone());
+        crate::xfer::set_after_drop_hook(Some(Box::new(move |path, target, index| {
+            let platform = platform.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            tokio::task::spawn_blocking(move || platform.drag().after_drop(&path, &target, index));
+        })));
+    }
     if file_transfer {
         xfer::spawn_stale_cleanup();
         tracing::info!(target: "mouseshare::app", "文件传输已启用：复制文件后切换控制权即发往对端「下载/MouseShare」");
@@ -1543,6 +1552,8 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
     // 拖放图标：对端告知它正带着文件进入本机（DragCarry），或对端暂存的文件等本机松手。
     let mut peer_carry: Option<u32> = None;
     let mut badge_shown: Option<u32> = None;
+    // 本轮图标收起是因为在本机松手（播放落地动画），而不是放弃拖放。
+    let mut landed = false;
     let session_result: Result<(), String> = async {
     while running.load(Ordering::Acquire) {
         if engine.state() != ms_core::control::ControlState::Controlled {
@@ -1550,9 +1561,15 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
         }
         let badge = drag_tracker.awaiting_files().or(peer_carry);
         if badge != badge_shown {
-            status.notify_drag_badge(badge);
+            use crate::status::DragBadgeState;
+            status.notify_drag_badge(match badge {
+                Some(files) => DragBadgeState::Carry(files),
+                None if landed => DragBadgeState::Landing,
+                None => DragBadgeState::Hidden,
+            });
             badge_shown = badge;
         }
+        landed = false;
         let settle_at = sender.settle_at;
         tokio::select! {
             _ = sleep_until_opt(settle_at) => {
@@ -1730,6 +1747,7 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
                     }
                     Some(crate::drag::LocalOutcome::Pull(ids)) => {
                         // 对端暂存的拖放文件在本机松手：先登记并解析落点，再请对端发送。
+                        landed = true;
                         resolve_drop_here(platform, ids.clone());
                         sender.send(&Msg::from(ms_proto::DragPull { files: ids }), &mut input_stats).await?;
                     }
@@ -1768,6 +1786,7 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
                     Ok(Some(Msg::DragDrop(drop))) => {
                         // 对端拖着文件在本机松手：先登记，再在阻塞线程上求光标下的文件夹。
                         peer_carry = None;
+                        landed = true;
                         resolve_drop_here(platform, drop.files);
                     }
                     Ok(Some(Msg::DragCarry(carry))) => {
@@ -1801,6 +1820,10 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
                             && conn.drag_hold()
                             && let Some(ids) = drag_tracker.on_peer_message(&msg, engine.state())
                         {
+                            // 接收窗口会自己抬起拖住的左键：别让随后的 ReleaseAll 先把文件放在本机屏幕边缘。
+                            if drag_tracker.take_bridge_releases() {
+                                inject.forget_button(ms_platform::Button::Left);
+                            }
                             sender.send(&Msg::from(ms_proto::DragHold { files: ids }), &mut input_stats).await?;
                         }
                         let prev = engine.state();
@@ -1828,7 +1851,7 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
     }.await;
 
     if badge_shown.is_some() {
-        status.notify_drag_badge(None);
+        status.notify_drag_badge(crate::status::DragBadgeState::Hidden);
     }
     // 所有退出（包括注入/网络错误）都经过同一无网络等待的安全事务。
     let _ = engine.on_disconnect();
@@ -1879,12 +1902,18 @@ fn resolve_drop_here<P: Platform + Clone + Send + 'static>(platform: &P, ids: Ve
     crate::xfer::begin_drop(&ids);
     let platform = platform.clone();
     tokio::spawn(async move {
-        let folder = tokio::task::spawn_blocking(move || platform.drag().drop_folder_at_cursor())
+        let target = tokio::task::spawn_blocking(move || platform.drag().drop_target_at_cursor())
             .await
             .ok()
             .flatten();
-        tracing::info!(target: "mouseshare::clip", files = ids.len(), folder = ?folder, "跨屏拖放落点");
-        crate::xfer::finish_drop(&ids, folder);
+        tracing::info!(
+            target: "mouseshare::clip",
+            files = ids.len(),
+            folder = ?target.as_ref().map(|t| &t.folder),
+            kind = ?target.as_ref().map(|t| t.kind),
+            "跨屏拖放落点"
+        );
+        crate::xfer::finish_drop(&ids, target);
     });
 }
 

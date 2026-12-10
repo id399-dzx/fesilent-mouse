@@ -259,8 +259,11 @@ fn spawn_receiver_with_dir<P: Platform>(
                         let offered_at = Instant::now();
                         let offer_id = offer.id;
                         // 跨屏拖放（T-508）：落到对端松手处的文件夹，不写回剪贴板、不归批。
-                        if let Some(folder) = crate::xfer::drop_target_for(&offer).await {
-                            let dir = folder
+                        if let Some(slot) = crate::xfer::drop_target_for(&offer).await {
+                            let dir = slot
+                                .target
+                                .as_ref()
+                                .map(|t| t.folder.clone())
                                 .or_else(|| receive_dir.clone())
                                 .or_else(ms_net::transfer::default_receive_dir);
                             let Some(dir) = dir else {
@@ -269,6 +272,9 @@ fn spawn_receiver_with_dir<P: Platform>(
                             };
                             if let Some(path) = crate::xfer::receive_in_dir(&mut stream, offer, &dir).await {
                                 tracing::info!(target: "mouseshare::clip", file = %path.display(), "拖放文件已落到松手处");
+                                if let Some(target) = slot.target {
+                                    crate::xfer::after_drop(path, target, slot.index);
+                                }
                             }
                             return;
                         }
@@ -291,14 +297,17 @@ fn spawn_receiver_with_dir<P: Platform>(
                         // 极小文件可能先于 DragDrop 收完：补等片刻，确属拖放则挪到落点。
                         let path = match path {
                             Some(path) => match crate::xfer::late_drop_target(offer_id, offered_at).await {
-                                Some(Some(folder)) => {
-                                    match crate::xfer::relocate(&path, &folder).await {
-                                        Ok(moved) => tracing::info!(target: "mouseshare::clip", file = %moved.display(), "拖放文件已落到松手处"),
+                                Some(crate::xfer::DropSlot { target: Some(target), index }) => {
+                                    match crate::xfer::relocate(&path, &target.folder).await {
+                                        Ok(moved) => {
+                                            tracing::info!(target: "mouseshare::clip", file = %moved.display(), "拖放文件已落到松手处");
+                                            crate::xfer::after_drop(moved, target, index);
+                                        }
                                         Err(error) => tracing::warn!(target: "mouseshare::clip", %error, "拖放文件移到落点失败，保留在接收目录"),
                                     }
                                     return;
                                 }
-                                Some(None) => return,
+                                Some(_) => return,
                                 None => Some(path),
                             },
                             None => None,
@@ -869,6 +878,15 @@ mod tests {
         }
     }
 
+    fn test_target(dir: &std::path::Path) -> ms_platform::DropTarget {
+        ms_platform::DropTarget {
+            folder: dir.to_path_buf(),
+            kind: ms_platform::DropKind::FolderWindow,
+            point: (0.0, 0.0),
+            window: 0,
+        }
+    }
+
     /// 跨屏拖放（T-508）：登记过落点的文件落到松手处的文件夹，不写剪贴板；
     /// 落点仍在解析时先等待，DragDrop 晚到时小文件也会被挪到落点。
     #[tokio::test]
@@ -894,7 +912,7 @@ mod tests {
             match case {
                 "ready" => {
                     crate::xfer::begin_drop(&[id]);
-                    crate::xfer::finish_drop(&[id], Some(drop_dir.clone()));
+                    crate::xfer::finish_drop(&[id], Some(test_target(&drop_dir)));
                 }
                 "resolving" => {
                     crate::xfer::begin_drop(&[id]);
@@ -902,7 +920,7 @@ mod tests {
                     let dir = drop_dir.clone();
                     tokio::spawn(async move {
                         tokio::time::sleep(Duration::from_millis(200)).await;
-                        crate::xfer::finish_drop(&ids, Some(dir));
+                        crate::xfer::finish_drop(&ids, Some(test_target(&dir)));
                     });
                 }
                 _ => {
@@ -911,7 +929,7 @@ mod tests {
                     tokio::spawn(async move {
                         tokio::time::sleep(Duration::from_millis(30)).await;
                         crate::xfer::begin_drop(&ids);
-                        crate::xfer::finish_drop(&ids, Some(dir));
+                        crate::xfer::finish_drop(&ids, Some(test_target(&dir)));
                     });
                 }
             }

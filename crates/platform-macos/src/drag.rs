@@ -14,8 +14,8 @@
 
 use std::path::PathBuf;
 
-use ms_platform::DragBridge;
 use ms_platform::synthetic::OWN_EVENT_MARKER;
+use ms_platform::{DragBridge, DropKind, DropTarget};
 use objc2_app_kit::{NSPasteboard, NSPasteboardNameDrag};
 
 use crate::clipboard::files_on;
@@ -62,6 +62,12 @@ unsafe extern "C" {
     ) -> CGEventRef;
     fn CGEventSetIntegerValueField(event: CGEventRef, field: u32, value: i64);
     fn CGEventPost(tap: u32, event: CGEventRef);
+    fn CGEventCreateMouseEvent(
+        source: CGEventSourceRef,
+        mouse_type: u32,
+        pos: CGPoint,
+        button: u32,
+    ) -> CGEventRef;
     fn CGWindowListCopyWindowInfo(option: u32, relative_to: u32) -> CFTypeRef;
     fn CGRectMakeWithDictionaryRepresentation(dict: CFTypeRef, rect: *mut CGRect) -> bool;
 }
@@ -84,7 +90,167 @@ unsafe extern "C" {
         encoding: u32,
     ) -> bool;
     fn CFNumberGetValue(number: CFTypeRef, kind: i32, out: *mut std::ffi::c_void) -> bool;
+    fn CFGetTypeID(cf: CFTypeRef) -> usize;
+    fn CFStringGetTypeID() -> usize;
+    fn CFURLGetTypeID() -> usize;
+    fn CFURLGetFileSystemRepresentation(
+        url: CFTypeRef,
+        resolve: bool,
+        buf: *mut u8,
+        len: isize,
+    ) -> bool;
 }
+
+#[link(name = "ApplicationServices", kind = "framework")]
+unsafe extern "C" {
+    fn AXUIElementCreateSystemWide() -> CFTypeRef;
+    fn AXUIElementCopyElementAtPosition(app: CFTypeRef, x: f32, y: f32, out: *mut CFTypeRef)
+    -> i32;
+    fn AXUIElementCopyAttributeValue(
+        element: CFTypeRef,
+        attr: CFTypeRef,
+        out: *mut CFTypeRef,
+    ) -> i32;
+}
+
+/// 读 AX 属性（Copy 规则，调用方负责释放返回值）。
+///
+/// # Safety
+/// element 为有效 AXUIElement。
+unsafe fn ax_attr(element: CFTypeRef, name: &std::ffi::CStr) -> CFTypeRef {
+    // SAFETY: 见函数约定；临时属性名 CFString 用完释放。
+    unsafe {
+        let key = CFStringCreateWithCString(std::ptr::null(), name.as_ptr(), CF_STRING_UTF8);
+        if key.is_null() {
+            return std::ptr::null();
+        }
+        let mut out: CFTypeRef = std::ptr::null();
+        let err = AXUIElementCopyAttributeValue(element, key, &mut out);
+        CFRelease(key);
+        if err == 0 { out } else { std::ptr::null() }
+    }
+}
+
+/// 把 AX 返回的 CFString / CFURL 转成路径候选（`base` 为当前目录，名字拼在其下）。
+///
+/// # Safety
+/// value 为有效 CF 对象（调用方之后释放）。
+unsafe fn path_from_value(value: CFTypeRef, base: &std::path::Path) -> Option<PathBuf> {
+    // SAFETY: 见函数约定；按类型 ID 分支读取，缓冲区长度足够。
+    unsafe {
+        let kind = CFGetTypeID(value);
+        if kind == CFURLGetTypeID() {
+            let mut buf = [0u8; 1024];
+            if CFURLGetFileSystemRepresentation(value, true, buf.as_mut_ptr(), buf.len() as isize) {
+                let len = buf.iter().position(|b| *b == 0).unwrap_or(buf.len());
+                return Some(PathBuf::from(
+                    String::from_utf8_lossy(&buf[..len]).into_owned(),
+                ));
+            }
+        } else if kind == CFStringGetTypeID() {
+            let mut buf = [0 as std::ffi::c_char; 1024];
+            if CFStringGetCString(value, buf.as_mut_ptr(), buf.len() as isize, CF_STRING_UTF8) {
+                let name = std::ffi::CStr::from_ptr(buf.as_ptr())
+                    .to_string_lossy()
+                    .into_owned();
+                let name = name.trim();
+                if !name.is_empty() && !name.contains('/') {
+                    return Some(base.join(name));
+                }
+            }
+        }
+        None
+    }
+}
+
+/// 光标正落在 Finder 里某个子文件夹图标上时返回该子文件夹：AX 命中点下元素，沿父元素
+/// 往上找 AXURL / AXFilename / AXTitle / AXValue，得到已存在且不同于当前目录的目录即是。
+fn item_dir_at(p: CGPoint, base: &std::path::Path) -> Option<PathBuf> {
+    // SAFETY: AX 对象均按 Copy/Create 规则获取并在用完后释放；只读属性。
+    unsafe {
+        let system = AXUIElementCreateSystemWide();
+        if system.is_null() {
+            return None;
+        }
+        let mut element: CFTypeRef = std::ptr::null();
+        let err = AXUIElementCopyElementAtPosition(system, p.x as f32, p.y as f32, &mut element);
+        CFRelease(system);
+        if err != 0 || element.is_null() {
+            return None;
+        }
+        let mut found = None;
+        for _ in 0..5 {
+            for attr in [c"AXURL", c"AXFilename", c"AXTitle", c"AXValue"] {
+                let value = ax_attr(element, attr);
+                if value.is_null() {
+                    continue;
+                }
+                let candidate = path_from_value(value, base);
+                CFRelease(value);
+                if let Some(dir) = candidate.filter(|d| d.is_dir() && d.as_path() != base) {
+                    found = Some(dir);
+                    break;
+                }
+            }
+            if found.is_some() {
+                break;
+            }
+            let parent = ax_attr(element, c"AXParent");
+            CFRelease(element);
+            if parent.is_null() {
+                return None;
+            }
+            element = parent;
+        }
+        CFRelease(element);
+        found
+    }
+}
+
+/// 落地后让 Finder 选中文件；桌面上同时摆到 `place`（全局坐标，左上原点）。
+fn finder_select(file: &std::path::Path, place: Option<(f64, f64)>) {
+    const SCRIPT: &str = r#"on run argv
+set f to POSIX file (item 1 of argv) as alias
+tell application "Finder"
+if (item 2 of argv) is not "" then
+try
+set desktop position of f to {(item 2 of argv) as integer, (item 3 of argv) as integer}
+end try
+end if
+try
+select f
+end try
+end tell
+end run"#;
+    let (x, y) = place.map_or((String::new(), String::new()), |(x, y)| {
+        ((x as i64).to_string(), (y as i64).to_string())
+    });
+    // 新文件要等 Finder 收到变更通知才出现在视图里。
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    let child = std::process::Command::new("/usr/bin/osascript")
+        .arg("-e")
+        .arg(SCRIPT)
+        .arg(file.as_os_str())
+        .arg(x)
+        .arg(y)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    if let Ok(mut child) = child {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+/// 桌面上多个文件依次错开的距离（逻辑点）。
+const DESKTOP_SPREAD: f64 = 90.0;
 
 /// 光标下最上层普通窗口的归属。
 #[derive(Debug, PartialEq, Eq)]
@@ -235,6 +401,57 @@ end run"#;
 
 pub struct MacDrag;
 
+/// UI 注册的「接住拖放」回调：把接收窗口移到光标下并注入拖动+抬起。返回是否已受理。
+type Catcher = Box<dyn Fn() -> bool + Send + Sync>;
+
+fn catcher() -> std::sync::MutexGuard<'static, Option<Catcher>> {
+    static CATCHER: std::sync::Mutex<Option<Catcher>> = std::sync::Mutex::new(None);
+    CATCHER.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// UI 启动时注册接收窗口（主线程会在回调发出的事件里处理）。
+pub fn set_drop_catcher(catch: Option<Catcher>) {
+    *catcher() = catch;
+}
+
+/// kCGEventLeftMouseUp / kCGEventLeftMouseDragged / kCGMouseButtonLeft
+const EV_LEFT_UP: u32 = 2;
+const EV_LEFT_DRAGGED: u32 = 6;
+const MOUSE_LEFT: u32 = 0;
+
+fn post_mouse(etype: u32, at: CGPoint) {
+    // SAFETY: 事件源与事件均检查空指针后使用；事件 post 后立即释放，源用完释放。
+    unsafe {
+        let source = CGEventSourceCreate(SOURCE_STATE_HID);
+        if source.is_null() {
+            return;
+        }
+        let ev = CGEventCreateMouseEvent(source, etype, at, MOUSE_LEFT);
+        if !ev.is_null() {
+            CGEventSetIntegerValueField(ev, FIELD_SOURCE_USER_DATA, OWN_EVENT_MARKER as i64);
+            CGEventPost(POST_TAP_HID, ev);
+            CFRelease(ev as *const _);
+        }
+        CFRelease(source as *const _);
+    }
+}
+
+/// 在 `(x, y)`（全局点坐标，左上原点）注入一次左键拖动与抬起：拖放在此处落下。
+pub fn post_drop_at(x: f64, y: f64) {
+    let at = CGPoint { x, y };
+    post_mouse(EV_LEFT_DRAGGED, at);
+    post_mouse(EV_LEFT_UP, at);
+}
+
+/// 接收窗口没接住时的退路：Esc 取消拖放，再抬起左键。
+pub fn abort_held_drag() {
+    MacDrag::post_escape(true);
+    MacDrag::post_escape(false);
+    if let Some((x, y)) = crate::window::cursor_position() {
+        post_mouse(EV_LEFT_UP, CGPoint { x, y });
+    }
+}
+
 impl MacDrag {
     fn drag_pasteboard() -> objc2::rc::Retained<NSPasteboard> {
         // SAFETY: NSPasteboardNameDrag 是 AppKit 导出的不可变全局字符串常量，读取安全。
@@ -269,19 +486,56 @@ impl DragBridge for MacDrag {
         files_on(&Self::drag_pasteboard())
     }
 
-    fn cancel_local_drag(&mut self) {
+    fn cancel_local_drag(&mut self) -> bool {
+        // 有 UI 的接收窗口：交给它「接住」拖放（不弹回），左键由它抬起。
+        if let Some(catch) = catcher().as_ref()
+            && catch()
+        {
+            return true;
+        }
         Self::post_escape(true);
         Self::post_escape(false);
+        false
     }
 
-    fn drop_folder_at_cursor(&mut self) -> Option<PathBuf> {
+    fn drop_target_at_cursor(&mut self) -> Option<DropTarget> {
         let p = cursor_location()?;
-        match window_under(p) {
-            UnderCursor::Desktop => {
-                std::env::var_os("HOME").map(|home| PathBuf::from(home).join("Desktop"))
-            }
-            UnderCursor::Finder => finder_folder_at(p),
-            UnderCursor::Other => None,
+        let (folder, kind) = match window_under(p) {
+            UnderCursor::Desktop => (
+                std::env::var_os("HOME").map(|home| PathBuf::from(home).join("Desktop"))?,
+                DropKind::Desktop,
+            ),
+            UnderCursor::Finder => (finder_folder_at(p)?, DropKind::FolderWindow),
+            UnderCursor::Other => return None,
+        };
+        let point = (p.x, p.y);
+        if let Some(sub) = item_dir_at(p, &folder) {
+            return Some(DropTarget {
+                folder: sub,
+                kind: DropKind::Subfolder,
+                point,
+                window: 0,
+            });
+        }
+        Some(DropTarget {
+            folder,
+            kind,
+            point,
+            window: 0,
+        })
+    }
+
+    fn after_drop(&mut self, file: &std::path::Path, target: &DropTarget, index: usize) {
+        match target.kind {
+            DropKind::Subfolder => {}
+            DropKind::FolderWindow => finder_select(file, None),
+            DropKind::Desktop => finder_select(
+                file,
+                Some((
+                    target.point.0 + DESKTOP_SPREAD * index as f64,
+                    target.point.1,
+                )),
+            ),
         }
     }
 }
@@ -314,7 +568,7 @@ mod target_tests {
             p.x,
             p.y,
             window_under(p),
-            MacDrag.drop_folder_at_cursor()
+            MacDrag.drop_target_at_cursor()
         );
     }
 }
