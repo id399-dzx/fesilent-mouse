@@ -250,3 +250,4 @@
 | 2026-12-09 | F-1046 穿越浮层限帧约60FPS，消除 Windows 上的狂刷卡顿 | 浮层自定时 16.7ms、about_to_wait 统一请求重绘与唤醒；Windows 交换不等垂直同步；只在窗口切换时 make_current；尺寸不变不 resize；分层属性已是 255+LWA_ALPHA 不重设；演示环境变量启动时缓存；浮层唤醒不触发主窗口重绘；记录 GL 显卡与帧耗时；预览模式日志输出到 stderr（分析由用户在 Windows 端定位） | 通过 | 本次提交 |
 | 2026-12-09 | F-1047 空间排列只显示名字与系统；本机可命名，详情移到我的设备 | 空间排列卡片标题为用户命名、胶囊只显示系统；新增 config.device_name（serde 默认空，回落电脑名）；我的设备顶部本机行可重命名并显示机型/系统/电脑名；附近设备广播使用本机显示名 | 通过 | 本次提交 |
 | 2026-12-09 | F-1048 协议 v4：设备名称两端互通 | ALPN mouseshare/4 + 0x0D DeviceName{name,yours}；连接时互报本机名并推送离线改名；收到的名字经 status 交给界面保存；改名随心跳推送；设备记录 name_pending；本机改名后重新广播；SPEC §3 同步 | 通过 364 passed | 本次提交 |
+| 2026-12-10 | F-1048 本机安装 | 鼠标稳定停在 Windows 10 秒后替换（备份 dist/install-backups/2026-12-10-before-F-1048）；trusted=true、已自动重连，对端为 v3 版本（protocol=3、移动走数据报）；cert/key/trust 不变 | 安装完成；待 Windows 更新到 v4 验证名称互通 | 本次提交 |
