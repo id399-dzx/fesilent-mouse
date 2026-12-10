@@ -252,3 +252,4 @@
 | 2026-12-09 | F-1048 协议 v4：设备名称两端互通 | ALPN mouseshare/4 + 0x0D DeviceName{name,yours}；连接时互报本机名并推送离线改名；收到的名字经 status 交给界面保存；改名随心跳推送；设备记录 name_pending；本机改名后重新广播；SPEC §3 同步 | 通过 364 passed | 本次提交 |
 | 2026-12-10 | F-1048 本机安装 | 鼠标稳定停在 Windows 10 秒后替换（备份 dist/install-backups/2026-12-10-before-F-1048）；trusted=true、已自动重连，对端为 v3 版本（protocol=3、移动走数据报）；cert/key/trust 不变 | 安装完成；待 Windows 更新到 v4 验证名称互通 | 本次提交 |
 | 2026-12-09 | F-1049 卡片对齐与窗口自适应布局 | bento_row 并排卡片等高（取自然高度最大值、顶部对齐）、统一 12 间距、窄于最小列宽自动堆叠；内容宽随窗口增至 1120，窄窗口边距收窄；顶栏/底栏与正文左右对齐，窄窗口隐藏品牌名；修复方位胶囊在右对齐布局中倒序；MS_UI_SIZE 自测变量 | 通过 | 本次提交 |
+| 2026-12-10 | F-1049 本机安装 | 鼠标稳定停在 Windows 10 秒后替换（备份 dist/install-backups/2026-12-10-before-F-1049）；trusted=true、已自动重连（对端 v3、移动走数据报）；cert/key/trust 不变；安装二进制与打包一致 | 安装完成 | 本次提交 |
