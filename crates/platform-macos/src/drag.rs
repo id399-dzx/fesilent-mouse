@@ -436,11 +436,14 @@ fn post_mouse(etype: u32, at: CGPoint) {
     }
 }
 
-/// 在 `(x, y)`（全局点坐标，左上原点）注入一次左键拖动与抬起：拖放在此处落下。
-pub fn post_drop_at(x: f64, y: f64) {
-    let at = CGPoint { x, y };
-    post_mouse(EV_LEFT_DRAGGED, at);
-    post_mouse(EV_LEFT_UP, at);
+/// 在 `(x, y)`（全局点坐标，左上原点）注入一次左键拖动：拖放会话据此更新落点窗口。
+pub fn post_drag_to(x: f64, y: f64) {
+    post_mouse(EV_LEFT_DRAGGED, CGPoint { x, y });
+}
+
+/// 在 `(x, y)` 注入左键抬起：拖放在此处落下。
+pub fn post_left_up(x: f64, y: f64) {
+    post_mouse(EV_LEFT_UP, CGPoint { x, y });
 }
 
 /// 接收窗口没接住时的退路：Esc 取消拖放，再抬起左键。
@@ -557,6 +560,18 @@ mod tests {
 #[cfg(test)]
 mod target_tests {
     use super::*;
+
+    /// 本机手动跑：打印系统拖放板上一次拖放留下的类型。
+    #[test]
+    #[ignore = "需要 macOS 图形会话"]
+    fn 打印拖放板类型() {
+        let pb = MacDrag::drag_pasteboard();
+        let types: Vec<String> = pb
+            .types()
+            .map(|t| t.iter().map(|s| s.to_string()).collect())
+            .unwrap_or_default();
+        println!("drag pasteboard types={types:?}");
+    }
 
     /// 本机手动跑：打印光标下的落点（Finder 窗口目录 / 桌面 / None）。
     #[test]

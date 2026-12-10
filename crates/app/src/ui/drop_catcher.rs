@@ -1,7 +1,10 @@
 //! macOS 跨屏拖放「接收窗口」（T-508）：拖着文件离开本机时，把一个几乎透明的小窗口
-//! 移到光标下并注入拖动+抬起，让 Finder 把这次拖放当作「被接收」正常结束——不播放
+//! 移到光标下，在窗口里注入几次轻微的拖动，让拖放会话认出这个窗口是落点（winit 回报
+//! HoveredFile），再在原处注入抬起——Finder 把这次拖放当作「被接收」正常结束：不播放
 //! 弹回原处的动画，也不移动原文件（winit 窗口只读取路径、不做文件操作）。
-//! 没接住（超时）就退回 Esc 取消并抬起左键。
+//!
+//! 安全：只有确认拖放已进入接收窗口才抬起左键；否则先 Esc 取消再抬起，绝不让文件
+//! 落到接收窗口下面的其它窗口或桌面上。
 
 #![cfg(target_os = "macos")]
 
@@ -12,20 +15,44 @@ use winit::raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
 use winit::window::{Window, WindowId, WindowLevel};
 
 /// 接收窗口边长（逻辑点）。
-const SIZE: f64 = 56.0;
-/// 置顶后等窗口服务器排好层级再注入抬起。
-const ORDER_DELAY: Duration = Duration::from_millis(40);
-/// 注入抬起后等待 Finder 交付拖放的上限。
-const TIMEOUT: Duration = Duration::from_millis(700);
+const SIZE: f64 = 96.0;
+/// 置顶后等窗口服务器排好层级再注入拖动。
+const ORDER_DELAY: Duration = Duration::from_millis(50);
+/// 在窗口内轻微移动的轨迹（相对光标的偏移，逻辑点），最后回到原处。
+const WIGGLE: [(f64, f64); 4] = [(8.0, 0.0), (8.0, 6.0), (3.0, 3.0), (0.0, 0.0)];
+/// 两次拖动之间的间隔。
+const WIGGLE_STEP: Duration = Duration::from_millis(16);
+/// 拖动完仍未收到 HoveredFile 的等待上限；超时即取消（不抬起到别处）。
+const HOVER_TIMEOUT: Duration = Duration::from_millis(400);
+/// 抬起后等待 DroppedFile 的上限。
+const DROP_TIMEOUT: Duration = Duration::from_millis(600);
 /// 接住后稍留片刻再收起（让拖放会话完全结束）。
 const LINGER: Duration = Duration::from_millis(80);
 
 #[derive(Debug, Clone, Copy)]
 enum Phase {
     Idle,
-    Placed { at: (f64, f64), since: Instant },
-    Posted { since: Instant },
-    Caught { since: Instant },
+    Placed {
+        at: (f64, f64),
+        since: Instant,
+    },
+    Wiggling {
+        at: (f64, f64),
+        step: usize,
+        since: Instant,
+    },
+    /// 拖动已注入，等拖放会话认出接收窗口（HoveredFile）。
+    AwaitHover {
+        at: (f64, f64),
+        since: Instant,
+    },
+    /// 已在接收窗口内抬起，等 DroppedFile。
+    Released {
+        since: Instant,
+    },
+    Caught {
+        since: Instant,
+    },
 }
 
 pub(super) struct DropCatcher {
@@ -69,7 +96,7 @@ impl DropCatcher {
         self.window.id()
     }
 
-    /// 把接收窗口移到光标下并置顶（不抢焦点），稍后注入抬起。
+    /// 把接收窗口移到光标下并置顶（不抢焦点），稍后注入拖动。
     pub(super) fn catch(&mut self) {
         let Some((x, y)) = ms_platform_macos::window::cursor_position() else {
             ms_platform_macos::drag::abort_held_drag();
@@ -89,9 +116,19 @@ impl DropCatcher {
         };
     }
 
-    /// 收到 winit 的 DroppedFile：已接住。
+    /// winit HoveredFile：拖放会话已认出接收窗口，在原处抬起。
+    pub(super) fn on_hovered(&mut self) {
+        if let Phase::Wiggling { at, .. } | Phase::AwaitHover { at, .. } = self.phase {
+            ms_platform_macos::drag::post_left_up(at.0, at.1);
+            self.phase = Phase::Released {
+                since: Instant::now(),
+            };
+        }
+    }
+
+    /// winit DroppedFile：已接住。
     pub(super) fn on_dropped(&mut self) {
-        if matches!(self.phase, Phase::Placed { .. } | Phase::Posted { .. }) {
+        if !matches!(self.phase, Phase::Idle | Phase::Caught { .. }) {
             tracing::info!(target: "mouseshare::clip", "拖放已由接收窗口接住（源端不弹回）");
             self.phase = Phase::Caught {
                 since: Instant::now(),
@@ -106,17 +143,41 @@ impl DropCatcher {
         self.phase = Phase::Idle;
     }
 
+    fn give_up(&mut self, why: &str) {
+        tracing::warn!(target: "mouseshare::clip", why, "接收窗口未接住拖放，改为取消");
+        ms_platform_macos::drag::abort_held_drag();
+        self.hide();
+    }
+
     pub(super) fn tick(&mut self, now: Instant) {
         match self.phase {
             Phase::Idle => {}
             Phase::Placed { at, since } if now.duration_since(since) >= ORDER_DELAY => {
-                ms_platform_macos::drag::post_drop_at(at.0, at.1);
-                self.phase = Phase::Posted { since: now };
+                self.phase = Phase::Wiggling {
+                    at,
+                    step: 0,
+                    since: now - WIGGLE_STEP,
+                };
+                self.tick(now);
             }
-            Phase::Posted { since } if now.duration_since(since) >= TIMEOUT => {
-                tracing::warn!(target: "mouseshare::clip", "接收窗口未接住拖放，改为取消");
-                ms_platform_macos::drag::abort_held_drag();
-                self.hide();
+            Phase::Wiggling { at, step, since } if now.duration_since(since) >= WIGGLE_STEP => {
+                let (dx, dy) = WIGGLE[step];
+                ms_platform_macos::drag::post_drag_to(at.0 + dx, at.1 + dy);
+                self.phase = if step + 1 < WIGGLE.len() {
+                    Phase::Wiggling {
+                        at,
+                        step: step + 1,
+                        since: now,
+                    }
+                } else {
+                    Phase::AwaitHover { at, since: now }
+                };
+            }
+            Phase::AwaitHover { since, .. } if now.duration_since(since) >= HOVER_TIMEOUT => {
+                self.give_up("拖放未进入接收窗口");
+            }
+            Phase::Released { since } if now.duration_since(since) >= DROP_TIMEOUT => {
+                self.give_up("已抬起但未收到落下");
             }
             Phase::Caught { since } if now.duration_since(since) >= LINGER => self.hide(),
             _ => {}
@@ -127,7 +188,9 @@ impl DropCatcher {
         match self.phase {
             Phase::Idle => None,
             Phase::Placed { since, .. } => Some(since + ORDER_DELAY),
-            Phase::Posted { since } => Some(since + TIMEOUT),
+            Phase::Wiggling { since, .. } => Some(since + WIGGLE_STEP),
+            Phase::AwaitHover { since, .. } => Some(since + HOVER_TIMEOUT),
+            Phase::Released { since } => Some(since + DROP_TIMEOUT),
             Phase::Caught { since } => Some(since + LINGER),
         }
     }

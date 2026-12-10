@@ -246,6 +246,12 @@ impl DragBadge {
             }
             (DragBadgeState::Carry(files), _) => {
                 self.follow();
+                // 先显示再画：Windows 上隐藏窗口收不到重绘（WM_PAINT），等画完再显示会永远不显示。
+                if !self.shown {
+                    show_native(&self.gl.window);
+                    self.shown = true;
+                }
+                self.gl.window.request_redraw();
                 Mode::Following { files, since: now }
             }
             (DragBadgeState::Landing, Mode::Following { files, .. }) => {

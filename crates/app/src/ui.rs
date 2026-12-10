@@ -1601,8 +1601,10 @@ impl ApplicationHandler<UserEvent> for App {
         if let Some(catcher) = self.drop_catcher.as_mut()
             && catcher.id() == id
         {
-            if let WindowEvent::DroppedFile(_) = event {
-                catcher.on_dropped();
+            match event {
+                WindowEvent::HoveredFile(_) => catcher.on_hovered(),
+                WindowEvent::DroppedFile(_) => catcher.on_dropped(),
+                _ => {}
             }
             return;
         }
