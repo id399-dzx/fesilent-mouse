@@ -112,6 +112,14 @@ pub struct DeviceName {
     pub yours: bool,
 }
 
+/// 跨屏拖放落下（ALPN v6 起，经键鼠可靠流、紧跟左键抬起发送）：源端把拖着的文件
+/// 带过屏幕边缘后在对端松手。`files` 为随后各文件流 FileOffer 的 id；接收端按松手时
+/// 光标下的文件夹（资源管理器/Finder 窗口或桌面）落地，不写回剪贴板。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DragDrop {
+    pub files: Vec<Uuid>,
+}
+
 // ── Stream 1 键鼠（可靠有序）──
 
 /// 键盘事件；冗余携带影子坐标，注入端先校正位置（TECH-REVIEW A-4）。

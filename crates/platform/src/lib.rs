@@ -219,6 +219,36 @@ pub trait ClipboardAccess: Send {
     }
 }
 
+/// 跨屏拖放桥（T-508）。源端：识别「正拖着文件」并取消本机拖放会话；目标端：
+/// 求松手处光标下的文件夹。默认实现表示平台不支持，上层退回粘贴式传输。
+pub trait DragBridge: Send {
+    /// 系统拖放板的变更序号（macOS 拖放用的 NSPasteboard「Apple CFPasteboard drag」）。
+    /// 按下左键时记一次、穿越屏幕边缘时再读一次：变化说明按下之后开始了一次新的拖放。
+    fn drag_change_count(&mut self) -> Option<u64> {
+        None
+    }
+
+    /// 当前拖放板上的文件（真实绝对路径）；没有文件返回空。
+    fn dragged_files(&mut self) -> Vec<PathBuf> {
+        Vec::new()
+    }
+
+    /// 取消本机仍在进行的拖放会话（拖动已带到对端）：避免源应用一直等松手，或在
+    /// 交还控制时把文件误放到本机。
+    fn cancel_local_drag(&mut self) {}
+
+    /// 光标当前位置下的落点文件夹：文件管理器窗口的当前目录，或桌面。解析不到返回
+    /// `None`（上层落到默认接收目录）。可能阻塞（Windows COM），调用方放到阻塞线程。
+    fn drop_folder_at_cursor(&mut self) -> Option<PathBuf> {
+        None
+    }
+}
+
+/// 不支持拖放的平台。
+pub struct NoDrag;
+
+impl DragBridge for NoDrag {}
+
 /// 屏幕信息。
 pub trait ScreenInfo: Send {
     /// 多显示器并集的虚拟屏幕外边界（FR-204）。
@@ -255,6 +285,11 @@ pub trait Platform {
     fn screen_info(&self) -> Result<Box<dyn ScreenInfo>>;
     fn autostart(&self) -> Result<Box<dyn Autostart>>;
     fn secure_store(&self) -> Result<Box<dyn SecureStore>>;
+
+    /// 跨屏拖放桥（T-508）；默认不支持。
+    fn drag(&self) -> Box<dyn DragBridge> {
+        Box::new(NoDrag)
+    }
 
     /// 输入捕获/注入所需的系统授权是否已就绪（macOS「辅助功能」；Windows 普通进程无需
     /// 特殊授权，默认 `true`）。供首次使用引导页检测（FR-803）。

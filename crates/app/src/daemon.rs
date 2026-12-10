@@ -1430,6 +1430,8 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
 
     // 文件传输（T-504，FR-501~505）：默认开启。复制文件后切换控制权即发往对端接收目录。
     let file_transfer = !args.no_clipboard;
+    // 跨屏拖放（T-508）源端状态机：识别拖着文件穿过边缘。
+    let mut drag_tracker = crate::drag::DragTracker::new(platform.drag());
     if file_transfer {
         xfer::spawn_stale_cleanup();
         tracing::info!(target: "mouseshare::app", "文件传输已启用：复制文件后切换控制权即发往对端「下载/MouseShare」");
@@ -1672,6 +1674,7 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
             }
             Some((captured_at, ev)) = rx.recv() => {
                 let prev = engine.state();
+                let mut dropped = if file_transfer { drag_tracker.on_local_event(&ev, prev) } else { None };
                 let mut out = feed_captured(&mut engine, captured_at, ev, &mut input_stats, &mut key_stats);
                 // 发送端合并：网络或循环短暂繁忙时，本机已积压的移动只发最新影子坐标，
                 // 不把过时轨迹逐条排队重放；只取已到达事件，不等待凑帧。
@@ -1679,6 +1682,11 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
                 while is_pure_motion(&out) && drained < MAX_SEND_COALESCE {
                     let Ok((next_at, next)) = rx.try_recv() else { break };
                     drained += 1;
+                    if file_transfer
+                        && let Some(files) = drag_tracker.on_local_event(&next, engine.state())
+                    {
+                        dropped = Some(files);
+                    }
                     let next_out = feed_captured(&mut engine, next_at, next, &mut input_stats, &mut key_stats);
                     match coalesce_motion(&mut out, next_out) {
                         Coalesced::Merged(dropped) => {
@@ -1695,8 +1703,13 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
                 status.set_local_locked(engine.local_locked());
                 if prev != now {
                     status.set_control_state(now);
+                    drag_tracker.on_transition(prev, now);
                 }
                 clip::on_transition(prev, now, conn, files_link, clip_read.as_mut(), &clip_state, file_transfer);
+                // 在对端松手：左键抬起已随上面的 apply 发出，再告知落点并发送文件。
+                if let Some(files) = dropped {
+                    send_drag_drop(conn, files_link, &mut sender, &mut input_stats, files).await?;
+                }
             }
             r = receiver.recv(engine.peer_motion_sequence(), engine.state() == ms_core::control::ControlState::Controlled) => {
                 let r = r.map(|received| received.map(|received| {
@@ -1727,6 +1740,19 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
                             }
                         }
                     }
+                    Ok(Some(Msg::DragDrop(drop))) => {
+                        // 对端拖着文件在本机松手：先登记，再在阻塞线程上求光标下的文件夹。
+                        crate::xfer::begin_drop(&drop.files);
+                        let platform = platform.clone();
+                        tokio::spawn(async move {
+                            let folder = tokio::task::spawn_blocking(move || platform.drag().drop_folder_at_cursor())
+                                .await
+                                .ok()
+                                .flatten();
+                            tracing::info!(target: "mouseshare::clip", files = drop.files.len(), folder = ?folder, "跨屏拖放落点");
+                            crate::xfer::finish_drop(&drop.files, folder);
+                        });
+                    }
                     Ok(Some(Msg::DeviceInfo(info))) => {
                         let model = crate::device_model::DeviceModel::from_wire(&info);
                         tracing::info!(target: "mouseshare::app", name = %model.name, form = ?model.form, "对端机型");
@@ -1745,6 +1771,7 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
                 status.set_local_locked(engine.local_locked());
                         if prev != now {
                             status.set_control_state(now);
+                            drag_tracker.on_transition(prev, now);
                         }
                         clip::on_transition(prev, now, conn, files_link, clip_read.as_mut(), &clip_state, file_transfer);
                     }
@@ -1802,6 +1829,31 @@ async fn send_measured(
     let result = send_bounded(stream, msg).await;
     stats.send_wait.record_since(started);
     result
+}
+
+/// 在对端松手交出拖着的文件：对端支持拖放（v6）时先发 DragDrop 告知文件 id，
+/// 再按同一批 id 发文件，对端落到光标下的文件夹；旧版对端按粘贴式落到接收目录。
+async fn send_drag_drop(
+    conn: &Conn,
+    files_link: &Arc<crate::xfer::FileLink>,
+    sender: &mut InputSender,
+    stats: &mut InputPerformance,
+    files: Vec<PathBuf>,
+) -> Result<(), String> {
+    let files: Vec<(PathBuf, uuid::Uuid)> = files
+        .into_iter()
+        .map(|path| (path, uuid::Uuid::new_v4()))
+        .collect();
+    if conn.drag_drop() {
+        let ids = files.iter().map(|(_, id)| *id).collect();
+        sender
+            .send(&Msg::from(ms_proto::DragDrop { files: ids }), stats)
+            .await?;
+    } else {
+        tracing::info!(target: "mouseshare::clip", "对端版本不支持拖放落点，文件改落到对端接收目录");
+    }
+    crate::xfer::spawn_send_with_ids(files_link, files);
+    Ok(())
 }
 
 /// 接受对端拨入的文件专用连接：只认本次会话对端的证书指纹，其余（含其他设备的

@@ -17,6 +17,7 @@ mod daemon;
 mod device_model;
 mod devices;
 mod diag;
+mod drag;
 mod input_activity;
 mod input_metrics;
 mod input_transport;

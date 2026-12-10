@@ -111,40 +111,7 @@ impl ClipboardAccess for MacClipboard {
     }
 
     fn read_files(&mut self) -> Result<Vec<PathBuf>> {
-        let pb = Self::general();
-        // 优先 NSFilenamesPboardType：Finder 提供的**真实绝对路径**数组。
-        // ⚠ Finder 的 `public.file-url` 是文件引用形式 `file:///.file/id=NNN.MMM`（不可直接当
-        // 路径用，打开会失败/读错——曾导致传过去文件名与内容全错，TECH-REVIEW B-10）。
-        let names_t = NSString::from_str("NSFilenamesPboardType");
-        if let Some(plist) = pb.propertyListForType(&names_t)
-            && let Ok(arr) = plist.downcast::<NSArray>()
-        {
-            let mut out = Vec::with_capacity(arr.count());
-            for i in 0..arr.count() {
-                if let Ok(s) = arr.objectAtIndex(i).downcast::<NSString>() {
-                    out.push(PathBuf::from(s.to_string()));
-                }
-            }
-            if !out.is_empty() {
-                return Ok(out);
-            }
-        }
-        // 回退：逐条 file-url（osascript/其它应用可能用真实路径形式的 file-url）。
-        // SAFETY: NSPasteboardTypeFileURL 是 AppKit 导出的不可变全局字符串常量
-        let file_url_t = unsafe { NSPasteboardTypeFileURL };
-        let Some(items) = pb.pasteboardItems() else {
-            return Ok(Vec::new());
-        };
-        let mut out = Vec::new();
-        for i in 0..items.count() {
-            let item = items.objectAtIndex(i);
-            if let Some(s) = item.stringForType(file_url_t)
-                && let Some(p) = file_url_to_path(&s.to_string())
-            {
-                out.push(p);
-            }
-        }
-        Ok(out)
+        Ok(files_on(&Self::general()))
     }
 
     fn write_files(&mut self, paths: &[PathBuf]) -> Result<()> {
@@ -220,6 +187,43 @@ fn percent_decode(s: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+/// 读一个 pasteboard 上的文件引用（真实绝对路径）。剪贴板与拖放板共用。
+pub(crate) fn files_on(pb: &NSPasteboard) -> Vec<PathBuf> {
+    // 优先 NSFilenamesPboardType：Finder 提供的**真实绝对路径**数组。
+    // ⚠ Finder 的 `public.file-url` 是文件引用形式 `file:///.file/id=NNN.MMM`（不可直接当
+    // 路径用，打开会失败/读错——曾导致传过去文件名与内容全错，TECH-REVIEW B-10）。
+    let names_t = NSString::from_str("NSFilenamesPboardType");
+    if let Some(plist) = pb.propertyListForType(&names_t)
+        && let Ok(arr) = plist.downcast::<NSArray>()
+    {
+        let mut out = Vec::with_capacity(arr.count());
+        for i in 0..arr.count() {
+            if let Ok(s) = arr.objectAtIndex(i).downcast::<NSString>() {
+                out.push(PathBuf::from(s.to_string()));
+            }
+        }
+        if !out.is_empty() {
+            return out;
+        }
+    }
+    // 回退：逐条 file-url（osascript/其它应用可能用真实路径形式的 file-url）。
+    // SAFETY: NSPasteboardTypeFileURL 是 AppKit 导出的不可变全局字符串常量
+    let file_url_t = unsafe { NSPasteboardTypeFileURL };
+    let Some(items) = pb.pasteboardItems() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for i in 0..items.count() {
+        let item = items.objectAtIndex(i);
+        if let Some(s) = item.stringForType(file_url_t)
+            && let Some(p) = file_url_to_path(&s.to_string())
+        {
+            out.push(p);
+        }
+    }
+    out
 }
 
 #[cfg(test)]

@@ -1,8 +1,19 @@
 # 开发手册：拖拽文件穿越屏幕传输（Drag-to-Cross File Transfer）
 
-> 状态：**设计阶段，未实现**（用户 2026-06-20 指定：先建目标、写手册和进度文档，
-> 等次日指示再开工）。任务编号 **T-508**。对应需求 **FR-501**（原生拖放，此前列为 P2 打磨项）。
-> 本文件只描述目标与设计方案，不含代码。实现前请先读 CLAUDE.md / SPEC.md / 本文件。
+> 状态：**一期已实现：macOS → Windows**（2026-12-10，用户确认「先隔离文件流量再做拖拽」）。
+> 任务编号 **T-508**，对应需求 **FR-501**。前置 F-1053：文件走低优先级专用连接，键鼠活跃时限速。
+>
+> **一期实际方案**（与下文早期设计相比的取舍）：
+> - 源端 mac 不读选中项、也不建拖放源：系统拖放共用命名 pasteboard（`NSPasteboardNameDrag`），
+>   本机按下左键记 changeCount，穿越边缘时若已变化且含文件即「拖着这些文件」，随即注入 Esc
+>   取消本机拖放（文件回到原处）。见 `platform-macos/drag.rs`、`app/drag.rs`（纯逻辑状态机）。
+> - 协议：ALPN v6 + DragDrop 0x0E `{files: Vec<Uuid>}`，在对端松开左键后经键鼠可靠流发出，
+>   文件流复用 FileOffer（id 与 DragDrop 一致）。
+> - 目标端 Windows：收到 DragDrop 先登记「解析中」，阻塞线程上 `WindowFromPoint` →
+>   资源管理器（`IShellWindows` → `IShellBrowser` → `IFolderView` → `IPersistFolder2`，多标签取
+>   可见标签）或桌面目录；解析不到落默认接收目录。文件直接写入落点，不写剪贴板。
+> - 二期待做：Windows → macOS（Windows 源端需边缘透明 OLE 接收条取 `CF_HDROP`；mac 目标端
+>   需 Finder 窗口目录解析），以及拖动中的落点反馈。
 
 ## 1. 目标与用户故事
 

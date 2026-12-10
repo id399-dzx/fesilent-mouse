@@ -88,6 +88,7 @@ messages! {
     0x0B => Suspend,
     0x0C => DeviceInfo,
     0x0D => DeviceName,
+    0x0E => DragDrop,
     0x10 => KeyEvent,
     0x11 => MouseButton,
     0x12 => Scroll,

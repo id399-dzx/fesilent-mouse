@@ -15,6 +15,7 @@ ms-net.workspace = true
 ms-platform.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+uuid.workspace = true
 tracing-subscriber.workspace = true
 tracing-appender.workspace = true
 thiserror.workspace = true
@@ -38,7 +39,6 @@ ms-platform-macos.workspace = true
 ms-platform-windows.workspace = true
 
 [dev-dependencies]
-uuid.workspace = true
 
 # GUI 的 GL 上下文创建（glutin）必须用 unsafe，隔离在 ui.rs 且每处有 SAFETY 论证。
 # 故本 crate 单独配 lints（同 platform-* crate），不继承 workspace 的 unsafe_code=deny。

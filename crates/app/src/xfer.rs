@@ -5,14 +5,16 @@
 //! 供 Cmd+V/Ctrl+V 粘贴。传输实现见 `ms_net::transfer`；进度/取消/大文件确认经
 //! [`crate::transfers`] 传输中心对接设置界面（FR-503/504）。
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use ms_net::quic::MsgRecvStream;
 use ms_net::transfer::{self, TransferError};
 use ms_net::{Conn, FilesEndpoint};
 use ms_proto::FileOffer;
+use uuid::Uuid;
 
 use crate::transfers::{self, Dir, Phase};
 
@@ -151,11 +153,152 @@ fn apply_background_qos(endpoint: &FilesEndpoint, conn: &Conn) {
     }
 }
 
+// ── 跨屏拖放落点（T-508）──
+
+/// 一次拖放落点：对端松手后先登记为「解析中」，光标下文件夹解析完再填入。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DropState {
+    Resolving,
+    /// `None`：光标下不是文件夹窗口，落到默认接收目录。
+    Ready(Option<PathBuf>),
+}
+
+struct DropEntry {
+    state: DropState,
+    at: Instant,
+}
+
+/// 落点登记保留时长：远超文件开始传输的间隔，过期即清理。
+const DROP_TTL: Duration = Duration::from_secs(120);
+/// 等待落点解析的上限；超时落到默认接收目录。
+const DROP_RESOLVE_TIMEOUT: Duration = Duration::from_secs(3);
+/// 文件已收完但还没见到 DragDrop 时的补等时长（两者走不同连接，极少乱序）。
+const LATE_DROP_GRACE: Duration = Duration::from_millis(150);
+
+fn drops() -> std::sync::MutexGuard<'static, HashMap<Uuid, DropEntry>> {
+    static DROPS: std::sync::OnceLock<Mutex<HashMap<Uuid, DropEntry>>> = std::sync::OnceLock::new();
+    DROPS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// 收到 DragDrop：先把这批文件 id 登记为「解析中」。
+pub fn begin_drop(ids: &[Uuid]) {
+    let mut map = drops();
+    map.retain(|_, entry| entry.at.elapsed() < DROP_TTL);
+    for id in ids {
+        map.insert(
+            *id,
+            DropEntry {
+                state: DropState::Resolving,
+                at: Instant::now(),
+            },
+        );
+    }
+}
+
+/// 落点解析完成。
+pub fn finish_drop(ids: &[Uuid], folder: Option<PathBuf>) {
+    let mut map = drops();
+    for id in ids {
+        if let Some(entry) = map.get_mut(id) {
+            entry.state = DropState::Ready(folder.clone());
+        }
+    }
+}
+
+/// 这个文件是否属于一次拖放：是则等到落点解析完成，返回落点目录（`None` 为默认目录）。
+async fn drop_target(id: Uuid) -> Option<Option<PathBuf>> {
+    let deadline = Instant::now() + DROP_RESOLVE_TIMEOUT;
+    loop {
+        // 先取出状态再匹配：锁不能跨 await 持有。
+        let state = drops().get(&id).map(|entry| entry.state.clone());
+        match state {
+            None => return None,
+            Some(DropState::Ready(folder)) => {
+                drops().remove(&id);
+                return Some(folder);
+            }
+            Some(DropState::Resolving) if Instant::now() >= deadline => {
+                drops().remove(&id);
+                return Some(None);
+            }
+            Some(DropState::Resolving) => tokio::time::sleep(Duration::from_millis(20)).await,
+        }
+    }
+}
+
+/// 收到 FileOffer 时：属于拖放则返回落点（等解析完成）。
+pub async fn drop_target_for(offer: &FileOffer) -> Option<Option<PathBuf>> {
+    drop_target(offer.id).await
+}
+
+/// 文件刚收完（`started` 为收到 offer 的时刻）而当时尚未见到 DragDrop：补等片刻，
+/// 若确属拖放则返回落点。仅极小文件可能先于 DragDrop 收完，大文件不会补等。
+pub async fn late_drop_target(id: Uuid, started: Instant) -> Option<Option<PathBuf>> {
+    let remaining = LATE_DROP_GRACE.saturating_sub(started.elapsed());
+    let deadline = Instant::now() + remaining;
+    loop {
+        let known = drops().contains_key(&id);
+        if known {
+            return drop_target(id).await;
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// 把已落地的文件挪到拖放落点（同名自动编号；跨磁盘时复制后删除原文件）。
+pub async fn relocate(path: &Path, folder: &Path) -> std::io::Result<PathBuf> {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".into());
+    let target = unique_in(folder, &name).await;
+    match tokio::fs::rename(path, &target).await {
+        Ok(()) => Ok(target),
+        Err(_) => {
+            tokio::fs::copy(path, &target).await?;
+            tokio::fs::remove_file(path).await?;
+            Ok(target)
+        }
+    }
+}
+
+async fn unique_in(folder: &Path, name: &str) -> PathBuf {
+    let candidate = folder.join(name);
+    if tokio::fs::symlink_metadata(&candidate).await.is_err() {
+        return candidate;
+    }
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() => (stem.to_string(), format!(".{ext}")),
+        _ => (name.to_string(), String::new()),
+    };
+    for n in 2..10_000 {
+        let candidate = folder.join(format!("{stem} ({n}){ext}"));
+        if tokio::fs::symlink_metadata(&candidate).await.is_err() {
+            return candidate;
+        }
+    }
+    folder.join(format!("{stem} ({}){ext}", Uuid::new_v4()))
+}
+
 /// 起后台任务把若干文件发往对端（每文件一条独立流，与键鼠/剪贴板流隔离）。
 /// 登记到传输中心：显示进度、支持取消；单文件 >1 GiB 先等用户确认（FR-504）。
 /// 正在跨屏操作时限速（[`crate::input_activity`]），停手后恢复满速。
 pub fn spawn_send(link: &Arc<FileLink>, paths: Vec<PathBuf>) {
-    for path in paths {
+    spawn_send_with_ids(
+        link,
+        paths.into_iter().map(|p| (p, Uuid::new_v4())).collect(),
+    );
+}
+
+/// 同 [`spawn_send`]，文件 id 由调用方指定（跨屏拖放已在 DragDrop 里告知对端）。
+pub fn spawn_send_with_ids(link: &Arc<FileLink>, files: Vec<(PathBuf, Uuid)>) {
+    for (path, id) in files {
         let link = Arc::clone(link);
         tokio::spawn(async move {
             let metadata = tokio::fs::metadata(&path).await;
@@ -184,9 +327,10 @@ pub fn spawn_send(link: &Arc<FileLink>, paths: Vec<PathBuf>) {
 
             let cancel = h.cancel_flag();
             let conn = link.conn().await;
-            let sent = transfer::send_file_paced(
+            let sent = transfer::send_file_as(
                 &conn,
                 &path,
+                id,
                 cancel,
                 |p| h.update(p.transferred),
                 crate::input_activity::file_rate_limit,

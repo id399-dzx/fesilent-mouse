@@ -102,6 +102,18 @@ pub async fn send_file_paced(
     conn: &Conn,
     path: &Path,
     cancel: Arc<AtomicBool>,
+    on_progress: impl FnMut(Progress),
+    limit: impl Fn() -> Option<u64>,
+) -> std::result::Result<(), TransferError> {
+    send_file_as(conn, path, Uuid::new_v4(), cancel, on_progress, limit).await
+}
+
+/// 同 [`send_file_paced`]，使用调用方指定的文件 id（跨屏拖放先在 DragDrop 里告知对端）。
+pub async fn send_file_as(
+    conn: &Conn,
+    path: &Path,
+    id: Uuid,
+    cancel: Arc<AtomicBool>,
     mut on_progress: impl FnMut(Progress),
     limit: impl Fn() -> Option<u64>,
 ) -> std::result::Result<(), TransferError> {
@@ -129,7 +141,6 @@ pub async fn send_file_paced(
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "file".to_string());
-    let id = Uuid::new_v4();
 
     let mut stream = tokio::select! {
         biased;

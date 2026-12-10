@@ -89,6 +89,13 @@ fn 全消息样本_roundtrip_且编号锁定() {
             0x0D,
         ),
         (
+            DragDrop {
+                files: vec![Uuid::new_v4(), Uuid::new_v4()],
+            }
+            .into(),
+            0x0E,
+        ),
+        (
             KeyEvent {
                 hid: 0x04,
                 down: true,
@@ -157,8 +164,8 @@ fn 全消息样本_roundtrip_且编号锁定() {
     ];
     assert_eq!(
         samples.len(),
-        23,
-        "SPEC §3 共 23 种消息（含 v3 DeviceInfo、v4 DeviceName），缺一不可"
+        24,
+        "SPEC §3 共 24 种消息（含 v3 DeviceInfo、v4 DeviceName、v6 DragDrop），缺一不可"
     );
     for (msg, expect_code) in samples {
         assert_eq!(msg.msg_type(), expect_code, "{msg:?} 编号与 SPEC §3 不符");

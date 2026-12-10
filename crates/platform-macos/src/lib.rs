@@ -19,6 +19,9 @@ pub mod capture;
 pub mod clipboard;
 
 #[cfg(target_os = "macos")]
+pub mod drag;
+
+#[cfg(target_os = "macos")]
 pub mod inject;
 
 #[cfg(target_os = "macos")]
@@ -45,8 +48,8 @@ pub mod window;
 #[cfg(target_os = "macos")]
 mod imp {
     use ms_platform::{
-        Autostart, ClipboardAccess, InputCapture, InputInject, Platform, Result, ScreenInfo,
-        SecureStore,
+        Autostart, ClipboardAccess, DragBridge, InputCapture, InputInject, Platform, Result,
+        ScreenInfo, SecureStore,
     };
 
     use crate::autostart::MacAutostart;
@@ -92,6 +95,9 @@ mod imp {
         }
         fn secure_store(&self) -> Result<Box<dyn SecureStore>> {
             Ok(Box::new(MacSecureStore::new()))
+        }
+        fn drag(&self) -> Box<dyn DragBridge> {
+            Box::new(crate::drag::MacDrag)
         }
         fn has_input_permission(&self) -> bool {
             crate::permission::is_trusted()

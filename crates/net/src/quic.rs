@@ -23,20 +23,22 @@ use crate::verify::{AnyClientCert, AnyServerCert};
 /// ALPN 协议标识。v1：全部输入走可靠流（旧版本仅支持此项）；v2：线路格式与消息
 /// 编号完全相同，另约定鼠标移动可走不可靠数据报（SPEC §3）；v3：在 v2 基础上握手后
 /// 互发 DeviceInfo（0x0C）；v4：在 v3 基础上同步设备名称（DeviceName 0x0D）；v5：线路
-/// 格式不变，另声明本端监听 [`ALPN_FILES`] 文件专用连接。两端按 TLS ALPN 协商到共同
+/// 格式不变，另声明本端监听 [`ALPN_FILES`] 文件专用连接；v6：在 v5 基础上支持跨屏拖放
+/// 落点消息（DragDrop 0x0E）。两端按 TLS ALPN 协商到共同
 /// 最高版本，新消息只发给支持它的对端。
 const ALPN_V1: &[u8] = b"mouseshare/1";
 const ALPN_V2: &[u8] = b"mouseshare/2";
 const ALPN_V3: &[u8] = b"mouseshare/3";
 const ALPN_V4: &[u8] = b"mouseshare/4";
 const ALPN_V5: &[u8] = b"mouseshare/5";
+const ALPN_V6: &[u8] = b"mouseshare/6";
 /// 文件专用连接：发送方从低优先级（DSCP CS1）socket 拨向对端监听端口，只承载文件
 /// 流（FileOffer/FileChunk/FileDone，线路格式同主连接），拥塞窗口与键鼠主连接分开。
 const ALPN_FILES: &[u8] = b"mouseshare-files/1";
 /// 数据报发送缓冲（字节）：约百余帧移动，覆盖 1kHz 鼠标约 0.1 秒。
 const MOTION_DATAGRAM_SEND_BUFFER: usize = 4 * 1024;
 /// 本版本支持的 ALPN，优先级从高到低。
-const SUPPORTED_ALPN: &[&[u8]] = &[ALPN_V5, ALPN_V4, ALPN_V3, ALPN_V2, ALPN_V1];
+const SUPPORTED_ALPN: &[&[u8]] = &[ALPN_V6, ALPN_V5, ALPN_V4, ALPN_V3, ALPN_V2, ALPN_V1];
 /// 监听端额外接受的 ALPN：v5 端点接受文件专用连接。
 const SERVER_EXTRA_ALPN: &[&[u8]] = &[ALPN_FILES];
 /// 文件连接的流发送窗口：限速时排队的数据不超过约 0.5 秒，避免缓冲掩盖限速。
@@ -164,7 +166,7 @@ impl Endpoint {
         let socket = DscpUdpSocket::bind(bind, DSCP_EF)?;
         // 只有支持 v5 的端点才接受文件专用连接，旧版模拟端点保持旧的 ALPN 集合。
         let mut server_alpn = alpn.to_vec();
-        if alpn.contains(&ALPN_V5) {
+        if alpn.contains(&ALPN_V5) || alpn.contains(&ALPN_V6) {
             server_alpn.extend_from_slice(SERVER_EXTRA_ALPN);
         }
         let mut ep = QuinnEndpoint::new_with_abstract_socket(
@@ -289,7 +291,7 @@ impl Conn {
         self.conn.remote_address()
     }
 
-    /// 协商到的协议版本（1–4）；未协商 ALPN 视为 1。
+    /// 协商到的协议版本（1–6）；未协商 ALPN 视为 1。
     pub fn protocol_version(&self) -> u8 {
         let protocol = self
             .conn
@@ -297,6 +299,7 @@ impl Conn {
             .and_then(|data| data.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
             .and_then(|data| data.protocol);
         match protocol.as_deref() {
+            Some(p) if p == ALPN_V6 => 6,
             Some(p) if p == ALPN_V5 => 5,
             Some(p) if p == ALPN_V4 => 4,
             Some(p) if p == ALPN_V3 => 3,
@@ -323,6 +326,11 @@ impl Conn {
     /// 对端是否接受文件专用连接（v5+）。
     pub fn file_link(&self) -> bool {
         self.protocol_version() >= 5
+    }
+
+    /// 对端是否理解跨屏拖放落点（v6+）。
+    pub fn drag_drop(&self) -> bool {
+        self.protocol_version() >= 6
     }
 
     /// 本连接是否为文件专用连接（对端经 [`FilesEndpoint`] 拨入）。

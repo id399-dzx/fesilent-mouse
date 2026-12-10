@@ -200,8 +200,9 @@ async fn 协商到两端共同最高版本() {
     let server = Endpoint::new(loopback(), &Identity::generate().unwrap()).unwrap();
     let client = Endpoint::new(loopback(), &Identity::generate().unwrap()).unwrap();
     let (client_conn, server_conn) = pair_with(server, client).await;
-    assert_eq!(client_conn.protocol_version(), 5);
-    assert_eq!(server_conn.protocol_version(), 5);
+    assert_eq!(client_conn.protocol_version(), 6);
+    assert_eq!(server_conn.protocol_version(), 6);
+    assert!(client_conn.drag_drop() && server_conn.drag_drop());
     assert!(client_conn.device_info() && client_conn.motion_datagrams() && client_conn.name_sync());
     assert!(client_conn.file_link() && server_conn.file_link());
     assert!(!client_conn.is_file_link() && !server_conn.is_file_link());
@@ -211,7 +212,7 @@ async fn 协商到两端共同最高版本() {
     let (client_conn, server_conn) = pair_with(v4, v5).await;
     for conn in [&client_conn, &server_conn] {
         assert_eq!(conn.protocol_version(), 4);
-        assert!(conn.name_sync() && !conn.file_link());
+        assert!(conn.name_sync() && !conn.file_link() && !conn.drag_drop());
     }
     // v3 版本 ↔ 新版：v3，有机型、无名称同步
     let v3 = Endpoint::new_legacy_v3(loopback(), &Identity::generate().unwrap()).unwrap();
