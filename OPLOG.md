@@ -259,3 +259,4 @@
 | 2026-12-10 | F-1052 本机安装 | 鼠标稳定停在本机 10 秒后替换（备份 dist/install-backups/2026-12-10-before-F-1052）；trusted=true、已自动重连（protocol=4）；cert/key/trust 不变 | 安装完成 | 本次提交 |
 | 2026-12-10 | F-1053 文件流量与键鼠分流 | 用户问大文件拖拽会不会卡：发送端 QUIC 内键鼠已优先（数据报先于流帧、输入流优先级 1000），剩余风险是同一拥塞窗口 + 全部 EF 标记导致 Wi-Fi/路由器排队。新增 ALPN v5 与 mouseshare-files/1 文件专用连接（CS1 socket，Windows qWAVE 背景类），对端只认会话指纹；键鼠 400ms 内活跃时文件限速 8 MiB/s、分块 256 KiB；旧对端回退主连接 | 通过（真机待测） | 本次提交 |
 | 2026-12-10 | T-508 拖放一期（mac→Windows） | 源端读 NSPasteboardNameDrag 的 changeCount/文件（按下左键记、穿越时比较），注入 Esc 取消本机拖放；ALPN v6 DragDrop 0x0E 紧跟左键抬起发出，文件按同一 id 走 F-1053 专用连接；Windows 端登记→阻塞线程 COM 解析资源管理器当前目录/桌面→文件直写落点、不写剪贴板，DragDrop 晚到时小文件补等 150ms 后挪到落点。uuid 由 dev 依赖改为正式依赖（workspace 基线内） | 通过（真机待测） | 本次提交 |
+| 2026-12-10 | F-1053/T-508 本机安装 | 鼠标稳定停在本机 10 秒后替换（备份 dist/install-backups/2026-12-10-before-T-508）；trusted=true、已自动重连；对端仍为旧版（protocol=4），文件专用连接与拖放需 Windows 更新后真机验证；cert/key/trust 不变 | 安装完成 | 本次提交 |
