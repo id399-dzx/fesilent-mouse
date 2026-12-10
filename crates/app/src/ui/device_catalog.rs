@@ -189,6 +189,17 @@ impl App {
         });
     }
 
+    /// 当前是否正与这条记录对应的设备会话。
+    fn connected_to(&self, record: &DeviceRecord) -> bool {
+        self.handle.status.connected()
+            && self
+                .handle
+                .status
+                .peer_fingerprint()
+                .zip(record.id().ok())
+                .is_some_and(|(fp, id)| ms_core::topology::DeviceId::from_fingerprint(fp) == id)
+    }
+
     /// 「我的设备」顶部的本机行：本机名字（可重命名）与机型、系统、电脑名等详情。
     fn draw_local_device_row(&mut self, ui: &mut egui::Ui, cfg: &mut Config, dirty: &mut bool) {
         let model = crate::device_model::local();
@@ -273,9 +284,16 @@ impl App {
                             if next != cfg.device_name {
                                 cfg.device_name = next;
                                 *dirty = true;
+                                let name = cfg.local_display_name();
+                                // 已连接时把新名字告诉对方，对方的设备列表随之更新。
+                                if self.handle.status.connected() {
+                                    self.handle.status.queue_name(ms_proto::DeviceName {
+                                        name: crate::devices::sanitize_device_name(&name),
+                                        yours: false,
+                                    });
+                                }
                                 self.connection_notice = Some(format!(
-                                    "本机名称已改为「{}」；附近设备在下次启用互控时看到新名字。",
-                                    cfg.local_display_name()
+                                    "本机名称已改为「{name}」，已连接的设备会同步看到新名字。"
                                 ));
                             }
                             ui.ctx()
@@ -418,20 +436,24 @@ impl App {
                 response.surrender_focus();
             } else if response.lost_focus() {
                 ui.ctx().data_mut(|data| data.remove::<String>(name_id));
-                let trimmed = name.trim();
+                let trimmed = crate::devices::sanitize_device_name(&name);
                 if trimmed.is_empty() {
                     self.form_error = Some("设备名称不能为空，已恢复原名称。".into());
-                } else if trimmed != record.name
-                    && let Some(saved) = cfg
-                        .devices
-                        .records
-                        .iter_mut()
-                        .find(|saved| saved.fingerprint == record.fingerprint)
-                {
-                    saved.name = trimmed.to_owned();
+                } else if cfg.devices.rename(&record.fingerprint, &trimmed) {
                     self.form_error = None;
-                    self.connection_notice = Some(format!("已重命名为「{trimmed}」"));
                     *dirty = true;
+                    // 名字跟着设备走：已连接就立刻推给对方；未连接则记为待同步，下次连上推送。
+                    if self.connected_to(record) {
+                        self.handle.status.queue_name(ms_proto::DeviceName {
+                            name: trimmed.clone(),
+                            yours: true,
+                        });
+                        self.connection_notice =
+                            Some(format!("已重命名为「{trimmed}」，正在同步给对方。"));
+                    } else {
+                        self.connection_notice =
+                            Some(format!("已重命名为「{trimmed}」，下次连接时同步给对方。"));
+                    }
                 }
             }
         });

@@ -1116,6 +1116,7 @@ impl App {
                 }
             }
         }
+        self.apply_name_sync();
         if !self.window_visible || self.window_occluded {
             // 窗口隐藏或被完全遮挡：只同步托盘菜单与后台操作结果，不跑布局、不拷贝帧缓冲。
             self.set_toggle_text(self.handle.is_running());
@@ -1218,6 +1219,40 @@ impl App {
 }
 
 impl App {
+    /// 应用守护线程收到的名称同步：对方报来的自己的名字、对方给本机起的新名字。
+    /// 窗口隐藏时也在后台轮询里执行，直接保存设置。
+    fn apply_name_sync(&mut self) {
+        let peer = self.handle.status.take_peer_reported_name();
+        let local = self.handle.status.take_local_rename();
+        if peer.is_none() && local.is_none() {
+            return;
+        }
+        let mut cfg = self
+            .config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let mut changed = false;
+        if let Some((fingerprint, name)) = peer {
+            changed |= cfg.devices.apply_peer_name(fingerprint, &name);
+        }
+        if let Some(name) = local {
+            if cfg.device_name.as_deref() != Some(name.as_str()) {
+                cfg.device_name = Some(name.clone());
+                changed = true;
+                self.connection_notice = Some(format!("对方把本机改名为「{name}」。"));
+            }
+            // 采用后以新名字回报，对方据此确认同步完成。
+            self.handle.status.queue_name(ms_proto::DeviceName {
+                name: cfg.local_display_name(),
+                yours: false,
+            });
+        }
+        if changed {
+            self.store_config(&cfg);
+        }
+    }
+
     fn play_crossing(&mut self, event_loop: &ActiveEventLoop, x: f64, y: f64) {
         let enabled = self
             .config

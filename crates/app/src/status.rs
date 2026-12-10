@@ -67,6 +67,12 @@ pub struct ConnStatus {
     pair_target: Mutex<Option<String>>,
     /// 光标穿过屏幕边界（入屏/交还）时的回调，界面据此播放穿越提示。
     crossing_listener: Mutex<Option<CrossingListener>>,
+    /// 名称同步：界面 → 守护（待发给对端）。
+    name_outbox: Mutex<Vec<ms_proto::DeviceName>>,
+    /// 名称同步：守护 → 界面（对端报来的自己的名字）。
+    peer_reported_name: Mutex<Option<([u8; 32], String)>>,
+    /// 名称同步：守护 → 界面（对端给本机起的新名字）。
+    local_rename_request: Mutex<Option<String>>,
 }
 
 /// 穿越回调：参数为本机落点（平台全局坐标：macOS 点、Windows 物理像素）。
@@ -102,6 +108,9 @@ impl ConnStatus {
             nearby: Mutex::new(std::collections::BTreeMap::new()),
             pair_target: Mutex::new(None),
             crossing_listener: Mutex::new(None),
+            name_outbox: Mutex::new(Vec::new()),
+            peer_reported_name: Mutex::new(None),
+            local_rename_request: Mutex::new(None),
         }
     }
 
@@ -248,6 +257,45 @@ impl ConnStatus {
         if !allowed {
             self.set_pair_target(None);
         }
+    }
+
+    pub fn queue_name(&self, message: ms_proto::DeviceName) {
+        let mut outbox = self.name_outbox.lock().unwrap_or_else(|e| e.into_inner());
+        // 同类消息只留最新一条。
+        outbox.retain(|m| m.yours != message.yours);
+        outbox.push(message);
+    }
+
+    pub fn take_name_outbox(&self) -> Vec<ms_proto::DeviceName> {
+        std::mem::take(&mut *self.name_outbox.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    pub fn report_peer_name(&self, fingerprint: [u8; 32], name: String) {
+        *self
+            .peer_reported_name
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some((fingerprint, name));
+    }
+
+    pub fn take_peer_reported_name(&self) -> Option<([u8; 32], String)> {
+        self.peer_reported_name
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
+
+    pub fn request_local_rename(&self, name: String) {
+        *self
+            .local_rename_request
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(name);
+    }
+
+    pub fn take_local_rename(&self) -> Option<String> {
+        self.local_rename_request
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
     }
 
     pub fn set_crossing_listener(&self, listener: Option<CrossingListener>) {

@@ -200,9 +200,17 @@ async fn 协商到两端共同最高版本() {
     let server = Endpoint::new(loopback(), &Identity::generate().unwrap()).unwrap();
     let client = Endpoint::new(loopback(), &Identity::generate().unwrap()).unwrap();
     let (client_conn, server_conn) = pair_with(server, client).await;
-    assert_eq!(client_conn.protocol_version(), 3);
-    assert_eq!(server_conn.protocol_version(), 3);
-    assert!(client_conn.device_info() && client_conn.motion_datagrams());
+    assert_eq!(client_conn.protocol_version(), 4);
+    assert_eq!(server_conn.protocol_version(), 4);
+    assert!(client_conn.device_info() && client_conn.motion_datagrams() && client_conn.name_sync());
+    // v3 版本 ↔ 新版：v3，有机型、无名称同步
+    let v3 = Endpoint::new_legacy_v3(loopback(), &Identity::generate().unwrap()).unwrap();
+    let v4 = Endpoint::new(loopback(), &Identity::generate().unwrap()).unwrap();
+    let (client_conn, server_conn) = pair_with(v3, v4).await;
+    for conn in [&client_conn, &server_conn] {
+        assert_eq!(conn.protocol_version(), 3);
+        assert!(conn.device_info() && !conn.name_sync());
+    }
     // v2 版本 ↔ 新版：v2，保留数据报、不发机型
     for v2_is_server in [true, false] {
         let v2 = Endpoint::new_legacy_v2(loopback(), &Identity::generate().unwrap()).unwrap();

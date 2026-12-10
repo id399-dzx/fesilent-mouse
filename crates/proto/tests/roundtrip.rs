@@ -81,6 +81,14 @@ fn 全消息样本_roundtrip_且编号锁定() {
             0x0C,
         ),
         (
+            DeviceName {
+                name: "书房 Mac".into(),
+                yours: true,
+            }
+            .into(),
+            0x0D,
+        ),
+        (
             KeyEvent {
                 hid: 0x04,
                 down: true,
@@ -149,8 +157,8 @@ fn 全消息样本_roundtrip_且编号锁定() {
     ];
     assert_eq!(
         samples.len(),
-        22,
-        "SPEC §3 共 22 种消息（含 v3 的 DeviceInfo），缺一不可"
+        23,
+        "SPEC §3 共 23 种消息（含 v3 DeviceInfo、v4 DeviceName），缺一不可"
     );
     for (msg, expect_code) in samples {
         assert_eq!(msg.msg_type(), expect_code, "{msg:?} 编号与 SPEC §3 不符");

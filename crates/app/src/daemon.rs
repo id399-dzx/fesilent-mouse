@@ -515,6 +515,13 @@ async fn run_async(
         }
         conn.close(); // 捕获启动前的错误也必须终止旧接收连接。
         if let Some(service) = nearby.as_mut() {
+            // 会话期间本机可能被改名：回到发现状态时以新名字广播。
+            service.set_name(
+                config
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .local_display_name(),
+            );
             service.set_busy(false);
         }
         // 网络会话结束后旧传输不应跟随下一次连接继续等待确认。
@@ -1267,6 +1274,42 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
         };
         sent?;
     }
+    // v4：报上本机名字；本机离线时给对方改过名的，先把新名字推过去。
+    // 连接时发的就是最新状态，之前排队未发的作废。
+    let _ = status.take_name_outbox();
+    if conn.name_sync() {
+        let (own_name, pending_rename) = {
+            let cfg = config.lock().unwrap_or_else(|e| e.into_inner());
+            let pending = conn.peer_fingerprint().and_then(|fp| {
+                let id = ms_core::topology::DeviceId::from_fingerprint(fp);
+                cfg.devices
+                    .records
+                    .iter()
+                    .find(|r| r.id() == Ok(id) && r.name_pending)
+                    .map(|r| r.name.clone())
+            });
+            (cfg.local_display_name(), pending)
+        };
+        let mut messages = vec![ms_proto::DeviceName {
+            name: crate::devices::sanitize_device_name(&own_name),
+            yours: false,
+        }];
+        if let Some(name) = pending_rename {
+            messages.push(ms_proto::DeviceName {
+                name: crate::devices::sanitize_device_name(&name),
+                yours: true,
+            });
+        }
+        for message in messages {
+            let message = Msg::from(message);
+            let Some(sent) =
+                handshake_step(send_bounded(&mut send_stream, &message), running).await?
+            else {
+                return Ok(());
+            };
+            sent?;
+        }
+    }
 
     let peer_fallback = Rect {
         x: 0.0,
@@ -1530,6 +1573,12 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
                 }
                 seq = seq.wrapping_add(1);
                 sender.send(&Msg::from(Ping { seq, t0: 0 }), &mut input_stats).await?;
+                // 界面排队的名称同步（本机改名 / 给对方改名），随心跳发出。
+                if conn.name_sync() {
+                    for message in status.take_name_outbox() {
+                        sender.send(&Msg::from(message), &mut input_stats).await?;
+                    }
+                }
                 screen_tick += 1;
                 if screen_tick.is_multiple_of(5) { input_stats.report(); }
                 status.set_rtt_ms(conn.rtt_ms());
@@ -1624,6 +1673,17 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
                         break;
                     }
                     Ok(Some(Msg::ScreenInfo(_))) => return Err("对端屏幕发生变化，正在重连。".into()),
+                    Ok(Some(Msg::DeviceName(message))) => {
+                        let name = crate::devices::sanitize_device_name(&message.name);
+                        if !name.is_empty() {
+                            tracing::info!(target: "mouseshare::app", %name, yours = message.yours, "名称同步");
+                            if message.yours {
+                                status.request_local_rename(name);
+                            } else if let Some(fp) = conn.peer_fingerprint() {
+                                status.report_peer_name(fp, name);
+                            }
+                        }
+                    }
                     Ok(Some(Msg::DeviceInfo(info))) => {
                         let model = crate::device_model::DeviceModel::from_wire(&info);
                         tracing::info!(target: "mouseshare::app", name = %model.name, form = ?model.form, "对端机型");

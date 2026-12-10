@@ -585,7 +585,7 @@ async fn 会话_新版对端移动走数据报_点击落点正确且迟到旧帧
 #[tokio::test]
 async fn 会话_v3对端互发机型_本端记录对端机型() {
     let session = Session::start_with(true).await;
-    assert_eq!(session.own.protocol_version(), 3);
+    assert!(session.own.protocol_version() >= 3, "新版之间至少协商到 v3");
     assert!(session.own.device_info() && session.peer.device_info());
     until(|| {
         session.peer_received.lock().unwrap().contains(
@@ -637,6 +637,85 @@ async fn 会话_v1对端不会收到机型消息() {
     })
     .msg_type();
     assert!(!session.peer_received.lock().unwrap().contains(&device_info));
+    let device_name = Msg::from(ms_proto::DeviceName {
+        name: String::new(),
+        yours: false,
+    })
+    .msg_type();
+    assert!(!session.peer_received.lock().unwrap().contains(&device_name));
+    session.running.store(false, Ordering::Release);
+    session.finish(None).await;
+}
+
+#[tokio::test]
+async fn 会话_v4对端互通名称_连接时报名_收到改名交给界面_排队的改名随心跳发出() {
+    let session = Session::start_with(true).await;
+    assert!(session.own.name_sync() && session.peer.name_sync());
+    let name_code = Msg::from(ms_proto::DeviceName {
+        name: String::new(),
+        yours: false,
+    })
+    .msg_type();
+    let count_names = || {
+        session
+            .peer_received
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|code| **code == name_code)
+            .count()
+    };
+    // 连接时报上本机名字。
+    until(|| count_names() >= 1).await;
+    let peer_fp = session.own.peer_fingerprint().expect("双向证书");
+    // 对方报来自己的名字（含控制字符与超长部分会被清洗）。
+    session
+        .commands
+        .send(Msg::DeviceName(ms_proto::DeviceName {
+            name: format!("游戏本\u{7}{}", "x".repeat(80)),
+            yours: false,
+        }))
+        .unwrap();
+    // 对方给本机改名。
+    session
+        .commands
+        .send(Msg::DeviceName(ms_proto::DeviceName {
+            name: "书房 Mac".into(),
+            yours: true,
+        }))
+        .unwrap();
+    let mut reported = None;
+    let mut renamed = None;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while reported.is_none() || renamed.is_none() {
+            if let Some(value) = session.status.take_peer_reported_name() {
+                reported = Some(value);
+            }
+            if let Some(value) = session.status.take_local_rename() {
+                renamed = Some(value);
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("名称同步应在 3 秒内送达界面");
+    let (fp, name) = reported.unwrap();
+    assert_eq!(fp, peer_fp);
+    assert!(name.starts_with("游戏本x"));
+    assert_eq!(name.chars().count(), crate::devices::DEVICE_NAME_MAX);
+    assert_eq!(renamed.as_deref(), Some("书房 Mac"));
+    // 界面排队的改名随下一次心跳发出。
+    session.status.queue_name(ms_proto::DeviceName {
+        name: "客厅电脑".into(),
+        yours: true,
+    });
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while count_names() < 2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("排队的改名应随心跳发出");
     session.running.store(false, Ordering::Release);
     session.finish(None).await;
 }

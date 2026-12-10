@@ -46,6 +46,25 @@ pub struct DeviceRecord {
     pub address: Option<String>,
     /// 未摆放设备仍可保存；一台本机最多放置四个直接相邻设备。
     pub placement: Option<DevicePlacement>,
+    /// 本机给这台设备改了名、还没同步给它（离线改名）：下次连上先推过去，
+    /// 在它回报新名字之前不让它报来的旧名字覆盖。
+    pub name_pending: bool,
+}
+
+/// 设备名称上限（字符）。
+pub const DEVICE_NAME_MAX: usize = 40;
+
+/// 清洗名称：去控制字符、去首尾空白、截断到 [`DEVICE_NAME_MAX`]。
+pub fn sanitize_device_name(name: &str) -> String {
+    name.chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(DEVICE_NAME_MAX)
+        .collect::<String>()
+        .trim()
+        .to_owned()
 }
 
 impl DeviceRecord {
@@ -151,8 +170,51 @@ impl DeviceCatalog {
                 side: legacy_side,
                 offset_px: 0.0,
             }),
+            name_pending: false,
         });
         Ok(())
+    }
+
+    /// 本机给设备改名：记为待同步，连上后推送给对方。返回是否有变化。
+    pub fn rename(&mut self, fingerprint: &str, name: &str) -> bool {
+        let Ok(id) = fingerprint.parse::<DeviceId>() else {
+            return false;
+        };
+        let Some(record) = self.records.iter_mut().find(|r| r.id() == Ok(id)) else {
+            return false;
+        };
+        let name = name.trim();
+        if name.is_empty() || record.name == name {
+            return false;
+        }
+        record.name = name.to_owned();
+        record.name_pending = true;
+        true
+    }
+
+    /// 对方报来自己的名字。待同步时只认与本机所改一致的回报（视为同步完成），
+    /// 其余情况以对方为准。返回是否有变化。
+    pub fn apply_peer_name(&mut self, fingerprint: [u8; 32], name: &str) -> bool {
+        let id = DeviceId::from_fingerprint(fingerprint);
+        let Some(record) = self.records.iter_mut().find(|r| r.id() == Ok(id)) else {
+            return false;
+        };
+        let name = name.trim();
+        if name.is_empty() {
+            return false;
+        }
+        if record.name_pending {
+            if record.name == name {
+                record.name_pending = false;
+                return true;
+            }
+            return false;
+        }
+        if record.name == name {
+            return false;
+        }
+        record.name = name.to_owned();
+        true
     }
 
     /// 只选择目标；调用方须安全停止旧会话，再使用其地址/方位建立新会话。
@@ -252,6 +314,34 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+
+    #[test]
+    fn 名称同步_离线改名待推送且不被旧名覆盖() {
+        let mut catalog = DeviceCatalog::default();
+        catalog
+            .upsert_authenticated([7; 32], "DESKTOP-1A2B", None, Edge::Right)
+            .unwrap();
+        let fp = DeviceId::from_fingerprint([7; 32]).to_string();
+        // 对方连接时报来自己的名字：未改过名，以对方为准。
+        assert!(catalog.apply_peer_name([7; 32], "游戏本"));
+        assert_eq!(catalog.record(&fp).unwrap().name, "游戏本");
+        // 本机改名：待同步。
+        assert!(catalog.rename(&fp, "书房电脑"));
+        assert!(catalog.record(&fp).unwrap().name_pending);
+        // 对方先报来旧名字：不覆盖。
+        assert!(!catalog.apply_peer_name([7; 32], "游戏本"));
+        assert_eq!(catalog.record(&fp).unwrap().name, "书房电脑");
+        // 对方采用新名字后回报：同步完成。
+        assert!(catalog.apply_peer_name([7; 32], "书房电脑"));
+        assert!(!catalog.record(&fp).unwrap().name_pending);
+        // 之后对方自己改名：跟随。
+        assert!(catalog.apply_peer_name([7; 32], "客厅电脑"));
+        assert_eq!(catalog.record(&fp).unwrap().name, "客厅电脑");
+        // 空名、未知设备忽略。
+        assert!(!catalog.apply_peer_name([7; 32], "  "));
+        assert!(!catalog.apply_peer_name([9; 32], "别的"));
+        assert!(!catalog.rename(&fp, "客厅电脑"));
+    }
 
     fn fp(value: u8) -> String {
         DeviceId::from_fingerprint([value; 32]).to_string()

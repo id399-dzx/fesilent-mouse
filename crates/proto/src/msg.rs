@@ -103,6 +103,15 @@ pub struct DeviceInfo {
     pub model: String,
 }
 
+/// 设备名称同步（ALPN v4 起）。`yours = false`：「我的名字是 name」，连接后及本机改名
+/// 时发送；`yours = true`：「我把你改名为 name」，接收端采用为自己的名字后再以
+/// `yours = false` 回报。name 由发送端截断到 40 字符。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceName {
+    pub name: String,
+    pub yours: bool,
+}
+
 // ── Stream 1 键鼠（可靠有序）──
 
 /// 键盘事件；冗余携带影子坐标，注入端先校正位置（TECH-REVIEW A-4）。

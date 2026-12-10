@@ -79,6 +79,20 @@ impl NearbyService {
         })
     }
 
+    /// 本机改名后更新广播中的电脑名（名字没变时不重新宣告）。
+    pub fn set_name(&mut self, name: String) {
+        let Some(ad) = self.advertisement.as_mut() else {
+            return;
+        };
+        if ad.name == name {
+            return;
+        }
+        ad.name = name;
+        if let Err(error) = self.discovery.advertise(ad) {
+            tracing::warn!(target: "mouseshare::app", %error, "更新局域网广播失败");
+        }
+    }
+
     /// 会话开始/结束时更新广播中的 busy，其他设备据此显示「使用中」并跳过自动连接。
     pub fn set_busy(&mut self, busy: bool) {
         let Some(ad) = self.advertisement.as_mut() else {
