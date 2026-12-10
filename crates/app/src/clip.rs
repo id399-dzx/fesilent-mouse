@@ -47,6 +47,7 @@ pub fn on_transition(
     prev: ControlState,
     now: ControlState,
     conn: &Conn,
+    files_link: &Arc<crate::xfer::FileLink>,
     clip: Option<&mut Box<dyn ClipboardAccess>>,
     state: &SharedClipState,
     file_transfer: bool,
@@ -78,7 +79,7 @@ pub fn on_transition(
             {
                 return; // 这批文件已发过
             }
-            crate::xfer::spawn_send(conn, files);
+            crate::xfer::spawn_send(files_link, files);
             return;
         }
     }
@@ -592,6 +593,7 @@ mod tests {
                     ControlState::Local,
                     ControlState::Remote,
                     &a,
+                    &Arc::new(crate::xfer::FileLink::main_only(a.clone())),
                     Some(clip),
                     st,
                     true,
@@ -728,6 +730,7 @@ mod tests {
                 ControlState::Local,
                 ControlState::Remote,
                 &a,
+                &Arc::new(crate::xfer::FileLink::main_only(a.clone())),
                 Some(&mut clip_a),
                 &shared_state(true),
                 true,
@@ -945,6 +948,7 @@ mod tests {
                 ControlState::Local,
                 ControlState::Remote,
                 &a,
+                &Arc::new(crate::xfer::FileLink::main_only(a.clone())),
                 Some(&mut clip_a),
                 &shared_state(true),
                 true,

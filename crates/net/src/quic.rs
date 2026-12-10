@@ -17,21 +17,30 @@ use rustls_pki_types::CertificateDer;
 use ms_proto::{HEADER_LEN, MAX_PAYLOAD, Msg, decode, encode};
 
 use crate::cert::{Identity, fingerprint_of};
-use crate::qos::{DSCP_EF, DscpUdpSocket};
+use crate::qos::{DSCP_CS1, DSCP_EF, DscpUdpSocket};
 use crate::verify::{AnyClientCert, AnyServerCert};
 
 /// ALPN 协议标识。v1：全部输入走可靠流（旧版本仅支持此项）；v2：线路格式与消息
 /// 编号完全相同，另约定鼠标移动可走不可靠数据报（SPEC §3）；v3：在 v2 基础上握手后
-/// 互发 DeviceInfo（0x0C）；v4：在 v3 基础上同步设备名称（DeviceName 0x0D）。两端按
-/// TLS ALPN 协商到共同最高版本，新消息只发给支持它的对端。
+/// 互发 DeviceInfo（0x0C）；v4：在 v3 基础上同步设备名称（DeviceName 0x0D）；v5：线路
+/// 格式不变，另声明本端监听 [`ALPN_FILES`] 文件专用连接。两端按 TLS ALPN 协商到共同
+/// 最高版本，新消息只发给支持它的对端。
 const ALPN_V1: &[u8] = b"mouseshare/1";
 const ALPN_V2: &[u8] = b"mouseshare/2";
 const ALPN_V3: &[u8] = b"mouseshare/3";
 const ALPN_V4: &[u8] = b"mouseshare/4";
+const ALPN_V5: &[u8] = b"mouseshare/5";
+/// 文件专用连接：发送方从低优先级（DSCP CS1）socket 拨向对端监听端口，只承载文件
+/// 流（FileOffer/FileChunk/FileDone，线路格式同主连接），拥塞窗口与键鼠主连接分开。
+const ALPN_FILES: &[u8] = b"mouseshare-files/1";
 /// 数据报发送缓冲（字节）：约百余帧移动，覆盖 1kHz 鼠标约 0.1 秒。
 const MOTION_DATAGRAM_SEND_BUFFER: usize = 4 * 1024;
 /// 本版本支持的 ALPN，优先级从高到低。
-const SUPPORTED_ALPN: &[&[u8]] = &[ALPN_V4, ALPN_V3, ALPN_V2, ALPN_V1];
+const SUPPORTED_ALPN: &[&[u8]] = &[ALPN_V5, ALPN_V4, ALPN_V3, ALPN_V2, ALPN_V1];
+/// 监听端额外接受的 ALPN：v5 端点接受文件专用连接。
+const SERVER_EXTRA_ALPN: &[&[u8]] = &[ALPN_FILES];
+/// 文件连接的流发送窗口：限速时排队的数据不超过约 0.5 秒，避免缓冲掩盖限速。
+const FILES_SEND_WINDOW: u64 = 4 * 1024 * 1024;
 /// QUIC idle timeout（SPEC §2：8s）。
 const IDLE_TIMEOUT: Duration = Duration::from_secs(8);
 /// QUIC keep-alive（小于 idle 的一半，维持连接迁移）。
@@ -106,6 +115,9 @@ fn client_config(identity: &Identity, alpn: &[&[u8]]) -> Result<ClientConfig> {
 }
 
 /// QUIC endpoint：同时充当服务端（监听被发现）与客户端（主动连接）。
+///
+/// `Clone` 廉价（共享同一 endpoint），供会话期间的后台任务接受文件专用连接。
+#[derive(Clone)]
 pub struct Endpoint {
     ep: QuinnEndpoint,
     /// 保留对底层 DSCP socket 的引用，供平台层（Windows qWAVE）取原始句柄。
@@ -122,6 +134,12 @@ impl Endpoint {
     /// macOS/Linux 上即时生效；Windows 的 DSCP 由 qWAVE 在连接后补（T-708）。
     pub fn new(bind: SocketAddr, identity: &Identity) -> Result<Self> {
         Self::with_alpn(bind, identity, SUPPORTED_ALPN)
+    }
+
+    /// 模拟只支持到 v4 的版本（无文件专用连接），仅供兼容性测试。
+    #[doc(hidden)]
+    pub fn new_legacy_v4(bind: SocketAddr, identity: &Identity) -> Result<Self> {
+        Self::with_alpn(bind, identity, &[ALPN_V4, ALPN_V3, ALPN_V2, ALPN_V1])
     }
 
     /// 模拟只支持 v1 的旧版本端点，仅供兼容性测试。
@@ -144,9 +162,14 @@ impl Endpoint {
 
     fn with_alpn(bind: SocketAddr, identity: &Identity, alpn: &[&[u8]]) -> Result<Self> {
         let socket = DscpUdpSocket::bind(bind, DSCP_EF)?;
+        // 只有支持 v5 的端点才接受文件专用连接，旧版模拟端点保持旧的 ALPN 集合。
+        let mut server_alpn = alpn.to_vec();
+        if alpn.contains(&ALPN_V5) {
+            server_alpn.extend_from_slice(SERVER_EXTRA_ALPN);
+        }
         let mut ep = QuinnEndpoint::new_with_abstract_socket(
             EndpointConfig::default(),
-            Some(server_config(identity, alpn)?),
+            Some(server_config(identity, &server_alpn)?),
             socket.clone(),
             Arc::new(TokioRuntime),
         )
@@ -192,6 +215,59 @@ impl Endpoint {
     }
 }
 
+/// 文件专用连接的发起端：单独的低优先级 UDP socket（DSCP CS1），只作客户端。
+///
+/// 键鼠与文件若共用一条连接，大文件会占满同一拥塞窗口，并以同样的 EF 标记挤进
+/// 路由器 / Wi-Fi 队列，鼠标包只能排在文件后面。文件改走这条连接后：拥塞窗口互不
+/// 影响；网络设备按 DSCP 让键鼠先行（macOS/Linux 立即生效，Windows 经 qWAVE 背景类）。
+pub struct FilesEndpoint {
+    ep: QuinnEndpoint,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    socket: Arc<DscpUdpSocket>,
+}
+
+impl FilesEndpoint {
+    pub fn new(bind: SocketAddr, identity: &Identity) -> Result<Self> {
+        let socket = DscpUdpSocket::bind(bind, DSCP_CS1)?;
+        let mut ep = QuinnEndpoint::new_with_abstract_socket(
+            EndpointConfig::default(),
+            None,
+            socket.clone(),
+            Arc::new(TokioRuntime),
+        )
+        .map_err(|e| NetError::Connect(e.to_string()))?;
+        let mut cc = client_config(identity, &[ALPN_FILES])?;
+        let mut tc = TransportConfig::default();
+        if let Ok(t) = IDLE_TIMEOUT.try_into() {
+            tc.max_idle_timeout(Some(t));
+        }
+        tc.keep_alive_interval(Some(KEEPALIVE));
+        tc.send_window(FILES_SEND_WINDOW);
+        tc.datagram_receive_buffer_size(None);
+        cc.transport_config(Arc::new(tc));
+        ep.set_default_client_config(cc);
+        Ok(Self { ep, socket })
+    }
+
+    /// 底层 UDP socket 的原始句柄（Windows：供 qWAVE 以背景类标记）。
+    #[cfg(windows)]
+    pub fn raw_socket(&self) -> std::os::windows::io::RawSocket {
+        self.socket.raw_socket()
+    }
+
+    /// 拨向对端主端点（`addr` 为主连接的对端地址）。
+    pub async fn connect(&self, addr: SocketAddr) -> Result<Conn> {
+        let connecting = self
+            .ep
+            .connect(addr, "mouseshare")
+            .map_err(|e| NetError::Connect(e.to_string()))?;
+        let conn = connecting
+            .await
+            .map_err(|e| NetError::Connect(e.to_string()))?;
+        Ok(Conn { conn })
+    }
+}
+
 /// 一条 QUIC 连接。
 ///
 /// `quinn::Connection` 是 `Arc` 句柄，`Clone` 廉价（只增引用计数，共享同一连接）。
@@ -221,6 +297,7 @@ impl Conn {
             .and_then(|data| data.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
             .and_then(|data| data.protocol);
         match protocol.as_deref() {
+            Some(p) if p == ALPN_V5 => 5,
             Some(p) if p == ALPN_V4 => 4,
             Some(p) if p == ALPN_V3 => 3,
             Some(p) if p == ALPN_V2 => 2,
@@ -241,6 +318,20 @@ impl Conn {
     /// 对端是否支持设备名称同步（v4+）。
     pub fn name_sync(&self) -> bool {
         self.protocol_version() >= 4
+    }
+
+    /// 对端是否接受文件专用连接（v5+）。
+    pub fn file_link(&self) -> bool {
+        self.protocol_version() >= 5
+    }
+
+    /// 本连接是否为文件专用连接（对端经 [`FilesEndpoint`] 拨入）。
+    pub fn is_file_link(&self) -> bool {
+        self.conn
+            .handshake_data()
+            .and_then(|data| data.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
+            .and_then(|data| data.protocol)
+            .is_some_and(|p| p == ALPN_FILES)
     }
 
     /// 当前平滑 RTT 估计（毫秒，饱和到 u32），用于连接质量显示（FR-606）。
@@ -316,6 +407,11 @@ impl Conn {
             .map_err(|e| NetError::Stream(e.to_string()))?;
         let (msg, _) = decode(&b)?;
         Ok(msg)
+    }
+
+    /// 连接是否已终止（关闭/超时/错误）。
+    pub fn is_closed(&self) -> bool {
+        self.conn.close_reason().is_some()
     }
 
     /// 等待连接终止（对端关闭/超时/错误）。重连循环用它检测断连。

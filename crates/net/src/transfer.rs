@@ -17,6 +17,9 @@ use crate::{Conn, NetError};
 
 /// 传输分块大小（SPEC §2：1 MiB）。
 pub const FILE_CHUNK: usize = 1024 * 1024;
+/// 限速期间的分块：小块让每次突发进入网络队列的数据更少，键鼠包排队更短。
+/// 接收端按偏移与声明大小校验，不依赖固定块长。
+pub const PACED_FILE_CHUNK: usize = 256 * 1024;
 
 /// 残留传输临时文件的最长保留时间。
 pub const STALE_PART_MAX_AGE: Duration = Duration::from_secs(8 * 60 * 60);
@@ -50,7 +53,57 @@ pub async fn send_file(
     conn: &Conn,
     path: &Path,
     cancel: Arc<AtomicBool>,
+    on_progress: impl FnMut(Progress),
+) -> std::result::Result<(), TransferError> {
+    send_file_paced(conn, path, cancel, on_progress, || None).await
+}
+
+/// 限速时间窗：每个窗口内按上限计费，窗口结束后重新开始，限速解除后立即恢复满速。
+const PACE_WINDOW: Duration = Duration::from_millis(250);
+
+/// 按字节/秒上限给发送节流。`limit()` 每块前取一次，`None` 表示不限速。
+struct Pacer {
+    started: tokio::time::Instant,
+    sent: u64,
+}
+
+impl Pacer {
+    fn new() -> Self {
+        Self {
+            started: tokio::time::Instant::now(),
+            sent: 0,
+        }
+    }
+
+    /// 计入一块后应等待多久才能发下一块（纯计算，可单测）。
+    fn delay_after(
+        &mut self,
+        bytes: u64,
+        limit: Option<u64>,
+        now: tokio::time::Instant,
+    ) -> Duration {
+        let Some(rate) = limit.filter(|rate| *rate > 0) else {
+            self.started = now;
+            self.sent = 0;
+            return Duration::ZERO;
+        };
+        if now.duration_since(self.started) > PACE_WINDOW {
+            self.started = now;
+            self.sent = 0;
+        }
+        self.sent += bytes;
+        let due = self.started + Duration::from_secs_f64(self.sent as f64 / rate as f64);
+        due.saturating_duration_since(now)
+    }
+}
+
+/// 同 [`send_file`]，另按 `limit()` 返回的字节/秒上限节流（键鼠活跃时为大文件让路）。
+pub async fn send_file_paced(
+    conn: &Conn,
+    path: &Path,
+    cancel: Arc<AtomicBool>,
     mut on_progress: impl FnMut(Progress),
+    limit: impl Fn() -> Option<u64>,
 ) -> std::result::Result<(), TransferError> {
     if cancel.load(Ordering::Acquire) {
         return Err(TransferError::Cancelled);
@@ -90,8 +143,11 @@ pub async fn send_file(
             stream.send(&Msg::from(FileOffer { id, name, size })).await?;
             let mut buf = vec![0u8; FILE_CHUNK];
             let mut offset = 0u64;
+            let mut pacer = Pacer::new();
             loop {
-                let n = file.read(&mut buf).await?;
+                let cap = limit();
+                let len = if cap.is_some() { PACED_FILE_CHUNK } else { FILE_CHUNK };
+                let n = file.read(&mut buf[..len]).await?;
                 if n == 0 {
                     break;
                 }
@@ -101,6 +157,10 @@ pub async fn send_file(
                 stream.send(&Msg::from(FileChunk { id, offset, data: buf[..n].to_vec() })).await?;
                 offset += n as u64;
                 on_progress(Progress { transferred: offset, total: size });
+                let wait = pacer.delay_after(n as u64, cap, tokio::time::Instant::now());
+                if !wait.is_zero() {
+                    tokio::time::sleep(wait).await;
+                }
             }
             if offset != size {
                 return Err(TransferError::SourceChanged);
@@ -397,6 +457,27 @@ fn numbered_path(dir: &Path, name: &str, index: u32) -> PathBuf {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[test]
+    fn 限速按上限累计等待且解除后立即满速() {
+        let t0 = tokio::time::Instant::now();
+        let mut p = Pacer::new();
+        p.started = t0;
+        // 8 MiB/s：首块 256 KiB 应在 31.25ms 后才发下一块。
+        let rate = 8 * 1024 * 1024;
+        let w = p.delay_after(256 * 1024, Some(rate), t0);
+        assert_eq!(w, Duration::from_micros(31_250));
+        // 同一窗口内继续累计。
+        let w = p.delay_after(256 * 1024, Some(rate), t0 + Duration::from_millis(10));
+        assert_eq!(w, Duration::from_micros(52_500));
+        // 不限速：不等待，并清零计费。
+        assert_eq!(p.delay_after(FILE_CHUNK as u64, None, t0), Duration::ZERO);
+        assert_eq!(p.sent, 0);
+        // 窗口过期后重新计费，不会因历史欠账长时间停顿。
+        let later = t0 + Duration::from_secs(5);
+        let w = p.delay_after(256 * 1024, Some(rate), later);
+        assert_eq!(w, Duration::from_micros(31_250));
+    }
 
     #[test]
     fn 文件名合法化矩阵() {

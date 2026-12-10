@@ -14,5 +14,5 @@ pub mod verify;
 pub use cert::{Identity, fingerprint_hex, fingerprint_of};
 pub use discovery::{Advertisement, Discovery, DiscoveryEvent, PeerInfo, SERVICE_TYPE};
 pub use pairing::{TrustStore, compute_sas};
-pub use quic::{Conn, Endpoint, NetError};
+pub use quic::{Conn, Endpoint, FilesEndpoint, NetError};
 pub use reconnect::{Backoff, ConnState, DisconnectReason, HeartbeatTracker};

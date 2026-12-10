@@ -276,6 +276,7 @@ impl Session {
         let running = Arc::new(AtomicBool::new(true));
         let task = {
             let conn = own.clone();
+            let ep = own_ep.clone();
             let state = state.clone();
             let status = status.clone();
             let running = running.clone();
@@ -291,8 +292,11 @@ impl Session {
                 let mut config = Config::from_args(&args);
                 config.mac_control = true;
                 config.shortcuts_enabled = false;
+                let files_link = Arc::new(crate::xfer::FileLink::new(conn.clone(), None));
                 run_session(
                     &conn,
+                    &ep,
+                    &files_link,
                     &FakePlatform(state),
                     &args,
                     &Arc::new(Mutex::new(config)),

@@ -200,9 +200,19 @@ async fn 协商到两端共同最高版本() {
     let server = Endpoint::new(loopback(), &Identity::generate().unwrap()).unwrap();
     let client = Endpoint::new(loopback(), &Identity::generate().unwrap()).unwrap();
     let (client_conn, server_conn) = pair_with(server, client).await;
-    assert_eq!(client_conn.protocol_version(), 4);
-    assert_eq!(server_conn.protocol_version(), 4);
+    assert_eq!(client_conn.protocol_version(), 5);
+    assert_eq!(server_conn.protocol_version(), 5);
     assert!(client_conn.device_info() && client_conn.motion_datagrams() && client_conn.name_sync());
+    assert!(client_conn.file_link() && server_conn.file_link());
+    assert!(!client_conn.is_file_link() && !server_conn.is_file_link());
+    // v4 版本 ↔ 新版：v4，名称同步可用、文件不走专用连接
+    let v4 = Endpoint::new_legacy_v4(loopback(), &Identity::generate().unwrap()).unwrap();
+    let v5 = Endpoint::new(loopback(), &Identity::generate().unwrap()).unwrap();
+    let (client_conn, server_conn) = pair_with(v4, v5).await;
+    for conn in [&client_conn, &server_conn] {
+        assert_eq!(conn.protocol_version(), 4);
+        assert!(conn.name_sync() && !conn.file_link());
+    }
     // v3 版本 ↔ 新版：v3，有机型、无名称同步
     let v3 = Endpoint::new_legacy_v3(loopback(), &Identity::generate().unwrap()).unwrap();
     let v4 = Endpoint::new(loopback(), &Identity::generate().unwrap()).unwrap();
@@ -225,4 +235,35 @@ async fn 协商到两端共同最高版本() {
             assert!(!conn.device_info() && conn.motion_datagrams());
         }
     }
+}
+
+#[tokio::test]
+async fn 文件专用连接只连到v5端点且对端身份一致() {
+    use ms_net::FilesEndpoint;
+    let server_id = Identity::generate().unwrap();
+    let client_id = Identity::generate().unwrap();
+    let server = Endpoint::new(loopback(), &server_id).unwrap();
+    let addr = server.local_addr().unwrap();
+    let files = FilesEndpoint::new(loopback(), &client_id).unwrap();
+    let accept = tokio::spawn(async move { server.accept().await.unwrap().unwrap() });
+    let link = files.connect(addr).await.unwrap();
+    let accepted = accept.await.unwrap();
+    assert!(link.is_file_link() && accepted.is_file_link());
+    assert_eq!(link.peer_fingerprint(), Some(server_id.fingerprint()));
+    assert_eq!(accepted.peer_fingerprint(), Some(client_id.fingerprint()));
+    // 文件连接上照常收发帧消息
+    let mut tx = link.open_msg_stream().await.unwrap();
+    tx.send(&Msg::from(Ping { seq: 7, t0: 1 })).await.unwrap();
+    let mut rx = accepted.accept_msg_stream().await.unwrap();
+    assert!(matches!(rx.recv().await.unwrap(), Some(Msg::Ping(p)) if p.seq == 7));
+
+    // v4 端点不接受文件连接（ALPN 无交集，握手失败），调用方回退主连接。
+    let old = Endpoint::new_legacy_v4(loopback(), &Identity::generate().unwrap()).unwrap();
+    let old_addr = old.local_addr().unwrap();
+    let _old_accept = tokio::spawn(async move { old.accept().await });
+    let files = FilesEndpoint::new(loopback(), &client_id).unwrap();
+    let refused = tokio::time::timeout(std::time::Duration::from_secs(5), files.connect(old_addr))
+        .await
+        .expect("握手应及时失败");
+    assert!(refused.is_err());
 }

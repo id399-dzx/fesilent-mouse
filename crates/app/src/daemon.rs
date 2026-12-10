@@ -12,7 +12,9 @@ use std::sync::{Arc, Mutex};
 use ms_core::engine::{EdgeConfig, Engine, EngineOut};
 use ms_core::input_map::{ModifierMode, Shortcut};
 use ms_net::quic::{Conn, MsgSendStream};
-use ms_net::{Backoff, DisconnectReason, Endpoint, HeartbeatTracker, Identity, TrustStore};
+use ms_net::{
+    Backoff, DisconnectReason, Endpoint, FilesEndpoint, HeartbeatTracker, Identity, TrustStore,
+};
 use ms_platform::{ClipboardAccess, InputCapture, InputEvent, InputInject, Platform, Rect};
 use ms_proto::{Edge, Layout, Msg, Ping, Pong};
 
@@ -347,6 +349,14 @@ async fn run_async(
         status.set_error("无法打开连接端口，请确认没有重复运行的软件实例，再暂停并重新启用互控。");
         e.to_string()
     })?;
+    // 文件专用连接的发起端（低优先级 DSCP）；建不起来时文件仍走主连接。
+    let files_ep = match FilesEndpoint::new(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)), &id) {
+        Ok(endpoint) => Some(Arc::new(endpoint)),
+        Err(error) => {
+            tracing::warn!(target: "mouseshare::app", %error, "文件专用端口不可用，文件改走主连接");
+            None
+        }
+    };
     let trust_path = data_dir().map(|d| d.join("trust.json"));
     // 互控启用期间常驻广播与浏览，界面「附近的设备」和自动连接都读这份结果。
     // 失败（无网卡/多播被拦）不阻止手动直连。
@@ -501,7 +511,20 @@ async fn run_async(
         let priority = conn
             .peer_fingerprint()
             .is_some_and(|fp| id.fingerprint() < fp);
-        match run_session(&conn, &platform, args, config, &running, &status, priority).await {
+        let files_link = Arc::new(crate::xfer::FileLink::new(conn.clone(), files_ep.clone()));
+        match run_session(
+            &conn,
+            &ep,
+            &files_link,
+            &platform,
+            args,
+            config,
+            &running,
+            &status,
+            priority,
+        )
+        .await
+        {
             Err(e) => {
                 if running.load(Ordering::Acquire) {
                     status.set_error(e.clone());
@@ -607,7 +630,13 @@ async fn establish_conn(
         }
         tokio::select! {
             accepted = ep.accept() => {
-                break accepted.ok_or("endpoint 已关闭")?.map_err(|e| e.to_string())?;
+                let conn = accepted.ok_or("endpoint 已关闭")?.map_err(|e| e.to_string())?;
+                // 上一轮会话残留的文件专用连接不能当成新的主连接。
+                if conn.is_file_link() {
+                    conn.close();
+                    continue;
+                }
+                break conn;
             }
             _ = tokio::time::sleep(std::time::Duration::from_millis(300)) => {
                 if !running.load(Ordering::Acquire) {
@@ -1187,8 +1216,11 @@ fn drop_breaks_session(ev: &InputEvent) -> bool {
 }
 
 /// 跑一次会话：捕获→engine→网络→注入，直到断连或用户暂停（running=false）返回。
+#[allow(clippy::too_many_arguments)]
 async fn run_session<P: Platform + Clone + Send + 'static>(
     conn: &Conn,
+    ep: &Endpoint,
+    files_link: &Arc<crate::xfer::FileLink>,
     platform: &P,
     args: &Args,
     config: &Arc<Mutex<Config>>,
@@ -1456,6 +1488,17 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
     } else {
         None
     };
+    // 会话期间接受对端拨入的文件专用连接（v5），与主连接共享剪贴板去重状态，
+    // 收到的文件同样写回剪贴板且不会回弹。会话结束时连同其接收任务一起中止。
+    let file_link_acceptor = (!args.no_clipboard).then(|| {
+        spawn_file_link_acceptor(
+            ep.clone(),
+            conn.peer_fingerprint(),
+            platform.clone(),
+            clip_state.clone(),
+            running.clone(),
+        )
+    });
 
     tracing::info!(target: "mouseshare::app", side = %args.side, "MouseShare 运行中：鼠标移到该侧边缘即可穿越到对端");
     // 连接质量：标记已连，初始记一次 RTT（供托盘显示，FR-606）
@@ -1653,7 +1696,7 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
                 if prev != now {
                     status.set_control_state(now);
                 }
-                clip::on_transition(prev, now, conn, clip_read.as_mut(), &clip_state, file_transfer);
+                clip::on_transition(prev, now, conn, files_link, clip_read.as_mut(), &clip_state, file_transfer);
             }
             r = receiver.recv(engine.peer_motion_sequence(), engine.state() == ms_core::control::ControlState::Controlled) => {
                 let r = r.map(|received| received.map(|received| {
@@ -1703,7 +1746,7 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
                         if prev != now {
                             status.set_control_state(now);
                         }
-                        clip::on_transition(prev, now, conn, clip_read.as_mut(), &clip_state, file_transfer);
+                        clip::on_transition(prev, now, conn, files_link, clip_read.as_mut(), &clip_state, file_transfer);
                     }
                     _ => {
                         tracing::warn!(target: "mouseshare::app", reason = ?DisconnectReason::PeerShutdown, "接收流结束");
@@ -1726,6 +1769,10 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
     }
     input_stats.report();
     conn.close();
+    if let Some(handle) = file_link_acceptor {
+        handle.abort();
+        let _ = handle.await;
+    }
     if let Some(mut handle) = receiver_handle
         && tokio::time::timeout(std::time::Duration::from_secs(1), &mut handle)
             .await
@@ -1757,6 +1804,48 @@ async fn send_measured(
     result
 }
 
+/// 接受对端拨入的文件专用连接：只认本次会话对端的证书指纹，其余（含其他设备的
+/// 主连接请求）关闭，对端稍后自动重试。每条文件连接复用剪贴板接收分发器。
+fn spawn_file_link_acceptor<P: Platform + Clone + Send + 'static>(
+    ep: Endpoint,
+    peer: Option<[u8; 32]>,
+    platform: P,
+    clip_state: clip::SharedClipState,
+    running: Arc<AtomicBool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut receivers = ReceiverSet(Vec::new());
+        while let Some(accepted) = ep.accept().await {
+            let Ok(conn) = accepted else { continue };
+            if !conn.is_file_link() || peer.is_none() || conn.peer_fingerprint() != peer {
+                tracing::debug!(target: "mouseshare::app", remote = %conn.remote_addr(), "会话期间拒绝非本对端文件连接的入站连接");
+                conn.close();
+                continue;
+            }
+            match clip::spawn_receiver(conn, &platform, clip_state.clone(), running.clone()) {
+                Ok(handle) => {
+                    receivers.0.retain(|h| !h.is_finished());
+                    receivers.0.push(handle);
+                }
+                Err(error) => {
+                    tracing::warn!(target: "mouseshare::app", %error, "文件专用连接接收不可用");
+                }
+            }
+        }
+    })
+}
+
+/// 文件连接接收任务集合：接受任务被 abort 时随之 drop，逐个中止接收任务。
+struct ReceiverSet(Vec<tokio::task::JoinHandle<()>>);
+
+impl Drop for ReceiverSet {
+    fn drop(&mut self) {
+        for handle in &self.0 {
+            handle.abort();
+        }
+    }
+}
+
 /// 本机动作先执行，再进行有界网络发送；本机恢复不等待已死连接。
 async fn apply(
     out: EngineOut,
@@ -1768,6 +1857,10 @@ async fn apply(
     status: &ConnStatus,
 ) -> Result<(), String> {
     let started = std::time::Instant::now();
+    if !out.inject.is_empty() || !out.to_peer.is_empty() {
+        // 跨机键鼠正在进行：文件发送据此限速让路（input_activity）。
+        crate::input_activity::mark();
+    }
     let result = session_safety::apply_platform(&out, capture.as_mut(), inject.as_mut());
     if !out.inject.is_empty() || !out.actions.is_empty() {
         input_stats.platform_apply.record_since(started);
