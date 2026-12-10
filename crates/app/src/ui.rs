@@ -85,7 +85,7 @@ fn capture_frame_if_requested(gl: Option<&egui_glow::glow::Context>, window: &Wi
     // GL 原点在左下：逐行翻转；帧缓冲是预乘 alpha，转回直通 alpha 写 PNG。
     let mut rows = Vec::with_capacity(w * h * 4);
     for y in (0..h).rev() {
-        for px in pixels[y * w * 4..(y + 1) * w * 4].chunks_exact(4) {
+        for px in pixels[y * w * 4..(y + 1) * w * 4].as_chunks::<4>().0 {
             let a = px[3];
             let un = |c: u8| -> u8 {
                 if a == 0 {
