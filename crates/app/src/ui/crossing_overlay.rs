@@ -169,7 +169,9 @@ float gauss(float x, float w) { return exp(-(x * x) / (w * w)); }
 float easeOutBack(float x) {
     float c1 = 1.70158;
     float c3 = c1 + 1.0;
-    return 1.0 + c3 * pow(x - 1.0, 3.0) + c1 * pow(x - 1.0, 2.0);
+    // pow 的底数为负时 GLSL 结果未定义（部分驱动返回 NaN），这里 x−1 ≤ 0，改用乘法。
+    float k = x - 1.0;
+    return 1.0 + c3 * k * k * k + c1 * k * k;
 }
 
 void main() {
