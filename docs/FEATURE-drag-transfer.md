@@ -12,8 +12,15 @@
 > - 目标端 Windows：收到 DragDrop 先登记「解析中」，阻塞线程上 `WindowFromPoint` →
 >   资源管理器（`IShellWindows` → `IShellBrowser` → `IFolderView` → `IPersistFolder2`，多标签取
 >   可见标签）或桌面目录；解析不到落默认接收目录。文件直接写入落点，不写剪贴板。
-> - 二期待做：Windows → macOS（Windows 源端需边缘透明 OLE 接收条取 `CF_HDROP`；mac 目标端
->   需 Finder 窗口目录解析），以及拖动中的落点反馈。
+> - **2026-12-10 双向补全**（真机回报：物理鼠标接 Windows 时两向都拖不动——一期只覆盖了
+>   「源端是控制端」）：
+>   - 源端是被控端（如鼠标接 Windows、在 Mac 上拖起文件拖回 Windows）：ALPN v7 DragHold/DragPull，
+>     Mac 在对端收回控制、注入左键抬起**之前**先 Esc 取消拖放（否则 Finder 会把文件落在 Mac 屏幕边缘），
+>     暂存文件；Windows 本机松手时解析落点并 DragPull，Mac 再发文件。
+>   - Windows 源端：左键拖动超过 8px 后在四条屏幕边放 2px 近透明 OLE 接收条，`DragEnter` 读 `CF_HDROP`；
+>     穿越后 SendInput Esc 取消资源管理器拖放。见 `platform-windows/drag_source.rs`（手写 IDropTarget vtable）。
+>   - macOS 目标端：CGWindowList 判断光标下窗口，Finder 窗口经 osascript 取目录，无窗口即桌面。
+> - 仍待做：拖动过程中的落点反馈。
 
 ## 1. 目标与用户故事
 

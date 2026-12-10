@@ -1707,8 +1707,16 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
                 }
                 clip::on_transition(prev, now, conn, files_link, clip_read.as_mut(), &clip_state, file_transfer);
                 // 在对端松手：左键抬起已随上面的 apply 发出，再告知落点并发送文件。
-                if let Some(files) = dropped {
-                    send_drag_drop(conn, files_link, &mut sender, &mut input_stats, files).await?;
+                match dropped {
+                    Some(crate::drag::LocalOutcome::Drop(files)) => {
+                        send_drag_drop(conn, files_link, &mut sender, &mut input_stats, files).await?;
+                    }
+                    Some(crate::drag::LocalOutcome::Pull(ids)) => {
+                        // 对端暂存的拖放文件在本机松手：先登记并解析落点，再请对端发送。
+                        resolve_drop_here(platform, ids.clone());
+                        sender.send(&Msg::from(ms_proto::DragPull { files: ids }), &mut input_stats).await?;
+                    }
+                    None => {}
                 }
             }
             r = receiver.recv(engine.peer_motion_sequence(), engine.state() == ms_core::control::ControlState::Controlled) => {
@@ -1742,16 +1750,18 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
                     }
                     Ok(Some(Msg::DragDrop(drop))) => {
                         // 对端拖着文件在本机松手：先登记，再在阻塞线程上求光标下的文件夹。
-                        crate::xfer::begin_drop(&drop.files);
-                        let platform = platform.clone();
-                        tokio::spawn(async move {
-                            let folder = tokio::task::spawn_blocking(move || platform.drag().drop_folder_at_cursor())
-                                .await
-                                .ok()
-                                .flatten();
-                            tracing::info!(target: "mouseshare::clip", files = drop.files.len(), folder = ?folder, "跨屏拖放落点");
-                            crate::xfer::finish_drop(&drop.files, folder);
-                        });
+                        resolve_drop_here(platform, drop.files);
+                    }
+                    Ok(Some(Msg::DragHold(hold))) => {
+                        tracing::info!(target: "mouseshare::clip", files = hold.files.len(), "对端拖着文件回到本机，等本机松手");
+                        drag_tracker.on_drag_hold(hold.files);
+                    }
+                    Ok(Some(Msg::DragPull(pull))) => {
+                        let files = drag_tracker.take_held(&pull.files);
+                        tracing::info!(target: "mouseshare::clip", files = files.len(), "对端已松手，发送暂存的拖放文件");
+                        if !files.is_empty() {
+                            crate::xfer::spawn_send_with_ids(files_link, files);
+                        }
                     }
                     Ok(Some(Msg::DeviceInfo(info))) => {
                         let model = crate::device_model::DeviceModel::from_wire(&info);
@@ -1763,6 +1773,14 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
                     Ok(Some(msg)) => {
                         if matches!(msg, Msg::KeyEvent(_)) {
                             key_stats.recv += 1;
+                        }
+                        // 被控端拖着文件被收回控制：须在 ReleaseAll 注入左键抬起之前取消本机拖放，
+                        // 否则文件会落在本机屏幕边缘。只对支持暂存的对端（v7）启用。
+                        if file_transfer
+                            && conn.drag_hold()
+                            && let Some(ids) = drag_tracker.on_peer_message(&msg, engine.state())
+                        {
+                            sender.send(&Msg::from(ms_proto::DragHold { files: ids }), &mut input_stats).await?;
                         }
                         let prev = engine.state();
                         let out = engine.feed_peer(msg);
@@ -1829,6 +1847,21 @@ async fn send_measured(
     let result = send_bounded(stream, msg).await;
     stats.send_wait.record_since(started);
     result
+}
+
+/// 拖放文件将落在本机光标处：立即登记（文件先到也会等待），再在阻塞线程上求光标下
+/// 的文件夹（Windows 资源管理器 / 桌面；解析不到落默认接收目录）。
+fn resolve_drop_here<P: Platform + Clone + Send + 'static>(platform: &P, ids: Vec<uuid::Uuid>) {
+    crate::xfer::begin_drop(&ids);
+    let platform = platform.clone();
+    tokio::spawn(async move {
+        let folder = tokio::task::spawn_blocking(move || platform.drag().drop_folder_at_cursor())
+            .await
+            .ok()
+            .flatten();
+        tracing::info!(target: "mouseshare::clip", files = ids.len(), folder = ?folder, "跨屏拖放落点");
+        crate::xfer::finish_drop(&ids, folder);
+    });
 }
 
 /// 在对端松手交出拖着的文件：对端支持拖放（v6）时先发 DragDrop 告知文件 id，

@@ -161,11 +161,25 @@ fn 全消息样本_roundtrip_且编号锁定() {
         ),
         (FileDone { id: Uuid::new_v4() }.into(), 0x33),
         (FileCancel { id: Uuid::new_v4() }.into(), 0x34),
+        (
+            DragHold {
+                files: vec![Uuid::new_v4()],
+            }
+            .into(),
+            0x35,
+        ),
+        (
+            DragPull {
+                files: vec![Uuid::new_v4()],
+            }
+            .into(),
+            0x36,
+        ),
     ];
     assert_eq!(
         samples.len(),
-        24,
-        "SPEC §3 共 24 种消息（含 v3 DeviceInfo、v4 DeviceName、v6 DragDrop），缺一不可"
+        26,
+        "SPEC §3 共 26 种消息（含 v3 DeviceInfo、v4 DeviceName、v6 DragDrop、v7 DragHold/DragPull），缺一不可"
     );
     for (msg, expect_code) in samples {
         assert_eq!(msg.msg_type(), expect_code, "{msg:?} 编号与 SPEC §3 不符");

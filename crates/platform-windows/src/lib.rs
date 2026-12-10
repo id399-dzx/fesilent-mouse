@@ -23,6 +23,9 @@ pub mod clipboard;
 pub mod drag;
 
 #[cfg(target_os = "windows")]
+pub mod drag_source;
+
+#[cfg(target_os = "windows")]
 pub mod inject;
 
 #[cfg(target_os = "windows")]

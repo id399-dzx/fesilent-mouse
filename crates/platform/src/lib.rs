@@ -228,6 +228,12 @@ pub trait DragBridge: Send {
         None
     }
 
+    /// 左键按下（本机物理或对端注入）时 `true`、抬起或穿越后 `false`：没有全局拖放板的
+    /// 平台（Windows）据此准备边缘接收条。默认无操作。
+    fn set_armed(&mut self, armed: bool) {
+        let _ = armed;
+    }
+
     /// 当前拖放板上的文件（真实绝对路径）；没有文件返回空。
     fn dragged_files(&mut self) -> Vec<PathBuf> {
         Vec::new()

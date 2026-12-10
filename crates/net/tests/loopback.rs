@@ -200,9 +200,10 @@ async fn 协商到两端共同最高版本() {
     let server = Endpoint::new(loopback(), &Identity::generate().unwrap()).unwrap();
     let client = Endpoint::new(loopback(), &Identity::generate().unwrap()).unwrap();
     let (client_conn, server_conn) = pair_with(server, client).await;
-    assert_eq!(client_conn.protocol_version(), 6);
-    assert_eq!(server_conn.protocol_version(), 6);
+    assert_eq!(client_conn.protocol_version(), 7);
+    assert_eq!(server_conn.protocol_version(), 7);
     assert!(client_conn.drag_drop() && server_conn.drag_drop());
+    assert!(client_conn.drag_hold() && server_conn.drag_hold());
     assert!(client_conn.device_info() && client_conn.motion_datagrams() && client_conn.name_sync());
     assert!(client_conn.file_link() && server_conn.file_link());
     assert!(!client_conn.is_file_link() && !server_conn.is_file_link());

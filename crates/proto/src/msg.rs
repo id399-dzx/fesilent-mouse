@@ -120,6 +120,20 @@ pub struct DragDrop {
     pub files: Vec<Uuid>,
 }
 
+/// 被控端在拖着文件时被交还控制（ALPN v7 起）：用户在被控端拖起文件、拖回控制端屏幕。
+/// 被控端已取消本机拖放并暂存这批文件，`files` 为预分配的文件 id；控制端在本机松开
+/// 左键时求落点并回 [`DragPull`]，被控端才发送文件。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DragHold {
+    pub files: Vec<Uuid>,
+}
+
+/// 控制端已在本机松手（ALPN v7 起）：请被控端按 `files` 发送暂存的文件。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DragPull {
+    pub files: Vec<Uuid>,
+}
+
 // ── Stream 1 键鼠（可靠有序）──
 
 /// 键盘事件；冗余携带影子坐标，注入端先校正位置（TECH-REVIEW A-4）。

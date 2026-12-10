@@ -33,6 +33,22 @@ use windows::core::Interface;
 pub struct WinDrag;
 
 impl DragBridge for WinDrag {
+    fn set_armed(&mut self, armed: bool) {
+        crate::drag_source::set_armed(armed);
+    }
+
+    fn drag_change_count(&mut self) -> Option<u64> {
+        Some(crate::drag_source::generation())
+    }
+
+    fn dragged_files(&mut self) -> Vec<PathBuf> {
+        crate::drag_source::files()
+    }
+
+    fn cancel_local_drag(&mut self) {
+        crate::drag_source::cancel();
+    }
+
     fn drop_folder_at_cursor(&mut self) -> Option<PathBuf> {
         let root = root_window_at_cursor()?;
         match class_name(root).as_str() {

@@ -99,6 +99,8 @@ messages! {
     0x32 => FileChunk,
     0x33 => FileDone,
     0x34 => FileCancel,
+    0x35 => DragHold,
+    0x36 => DragPull,
 }
 
 /// 编码为完整帧。
