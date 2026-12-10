@@ -103,7 +103,21 @@ fn draw_segmented_pill_with(
         .inner_margin(egui::Margin::same(3))
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
-            ui.horizontal(|ui| {
+            // 先量出总宽，再在固定尺寸里从左到右排：父布局为从右到左时，
+            // horizontal 会继承方向把选项倒序（曾显示成「下 右 上 左」）。
+            let measure_font = medium_font(13.5);
+            let measure_pad = Vec2::new(11.0, 5.0);
+            let mut total = Vec2::ZERO;
+            for label in labels {
+                let size = ui
+                    .painter()
+                    .layout_no_wrap((*label).to_owned(), measure_font.clone(), Color32::WHITE)
+                    .size();
+                total.x += (size.x + measure_pad.x * 2.0).max(min_size.x);
+                total.y = total.y.max((size.y + measure_pad.y * 2.0).max(min_size.y));
+            }
+            total.x += 2.0 * labels.len().saturating_sub(1) as f32;
+            ui.allocate_ui_with_layout(total, Layout::left_to_right(Align::Center), |ui| {
                 let container = ui.max_rect();
                 let hover_idx = ui.painter().add(egui::Shape::Noop);
                 let font = FontId::proportional(13.5);
@@ -237,7 +251,23 @@ fn draw_segmented_pill_with(
     clicked
 }
 
-fn brand(ui: &mut egui::Ui) {
+/// 内容列最大宽度：宽窗口下内容随窗口变宽，超过后两侧留白。
+const CONTENT_MAX: f32 = 1120.0;
+
+/// 页面左右边距：窄窗口收窄。
+fn page_margin(window_width: f32) -> f32 {
+    if window_width < 760.0 { 14.0 } else { 22.0 }
+}
+
+/// 顶栏/底栏与正文对齐用：（左侧缩进，内容宽）。与中央面板的边距和最大宽度一致。
+fn content_span(window_width: f32) -> (f32, f32) {
+    let margin = page_margin(window_width);
+    let inner = (window_width - margin * 2.0).max(0.0);
+    let span = inner.min(CONTENT_MAX);
+    (margin + (inner - span) * 0.5, span)
+}
+
+fn brand(ui: &mut egui::Ui, with_name: bool) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 9.0;
         let (rect, _) = ui.allocate_exact_size(Vec2::splat(26.0), egui::Sense::hover());
@@ -264,7 +294,9 @@ fn brand(ui: &mut egui::Ui) {
                 Stroke::new(1.2_f32, Color32::from_rgb(165, 180, 252)),
             );
         }
-        ui.label(medium_text("Fesilent Mouse", 15.0));
+        if with_name {
+            ui.label(medium_text("Fesilent Mouse", 15.0));
+        }
     });
 }
 
@@ -355,22 +387,27 @@ impl App {
                         1.0_f32,
                         Color32::from_rgba_unmultiplied(226, 231, 242, 235),
                     ))
-                    .inner_margin(egui::Margin::symmetric(20, 10)),
+                    .inner_margin(egui::Margin::symmetric(0, 10)),
             )
             .show(ctx, |ui| {
-                ui.allocate_ui_with_layout(
-                    Vec2::new(ui.available_width(), 38.0),
-                    Layout::left_to_right(Align::Center),
-                    |ui| {
-                        ui.spacing_mut().item_spacing.x = 16.0;
-                        brand(ui);
-                        ui.add_space(4.0);
-                        animating |= self.draw_navigation(ui, now, reduced_motion);
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            self.draw_header_status_pill(ui);
-                        });
-                    },
-                );
+                let (pad, span) = content_span(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.add_space(pad);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(span, 38.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = 16.0;
+                            // 窄窗口只留品牌图标，给导航标签让出空间。
+                            brand(ui, span >= 720.0);
+                            ui.add_space(4.0);
+                            animating |= self.draw_navigation(ui, now, reduced_motion);
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                self.draw_header_status_pill(ui);
+                            });
+                        },
+                    );
+                });
             });
 
         let section_frame = self.motion.section_content.update(
@@ -385,7 +422,10 @@ impl App {
             .frame(
                 egui::Frame::new()
                     .fill(Color32::TRANSPARENT)
-                    .inner_margin(egui::Margin::symmetric(22, 18)),
+                    .inner_margin(egui::Margin::symmetric(
+                        page_margin(ctx.screen_rect().width()) as i8,
+                        18,
+                    )),
             )
             .show(ctx, |ui| {
                 page_background(ui);
@@ -394,7 +434,7 @@ impl App {
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         let available = ui.available_width();
-                        let max_content_width = 860.0_f32.min(available);
+                        let max_content_width = CONTENT_MAX.min(available);
                         let side_pad = ((available - max_content_width) * 0.5).max(0.0);
                         ui.horizontal(|ui| {
                             if side_pad > 0.5 {
@@ -736,7 +776,7 @@ impl App {
                         1.0_f32,
                         Color32::from_rgba_unmultiplied(226, 231, 242, 235),
                     ))
-                    .inner_margin(egui::Margin::symmetric(20, 8)),
+                    .inner_margin(egui::Margin::symmetric(0, 8)),
             )
             .show(ctx, |ui| {
                 let items = transfers::center().snapshot();
@@ -748,98 +788,102 @@ impl App {
                     .iter()
                     .filter(|item| item.phase == Phase::Confirm)
                     .count();
-                ui.allocate_ui_with_layout(
-                    Vec2::new(ui.available_width(), 28.0),
-                    Layout::left_to_right(Align::Center),
-                    |ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        if pending > 0 {
-                            ui.label(
-                                RichText::new(format!("{pending} 项文件等待发送确认"))
-                                    .size(12.5)
-                                    .color(AMBER),
-                            );
-                        } else if !active.is_empty() {
-                            let total = active
-                                .iter()
-                                .fold(0_u64, |sum, item| sum.saturating_add(item.total));
-                            let done = active
-                                .iter()
-                                .fold(0_u64, |sum, item| sum.saturating_add(item.transferred));
-                            ui.label(
-                                RichText::new(format!("{} 个文件传输中", active.len()))
-                                    .size(12.5)
-                                    .color(PURPLE),
-                            );
-                            if total > 0 {
-                                let target_fraction = (done as f32 / total as f32).clamp(0.0, 1.0);
-                                let (smooth_fraction, anim) = self.motion.progress.update_footer(
-                                    target_fraction,
-                                    now,
-                                    reduced_motion,
-                                );
-                                footer_animating |= anim;
-                                ui.add(
-                                    egui::ProgressBar::new(smooth_fraction)
-                                        .desired_width(115.0)
-                                        .fill(PURPLE),
-                                );
-                            }
-                        } else {
-                            let (dot, _) =
-                                ui.allocate_exact_size(Vec2::splat(8.0), egui::Sense::hover());
-                            ui.painter().circle_filled(
-                                dot.center(),
-                                3.2,
-                                if cfg.clipboard { GREEN } else { MUTED },
-                            );
-                            let sharing = if cfg.clipboard {
-                                "剪贴板同步已开启"
-                            } else {
-                                "剪贴板同步已关闭"
-                            };
-                            ui.label(RichText::new(sharing).size(12.5).color(MUTED));
-                            ui.label(RichText::new("· 暂无文件传输").size(12.5).color(MUTED));
-                        }
-                        if compact_button(
-                            ui,
+                let (pad, span) = content_span(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.add_space(pad);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(span, 28.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
                             if pending > 0 {
-                                "查看并确认"
-                            } else {
-                                "共享记录"
-                            },
-                        )
-                        .clicked()
-                        {
-                            self.section = Section::Sharing;
-                            self.motion.progress.trigger_transfer_highlight(now);
-                        }
-                        if let Some((message, when)) = &self.settings_notice {
-                            let (alpha, anim) =
-                                motion::notice_alpha(when.elapsed().as_secs_f32(), 4.0);
-                            footer_animating |= anim;
-                            if alpha > 0.01 {
                                 ui.label(
-                                    RichText::new(message)
+                                    RichText::new(format!("{pending} 项文件等待发送确认"))
                                         .size(12.5)
-                                        .color(GREEN.gamma_multiply(alpha)),
+                                        .color(AMBER),
                                 );
+                            } else if !active.is_empty() {
+                                let total = active
+                                    .iter()
+                                    .fold(0_u64, |sum, item| sum.saturating_add(item.total));
+                                let done = active
+                                    .iter()
+                                    .fold(0_u64, |sum, item| sum.saturating_add(item.transferred));
+                                ui.label(
+                                    RichText::new(format!("{} 个文件传输中", active.len()))
+                                        .size(12.5)
+                                        .color(PURPLE),
+                                );
+                                if total > 0 {
+                                    let target_fraction =
+                                        (done as f32 / total as f32).clamp(0.0, 1.0);
+                                    let (smooth_fraction, anim) = self
+                                        .motion
+                                        .progress
+                                        .update_footer(target_fraction, now, reduced_motion);
+                                    footer_animating |= anim;
+                                    ui.add(
+                                        egui::ProgressBar::new(smooth_fraction)
+                                            .desired_width(115.0)
+                                            .fill(PURPLE),
+                                    );
+                                }
+                            } else {
+                                let (dot, _) =
+                                    ui.allocate_exact_size(Vec2::splat(8.0), egui::Sense::hover());
+                                ui.painter().circle_filled(
+                                    dot.center(),
+                                    3.2,
+                                    if cfg.clipboard { GREEN } else { MUTED },
+                                );
+                                let sharing = if cfg.clipboard {
+                                    "剪贴板同步已开启"
+                                } else {
+                                    "剪贴板同步已关闭"
+                                };
+                                ui.label(RichText::new(sharing).size(12.5).color(MUTED));
+                                ui.label(RichText::new("· 暂无文件传输").size(12.5).color(MUTED));
                             }
-                        }
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(
-                                RichText::new(format!(
-                                    "{} 切换 · {} 锁定",
-                                    cfg.switch_shortcut.label(),
-                                    cfg.lock_shortcut.label()
-                                ))
-                                .monospace()
-                                .size(12.0)
-                                .color(MUTED),
-                            );
-                        });
-                    },
-                );
+                            if compact_button(
+                                ui,
+                                if pending > 0 {
+                                    "查看并确认"
+                                } else {
+                                    "共享记录"
+                                },
+                            )
+                            .clicked()
+                            {
+                                self.section = Section::Sharing;
+                                self.motion.progress.trigger_transfer_highlight(now);
+                            }
+                            if let Some((message, when)) = &self.settings_notice {
+                                let (alpha, anim) =
+                                    motion::notice_alpha(when.elapsed().as_secs_f32(), 4.0);
+                                footer_animating |= anim;
+                                if alpha > 0.01 {
+                                    ui.label(
+                                        RichText::new(message)
+                                            .size(12.5)
+                                            .color(GREEN.gamma_multiply(alpha)),
+                                    );
+                                }
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} 切换 · {} 锁定",
+                                        cfg.switch_shortcut.label(),
+                                        cfg.lock_shortcut.label()
+                                    ))
+                                    .monospace()
+                                    .size(12.0)
+                                    .color(MUTED),
+                                );
+                            });
+                        },
+                    );
+                });
             });
         if footer_animating {
             ctx.request_repaint();
@@ -1304,26 +1348,14 @@ impl App {
         }
 
         // 2. 方案 A 双列 Bento 速控区：左列连接控制+地址，右列我的设备
-        ui.add_space(12.0);
-        if ui.available_width() >= 680.0 {
-            let gap = 12.0;
-            let col_w = (ui.available_width() - gap) * 0.5;
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-                ui.vertical(|ui| {
-                    ui.set_width(col_w);
-                    self.draw_connection_status(ui, cfg);
-                });
-                ui.vertical(|ui| {
-                    ui.set_width(col_w);
-                    self.draw_device_catalog(ui, cfg, dirty);
-                });
-            });
-        } else {
-            self.draw_connection_status(ui, cfg);
-            ui.add_space(12.0);
-            self.draw_device_catalog(ui, cfg, dirty);
-        }
+        ui.add_space(CARD_GAP);
+        bento_row(ui, "connection_devices", &[1.0, 1.0], 380.0, |ui, col| {
+            if col == 0 {
+                self.draw_connection_status(ui, cfg);
+            } else {
+                self.draw_device_catalog(ui, cfg, dirty);
+            }
+        });
 
         // 3. 整宽：局域网里的附近设备
         ui.add_space(12.0);
@@ -1765,49 +1797,24 @@ impl App {
 
     fn draw_controls(&mut self, ui: &mut egui::Ui, cfg: &mut Config, dirty: &mut bool) {
         // 1. 顶部双列 Bento：左「控制方式」，右「启动与后台」
-        if ui.available_width() >= 680.0 {
-            let gap = 12.0;
-            let col_w = (ui.available_width() - gap) * 0.5;
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-                ui.vertical(|ui| {
-                    ui.set_width(col_w);
-                    self.draw_control_mode_card(ui, cfg, dirty);
-                });
-                ui.vertical(|ui| {
-                    ui.set_width(col_w);
-                    self.draw_startup(ui, cfg, dirty);
-                });
-            });
-        } else {
-            self.draw_control_mode_card(ui, cfg, dirty);
-            ui.add_space(12.0);
-            self.draw_startup(ui, cfg, dirty);
-        }
+        bento_row(ui, "controls_top", &[1.0, 1.0], 360.0, |ui, col| {
+            if col == 0 {
+                self.draw_control_mode_card(ui, cfg, dirty);
+            } else {
+                self.draw_startup(ui, cfg, dirty);
+            }
+        });
 
         // 2. 中部双列 Bento（允许主控时显示）：左「屏幕切换手感」，右「对端滚轮」
         if !self.is_mac_ui() || cfg.mac_control {
-            ui.add_space(12.0);
-            if ui.available_width() >= 680.0 {
-                let gap = 12.0;
-                let left_w = (ui.available_width() - gap) * 0.55;
-                let right_w = ui.available_width() - gap - left_w;
-                ui.horizontal_top(|ui| {
-                    ui.spacing_mut().item_spacing.x = gap;
-                    ui.vertical(|ui| {
-                        ui.set_width(left_w);
-                        self.draw_edge_feel_card(ui, cfg, dirty);
-                    });
-                    ui.vertical(|ui| {
-                        ui.set_width(right_w);
-                        self.draw_scroll_card(ui, cfg, dirty);
-                    });
-                });
-            } else {
-                self.draw_edge_feel_card(ui, cfg, dirty);
-                ui.add_space(12.0);
-                self.draw_scroll_card(ui, cfg, dirty);
-            }
+            ui.add_space(CARD_GAP);
+            bento_row(ui, "controls_feel", &[0.55, 0.45], 340.0, |ui, col| {
+                if col == 0 {
+                    self.draw_edge_feel_card(ui, cfg, dirty);
+                } else {
+                    self.draw_scroll_card(ui, cfg, dirty);
+                }
+            });
         }
 
         // 3. 底部整宽：快捷键与修饰键
@@ -2902,7 +2909,7 @@ impl App {
                 Layout::left_to_right(Align::Center),
                 |ui| {
                     ui.spacing_mut().item_spacing.x = 10.0;
-                    brand(ui);
+                    brand(ui, true);
                     tag_pill(
                         ui,
                         &format!("v{}", env!("CARGO_PKG_VERSION")),

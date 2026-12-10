@@ -127,6 +127,13 @@ impl GlutinWindowContext {
         if want_material {
             win_attrs = win_attrs.with_transparent(true);
         }
+        // 自测用：MS_UI_SIZE="w,h" 指定窗口初始尺寸（检查自适应布局）；发布无此 env 不生效
+        if let Some(p) = std::env::var_os("MS_UI_SIZE").and_then(|s| s.into_string().ok()) {
+            let mut it = p.split(',').filter_map(|x| x.trim().parse::<f64>().ok());
+            if let (Some(w), Some(h)) = (it.next(), it.next()) {
+                win_attrs = win_attrs.with_inner_size(winit::dpi::LogicalSize::new(w, h));
+            }
+        }
         // 自测用：MS_UI_POS="x,y" 指定窗口位置（避开遮挡好截图）；发布无此 env 不生效
         if let Some(p) = std::env::var_os("MS_UI_POS").and_then(|s| s.into_string().ok()) {
             let mut it = p.split(',').filter_map(|x| x.trim().parse::<f64>().ok());

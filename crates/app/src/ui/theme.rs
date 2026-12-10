@@ -288,13 +288,126 @@ fn card_frame(margin: egui::Margin) -> egui::Frame {
         })
 }
 
+/// 卡片之间的统一间距（行内列间距与上下间距一致）。
+pub(super) const CARD_GAP: f32 = 12.0;
+
+/// 并排一行中给本列第一张卡片的「撑高」指令：卡片按 `target` 总高度撑满，
+/// 并把自身自然高度报到 `report`，供下一帧取一行中的最大值。
+#[derive(Clone, Copy)]
+struct FillSlot {
+    target: f32,
+    report: egui::Id,
+}
+
+fn fill_slot_id() -> egui::Id {
+    egui::Id::new("fesilent_card_fill_slot")
+}
+
+/// 显示卡片外框；若本列有撑高指令，由第一张卡片消费（嵌套卡片不受影响）。
+fn show_card_frame(
+    ui: &mut egui::Ui,
+    frame: egui::Frame,
+    content: impl FnOnce(&mut egui::Ui),
+) -> egui::Response {
+    let slot = ui.ctx().data_mut(|data| {
+        let slot = data.get_temp::<FillSlot>(fill_slot_id());
+        data.remove::<FillSlot>(fill_slot_id());
+        slot
+    });
+    let chrome = frame.total_margin().sum().y;
+    frame
+        .show(ui, |ui| {
+            let top = ui.cursor().top();
+            if let Some(slot) = slot {
+                ui.set_min_height((slot.target - chrome).max(0.0));
+            }
+            content(ui);
+            if let Some(slot) = slot {
+                let spacing = ui.spacing().item_spacing.y;
+                let natural = (ui.cursor().top() - top - spacing).max(0.0) + chrome;
+                ui.ctx()
+                    .data_mut(|data| data.insert_temp(slot.report, natural));
+            }
+        })
+        .response
+}
+
+/// 一行并排的卡片：宽度够时按 `weights` 分列、各列卡片等高（取自然高度最大值，
+/// 内容顶部对齐）；任一列窄于 `min_col` 时改为上下堆叠。`column(ui, i)` 绘制第 i 列。
+pub(super) fn bento_row(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    weights: &[f32],
+    min_col: f32,
+    mut column: impl FnMut(&mut egui::Ui, usize),
+) {
+    let n = weights.len();
+    if n == 0 {
+        return;
+    }
+    let width = ui.available_width();
+    let total: f32 = weights.iter().sum();
+    let usable = width - CARD_GAP * (n - 1) as f32;
+    let fits = n > 1
+        && weights
+            .iter()
+            .all(|w| usable * w / total.max(f32::EPSILON) >= min_col);
+    if !fits {
+        for i in 0..n {
+            if i > 0 {
+                ui.add_space(CARD_GAP);
+            }
+            column(ui, i);
+        }
+        return;
+    }
+    let id = ui.make_persistent_id(("bento_row", id_salt));
+    let target = ui
+        .ctx()
+        .data(|data| data.get_temp::<f32>(id))
+        .unwrap_or(0.0);
+    let mut naturals = vec![0.0_f32; n];
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = CARD_GAP;
+        for (i, weight) in weights.iter().enumerate() {
+            let col_w = usable * weight / total;
+            let report = id.with(i);
+            ui.ctx().data_mut(|data| data.remove::<f32>(report));
+            let rect = ui
+                .vertical(|ui| {
+                    ui.set_width(col_w);
+                    if target > 0.0 {
+                        ui.ctx().data_mut(|data| {
+                            data.insert_temp(fill_slot_id(), FillSlot { target, report })
+                        });
+                    }
+                    column(ui, i);
+                    // 本列没有卡片消费撑高指令时丢弃，避免串到后面的卡片。
+                    ui.ctx()
+                        .data_mut(|data| data.remove::<FillSlot>(fill_slot_id()));
+                })
+                .response
+                .rect;
+            naturals[i] = ui
+                .ctx()
+                .data(|data| data.get_temp::<f32>(report))
+                .unwrap_or(rect.height());
+        }
+    });
+    let next = naturals.iter().copied().fold(0.0_f32, f32::max);
+    if (next - target).abs() > 0.5 {
+        ui.ctx().data_mut(|data| data.insert_temp(id, next));
+        ui.ctx().request_repaint();
+    }
+}
+
 pub(super) fn card(
     ui: &mut egui::Ui,
     title: &str,
     subtitle: &str,
     content: impl FnOnce(&mut egui::Ui),
 ) {
-    let resp = card_frame(egui::Margin::same(18)).show(ui, |ui| {
+    let resp = show_card_frame(ui, card_frame(egui::Margin::same(18)), |ui| {
         ui.set_min_width(ui.available_width());
         if !title.is_empty() {
             ui.label(medium_text(title, 16.0));
@@ -310,7 +423,7 @@ pub(super) fn card(
     });
     // 外层微发丝玻璃轮廓，与内层高光白边形成双层玻璃切面感
     ui.painter().rect_stroke(
-        resp.response.rect,
+        resp.rect,
         CARD_RADIUS,
         Stroke::new(0.8_f32, Color32::from_rgba_unmultiplied(195, 203, 224, 155)),
         egui::StrokeKind::Outside,
@@ -319,12 +432,12 @@ pub(super) fn card(
 
 /// 无内边距半透玻璃白卡，供顶部带标题栏+下方点阵画布的主角容器使用。
 pub(super) fn card_flush(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) {
-    let resp = card_frame(egui::Margin::ZERO).show(ui, |ui| {
+    let resp = show_card_frame(ui, card_frame(egui::Margin::ZERO), |ui| {
         ui.set_min_width(ui.available_width());
         content(ui);
     });
     ui.painter().rect_stroke(
-        resp.response.rect,
+        resp.rect,
         CARD_RADIUS,
         Stroke::new(0.8_f32, Color32::from_rgba_unmultiplied(195, 203, 224, 155)),
         egui::StrokeKind::Outside,
