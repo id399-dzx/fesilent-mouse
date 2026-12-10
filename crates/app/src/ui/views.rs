@@ -267,33 +267,61 @@ fn content_span(window_width: f32) -> (f32, f32) {
     (margin + (inner - span) * 0.5, span)
 }
 
+/// 品牌标志的 X/Z 组合笔画：以底板中心为原点、底板边长为 1 的凸四边形，
+/// 取自用户上传的图标原图（icons/source/fesilent-user-icon.png）逐行测量。
+const LOGO_STROKES: [[(f32, f32); 4]; 5] = [
+    [
+        (-0.3319, -0.3308),
+        (0.1803, -0.3308),
+        (0.1137, -0.2573),
+        (-0.2707, -0.2573),
+    ],
+    [
+        (0.2431, -0.3308),
+        (0.3526, -0.3308),
+        (-0.2408, 0.3308),
+        (-0.3526, 0.3308),
+    ],
+    [
+        (-0.2293, -0.2021),
+        (-0.1313, -0.2021),
+        (-0.0387, -0.0873),
+        (-0.0886, -0.0312),
+    ],
+    [
+        (0.0725, 0.0371),
+        (0.3204, 0.3308),
+        (0.2178, 0.3308),
+        (0.0209, 0.0926),
+    ],
+    [
+        (-0.1172, 0.2665),
+        (0.1123, 0.2665),
+        (0.1641, 0.3308),
+        (-0.1745, 0.3308),
+    ],
+];
+
+/// 在 `plate` 底板上画 X/Z 标志笔画。
+fn paint_logo_glyph(painter: &egui::Painter, plate: egui::Rect, color: Color32) {
+    let c = plate.center();
+    let side = plate.width().min(plate.height());
+    for stroke in &LOGO_STROKES {
+        let points = stroke
+            .iter()
+            .map(|&(x, y)| c + Vec2::new(x * side, y * side))
+            .collect();
+        painter.add(egui::Shape::convex_polygon(points, color, Stroke::NONE));
+    }
+}
+
 fn brand(ui: &mut egui::Ui, with_name: bool) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 9.0;
         let (rect, _) = ui.allocate_exact_size(Vec2::splat(26.0), egui::Sense::hover());
         let painter = ui.painter();
-        painter.rect_filled(rect, 7.5, PRIMARY);
-        let c = rect.center();
-        let pts = [
-            c + Vec2::new(0.0, -7.0),
-            c + Vec2::new(6.2, -3.5),
-            c + Vec2::new(6.2, 3.5),
-            c + Vec2::new(0.0, 7.0),
-            c + Vec2::new(-6.2, 3.5),
-            c + Vec2::new(-6.2, -3.5),
-        ];
-        for i in 0..6 {
-            painter.line_segment(
-                [pts[i], pts[(i + 1) % 6]],
-                Stroke::new(1.3_f32, Color32::WHITE),
-            );
-        }
-        for i in [1, 3, 5] {
-            painter.line_segment(
-                [c, pts[i]],
-                Stroke::new(1.2_f32, Color32::from_rgb(165, 180, 252)),
-            );
-        }
+        painter.rect_filled(rect, 6.5, PRIMARY);
+        paint_logo_glyph(painter, rect, Color32::WHITE);
         if with_name {
             ui.label(medium_text("Fesilent Mouse", 15.0));
         }
