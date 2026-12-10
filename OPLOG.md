@@ -256,3 +256,4 @@
 | 2026-12-09 | F-1050 预览宣传素材场景与帧缓冲采集（仅预览模式） | FESILENT_UI_PREVIEW_PROMO 虚构设备/名称/地址场景（不露真实电脑名与局域网 IP）、FESILENT_UI_CAPTURE_DIR 帧缓冲读回存 PNG、FESILENT_UI_ZOOM 2 倍渲染、MS_UI_SIZE 窗口尺寸、预览日志输出到 stderr；全部仅在 FESILENT_UI_PREVIEW 下生效 | 通过 | 本次提交 |
 | 2026-12-09 | F-1051 穿越提示着色器：去掉负底数 pow | easeOutBack 里 pow(x-1,3) 底数为负，GLSL 结果未定义（部分驱动 NaN），改为乘法；制作宣传片移植着色器时发现 | 通过 | 本次提交 |
 | 2026-12-10 | F-1052 顶栏品牌标志 | 顶栏 26px 标志由代码画的六边形方块改为用户上传图标里的 X/Z 组合笔画：从 icons/source/fesilent-user-icon.png 逐行测量 5 个凸四边形，按底板边长归一化后用 convex_polygon 绘制；应用图标本已是该标识，未改 | 通过 | 本次提交 |
+| 2026-12-10 | F-1052 本机安装 | 鼠标稳定停在本机 10 秒后替换（备份 dist/install-backups/2026-12-10-before-F-1052）；trusted=true、已自动重连（protocol=4）；cert/key/trust 不变 | 安装完成 | 本次提交 |
