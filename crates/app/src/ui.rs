@@ -50,6 +50,123 @@ fn preview_platform(value: Option<&str>) -> Option<bool> {
     }
 }
 
+/// 预览素材采集：设置 FESILENT_UI_CAPTURE_DIR 后，若目录里出现 `request` 文件
+/// （内容为输出文件名），下一帧绘制完成后读回帧缓冲（物理像素、带透明度）存成 PNG，
+/// 然后删除请求文件。仅预览模式调用。
+fn capture_frame_if_requested(gl: Option<&egui_glow::glow::Context>, window: &Window) {
+    use egui_glow::glow::HasContext as _;
+    let Some(dir) = std::env::var_os("FESILENT_UI_CAPTURE_DIR").map(PathBuf::from) else {
+        return;
+    };
+    let request = dir.join("request");
+    let Ok(name) = std::fs::read_to_string(&request) else {
+        return;
+    };
+    let _ = std::fs::remove_file(&request);
+    let Some(gl) = gl else {
+        return;
+    };
+    let size = window.inner_size();
+    let (w, h) = (size.width as usize, size.height as usize);
+    let mut pixels = vec![0u8; w * h * 4];
+    // SAFETY: 主窗口上下文为当前上下文（刚完成 paint）；缓冲区大小正好容纳 w×h RGBA。
+    unsafe {
+        gl.pixel_store_i32(egui_glow::glow::PACK_ALIGNMENT, 1);
+        gl.read_pixels(
+            0,
+            0,
+            w as i32,
+            h as i32,
+            egui_glow::glow::RGBA,
+            egui_glow::glow::UNSIGNED_BYTE,
+            egui_glow::glow::PixelPackData::Slice(Some(&mut pixels)),
+        );
+    }
+    // GL 原点在左下：逐行翻转；帧缓冲是预乘 alpha，转回直通 alpha 写 PNG。
+    let mut rows = Vec::with_capacity(w * h * 4);
+    for y in (0..h).rev() {
+        for px in pixels[y * w * 4..(y + 1) * w * 4].chunks_exact(4) {
+            let a = px[3];
+            let un = |c: u8| -> u8 {
+                if a == 0 {
+                    0
+                } else {
+                    ((u16::from(c) * 255 + u16::from(a) / 2) / u16::from(a)).min(255) as u8
+                }
+            };
+            rows.extend_from_slice(&[un(px[0]), un(px[1]), un(px[2]), a]);
+        }
+    }
+    let path = dir.join(name.trim());
+    let result = std::fs::File::create(&path)
+        .map_err(|e| e.to_string())
+        .and_then(|file| {
+            let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), w as u32, h as u32);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder
+                .write_header()
+                .and_then(|mut writer| writer.write_image_data(&rows))
+                .map_err(|e| e.to_string())
+        });
+    match result {
+        Ok(()) => {
+            tracing::info!(target: "mouseshare::ui", path = %path.display(), w, h, "已采集预览帧")
+        }
+        Err(error) => tracing::warn!(target: "mouseshare::ui", %error, "采集预览帧失败"),
+    }
+}
+
+/// 宣传片场景（虚构）：已配对的书房 Mac、未配对的客厅 iMac、正在使用的会议室电脑。
+fn populate_promo_nearby(status: &ConnStatus) {
+    for (id, name, model, form, os, busy, ip) in [
+        (
+            "01".repeat(16),
+            "书房 Mac",
+            "Mac mini",
+            3,
+            "macos",
+            false,
+            "192.168.1.32",
+        ),
+        (
+            "c3".repeat(16),
+            "客厅 iMac",
+            "iMac",
+            2,
+            "macos",
+            false,
+            "192.168.1.41",
+        ),
+        (
+            "e7".repeat(16),
+            "会议室电脑",
+            "Windows 台式机",
+            4,
+            "windows",
+            true,
+            "192.168.1.57",
+        ),
+    ] {
+        status.upsert_nearby(ms_net::PeerInfo {
+            device_id: id,
+            name: name.into(),
+            proto_ver: 4,
+            addrs: vec![ip.parse().unwrap_or(std::net::IpAddr::from([127, 0, 0, 1]))],
+            port: 53728,
+            model: Some(model.into()),
+            form: Some(form),
+            os: Some(os.into()),
+            busy,
+        });
+    }
+}
+
+/// 宣传片素材场景（仅预览模式下生效）：全部名称、机型与地址为虚构数据。
+fn preview_promo() -> bool {
+    std::env::var("FESILENT_UI_PREVIEW_PROMO").ok().as_deref() == Some("1")
+}
+
 pub(crate) fn ui_preview_enabled() -> bool {
     preview_platform(std::env::var("FESILENT_UI_PREVIEW").ok().as_deref()).is_some()
 }
@@ -314,7 +431,9 @@ impl DaemonHandle {
                     ConnectionPhase::Discovering
                 },
             );
-            if std::env::var("FESILENT_UI_PREVIEW_DEVICES").ok().as_deref() == Some("1") {
+            if preview_promo() {
+                populate_promo_nearby(&self.status);
+            } else if std::env::var("FESILENT_UI_PREVIEW_DEVICES").ok().as_deref() == Some("1") {
                 // 预览样例：一台已配对、一台未配对、一台旧版本且正在使用。
                 for (id, name, model, form, os, busy) in [
                     (
@@ -879,7 +998,29 @@ impl App {
         if let Some(port) = args.port.filter(|port| *port != 0) {
             cfg.port = Some(port);
         }
-        if ui_preview && std::env::var("FESILENT_UI_PREVIEW_DEVICES").ok().as_deref() == Some("1") {
+        if ui_preview && preview_promo() {
+            // 宣传片场景（虚构）：本机为 Windows 笔记本，右侧是书房 Mac，左侧是会议室电脑。
+            crate::device_model::set_local_for_preview(crate::device_model::DeviceModel {
+                form: crate::device_model::DeviceForm::Laptop,
+                name: "Windows 笔记本".into(),
+            });
+            crate::device_model::set_computer_name_for_preview("DESKTOP-PROMO");
+            cfg.device_name = Some("我的笔记本".into());
+            cfg.onboarding_done = true;
+            for (fingerprint, name, side) in [
+                ([1; 32], "书房 Mac", ms_proto::Edge::Right),
+                ([0xe7; 32], "会议室电脑", ms_proto::Edge::Left),
+            ] {
+                let _ = cfg
+                    .devices
+                    .upsert_authenticated(fingerprint, name, None, side);
+            }
+            let _ = cfg
+                .devices
+                .select(&ms_core::topology::DeviceId::from_fingerprint([1; 32]).to_string());
+        } else if ui_preview
+            && std::env::var("FESILENT_UI_PREVIEW_DEVICES").ok().as_deref() == Some("1")
+        {
             for (fingerprint, name, side) in [
                 ([1; 32], "书房电脑 · 预览", ms_proto::Edge::Right),
                 ([2; 32], "笔记本 · 预览", ms_proto::Edge::Left),
@@ -902,6 +1043,21 @@ impl App {
                     handle.running.store(true, Ordering::Release);
                     handle.status.set_connected(true);
                     handle.status.set_rtt_ms(3);
+                    if preview_promo() {
+                        populate_promo_nearby(&handle.status);
+                        handle.status.set_peer_fingerprint([1; 32]);
+                        handle.status.set_peer_model(
+                            [1; 32],
+                            crate::device_model::DeviceModel {
+                                form: crate::device_model::DeviceForm::CompactDesktop,
+                                name: "Mac mini".into(),
+                            },
+                        );
+                        handle.status.set_screens(crate::status::ScreenPair {
+                            local: (1600.0, 1000.0),
+                            peer: (2560.0, 1440.0),
+                        });
+                    }
                 }
                 Some("reconnecting") => {
                     handle.running.store(true, Ordering::Release);
@@ -1151,6 +1307,9 @@ impl App {
             }
         }
         egui_glow.paint(gl_window.window());
+        if self.ui_preview {
+            capture_frame_if_requested(self.gl.as_deref(), gl_window.window());
+        }
         gl_window.swap_buffers();
         if self.hide_requested {
             self.hide_requested = false;
@@ -1200,6 +1359,15 @@ impl App {
         let gl = Arc::new(gl);
         let egui_glow = egui_glow::EguiGlow::new(event_loop, gl.clone(), None, None, true);
         install_cjk_font(&egui_glow.egui_ctx);
+        // 预览素材采集：FESILENT_UI_ZOOM=2 以 2 倍像素渲染同一布局（1x 显示器上取得高清素材）。
+        if self.ui_preview
+            && let Some(zoom) = std::env::var("FESILENT_UI_ZOOM")
+                .ok()
+                .and_then(|v| v.parse::<f32>().ok())
+                .filter(|z| (0.5..=4.0).contains(z))
+        {
+            egui_glow.egui_ctx.set_zoom_factor(zoom);
+        }
         views::install_theme(&egui_glow.egui_ctx, gl_window.native_material);
 
         // egui 请求重绘 → 经 proxy 转成 UserEvent::Repaint
@@ -1427,6 +1595,12 @@ impl ApplicationHandler<UserEvent> for App {
                 self.redraw();
             }
             UserEvent::LocalAddressesChanged(addresses) => {
+                // 宣传片场景不露出真实局域网地址。
+                let addresses = if self.ui_preview && preview_promo() {
+                    vec!["192.168.1.20".to_owned()]
+                } else {
+                    addresses
+                };
                 if self.local_ips != addresses {
                     self.local_ips = addresses;
                     self.redraw();

@@ -50,9 +50,15 @@ pub fn local() -> Option<&'static DeviceModel> {
 
 /// 电脑名（局域网列表里给其他设备看的名字）。macOS 取「共享」里的电脑名，
 /// Windows 取 COMPUTERNAME；都取不到时用主机名，最后回落为型号名。
+static COMPUTER_NAME: OnceLock<String> = OnceLock::new();
+
+/// 预览/宣传素材用：指定电脑名，避免截图露出真实主机名（已读取则不覆盖）。
+pub fn set_computer_name_for_preview(name: &str) {
+    let _ = COMPUTER_NAME.set(name.to_owned());
+}
+
 pub fn computer_name() -> &'static str {
-    static NAME: OnceLock<String> = OnceLock::new();
-    NAME.get_or_init(|| {
+    COMPUTER_NAME.get_or_init(|| {
         #[cfg(target_os = "macos")]
         let name = std::process::Command::new("/usr/sbin/scutil")
             .args(["--get", "ComputerName"])
@@ -72,6 +78,11 @@ pub fn computer_name() -> &'static str {
             })
             .unwrap_or_else(|| local_or_detect().name.clone())
     })
+}
+
+/// 预览/宣传素材用：在识别前指定本机机型（已识别则不覆盖）。
+pub fn set_local_for_preview(model: DeviceModel) {
+    let _ = LOCAL.set(model);
 }
 
 /// 本机机型，尚未识别时就地识别（阻塞约 70ms，只在后台线程调用）。

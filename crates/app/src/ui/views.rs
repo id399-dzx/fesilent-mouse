@@ -302,6 +302,10 @@ fn brand(ui: &mut egui::Ui, with_name: bool) {
 
 impl App {
     pub(super) fn draw(&mut self, ctx: &egui::Context) {
+        // 预览素材采集模式下保持低频重绘，让采集请求能在下一帧被处理。
+        if self.ui_preview && std::env::var_os("FESILENT_UI_CAPTURE_DIR").is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(150));
+        }
         if self.quitting || self.pending_forget_device.is_some() || self.forget_all_pending {
             egui::CentralPanel::default().show(ctx, |ui| {
                 ui.spinner();
