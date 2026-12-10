@@ -350,8 +350,13 @@ async fn run_async(
     let trust_path = data_dir().map(|d| d.join("trust.json"));
     // 互控启用期间常驻广播与浏览，界面「附近的设备」和自动连接都读这份结果。
     // 失败（无网卡/多播被拦）不阻止手动直连。
+    let local_name = config
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .local_display_name();
     let mut nearby = match crate::nearby::NearbyService::start(
         &discovery_id(&id),
+        local_name,
         args.connect.is_none().then_some(port),
         Arc::clone(&status),
     )

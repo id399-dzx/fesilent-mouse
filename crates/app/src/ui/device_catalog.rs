@@ -69,6 +69,8 @@ impl App {
                     .color(MUTED),
             );
             ui.add_space(10.0);
+            self.draw_local_device_row(ui, cfg, dirty);
+            ui.add_space(6.0);
 
             let list_origin_y = ui.cursor().min.y;
             self.motion.device_list.begin_frame(
@@ -185,6 +187,103 @@ impl App {
                 ui.ctx().request_repaint();
             }
         });
+    }
+
+    /// 「我的设备」顶部的本机行：本机名字（可重命名）与机型、系统、电脑名等详情。
+    fn draw_local_device_row(&mut self, ui: &mut egui::Ui, cfg: &mut Config, dirty: &mut bool) {
+        let model = crate::device_model::local();
+        let form = model.map_or(crate::device_model::DeviceForm::Display, |m| m.form);
+        let editing_id = ui.id().with("local_name_editing");
+        let editing = ui
+            .ctx()
+            .data_mut(|data| data.get_temp::<bool>(editing_id))
+            .unwrap_or(false);
+        let name = cfg.local_display_name();
+        egui::Frame::new()
+            .fill(SURFACE_SUBTLE)
+            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+            .corner_radius(12)
+            .inner_margin(egui::Margin::symmetric(12, 10))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.allocate_ui_with_layout(
+                    Vec2::new(ui.available_width(), 40.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        device_glyph(ui, form, false);
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                ui.add(egui::Label::new(medium_text(&name, 14.0)).truncate());
+                                tag_pill(ui, "本机", PURPLE, Color32::WHITE);
+                            });
+                            let os = if self.is_mac_ui() { "macOS" } else { "Windows" };
+                            let mut parts = Vec::new();
+                            if let Some(model) = model {
+                                parts.push(model.name.clone());
+                            }
+                            parts.push(os.to_owned());
+                            let computer = crate::device_model::computer_name();
+                            if computer != name {
+                                parts.push(format!("电脑名 {computer}"));
+                            }
+                            ui.label(RichText::new(parts.join(" · ")).size(12.0).color(MUTED));
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if compact_button(ui, if editing { "完成" } else { "重命名" }).clicked()
+                            {
+                                ui.ctx()
+                                    .data_mut(|data| data.insert_temp(editing_id, !editing));
+                            }
+                        });
+                    },
+                );
+                if editing {
+                    ui.add_space(8.0);
+                    editor_row(ui, "名称", |ui| {
+                        let draft_id = ui.id().with("local_name_draft");
+                        let mut draft = ui
+                            .ctx()
+                            .data_mut(|data| data.get_temp::<String>(draft_id))
+                            .unwrap_or_else(|| name.clone());
+                        let response = ui.add_sized(
+                            [ui.available_width(), 30.0],
+                            egui::TextEdit::singleline(&mut draft)
+                                .char_limit(40)
+                                .hint_text("例如：书房 Mac"),
+                        );
+                        if response.changed() {
+                            ui.ctx()
+                                .data_mut(|data| data.insert_temp(draft_id, draft.clone()));
+                        }
+                        let cancel =
+                            response.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape));
+                        if cancel {
+                            ui.ctx().data_mut(|data| data.remove::<String>(draft_id));
+                            response.surrender_focus();
+                        } else if response.lost_focus() {
+                            ui.ctx().data_mut(|data| data.remove::<String>(draft_id));
+                            let trimmed = draft.trim();
+                            // 清空或改回电脑名即恢复默认（跟随电脑名）。
+                            let next = (!trimmed.is_empty()
+                                && trimmed != crate::device_model::computer_name())
+                            .then(|| trimmed.to_owned());
+                            if next != cfg.device_name {
+                                cfg.device_name = next;
+                                *dirty = true;
+                                self.connection_notice = Some(format!(
+                                    "本机名称已改为「{}」；附近设备在下次启用互控时看到新名字。",
+                                    cfg.local_display_name()
+                                ));
+                            }
+                            ui.ctx()
+                                .data_mut(|data| data.insert_temp(editing_id, false));
+                        }
+                    });
+                }
+            });
     }
 
     /// 设备行首行：状态点、名称、标签，右侧「编辑」「连接」。返回是否切换编辑区展开。

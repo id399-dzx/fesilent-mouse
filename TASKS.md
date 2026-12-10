@@ -211,3 +211,4 @@
 | F-1044 | 修复 Windows WGL 下穿越浮层被透明检测拦截 | fmt/clippy/test 全绿；透明配置判定单测 | 待人工 | 需 Windows 真机确认浮层出现且背景透明（H-2） |
 | F-1045 | 修复 Windows 穿越浮层隐形（winit 分层窗口未设属性） | Windows 目标 clippy/check；fmt/test 全绿 | 待人工 | 需 Windows 真机确认浮层可见且背景透明（H-2） |
 | F-1046 | 穿越浮层限帧约60FPS，消除 Windows 上的狂刷卡顿 | fmt/clippy/test 全绿；Mac 实时演示帧统计 77帧/1.36s、均17.6ms | 待人工 | Windows 真机看日志「穿越提示动画帧统计」应约 80 帧、间隔约 16ms，并看两行「GL 显卡」是否同一块卡（H-2） |
+| F-1047 | 空间排列只显示名字与系统；本机可命名，详情移到我的设备 | fmt/clippy/test 全绿；预览截图确认显示与重命名 | 已完成 | - |

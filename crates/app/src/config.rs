@@ -132,6 +132,20 @@ fn default_scroll_speed() -> f64 {
 }
 
 /// 把纵向滚轮倍率规范到 `1.0..=3.0` 的 0.1 档位。
+impl Config {
+    /// 本机显示名：用户命名优先，否则用电脑名。
+    pub fn local_display_name(&self) -> String {
+        self.device_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map_or_else(
+                || crate::device_model::computer_name().to_owned(),
+                str::to_owned,
+            )
+    }
+}
+
 pub(crate) fn normalize_scroll_speed(value: f64) -> f64 {
     if !value.is_finite() {
         return default_scroll_speed();
@@ -189,6 +203,9 @@ pub struct Config {
     /// 光标穿过屏幕边界时在落点播放穿越提示动画（默认开）。
     #[serde(default = "default_true")]
     pub crossing_effect: bool,
+    /// 用户给本机起的名字（空间排列、附近设备广播使用）；未设置时用电脑名。
+    #[serde(default)]
+    pub device_name: Option<String>,
     /// 打开软件即自动开始互控，由设置中的复选框决定。
     #[serde(default)]
     pub auto_start: bool,
@@ -230,6 +247,7 @@ impl Default for Config {
             swap_modifiers: true,
             smooth_scroll: true,
             crossing_effect: true,
+            device_name: None,
             auto_start: false,
             clipboard: true,
             edge_push: default_edge_push(),
@@ -407,6 +425,7 @@ mod tests {
             "缺失的 smooth_scroll 应默认 true（旧配置升级后默认平滑）"
         );
         assert!(cfg.crossing_effect, "缺失的 crossing_effect 应默认开启");
+        assert_eq!(cfg.device_name, None, "缺失的 device_name 应回落为电脑名");
         assert_eq!(cfg.connect, None);
         assert_eq!(cfg.edge_push, 100.0, "缺失的 edge_push 应默认 100");
         assert_eq!(cfg.return_push, 60.0, "缺失的 return_push 应默认 60");

@@ -31,8 +31,10 @@ pub struct NearbyService {
 impl NearbyService {
     /// 启动浏览；`port` 为 Some 时同时广播本机（手动直连模式端口随机，不广播）。
     /// 须在 tokio 运行时内调用。
+    /// `name` 为本机显示名（用户命名，未设置时为电脑名）。
     pub async fn start(
         own_id: &str,
+        name: String,
         port: Option<u16>,
         status: Arc<ConnStatus>,
     ) -> Result<Self, String> {
@@ -44,7 +46,7 @@ impl NearbyService {
                     .map_err(|e| e.to_string())?;
                 let ad = Advertisement {
                     device_id: own_id.to_owned(),
-                    name: crate::device_model::computer_name().to_owned(),
+                    name,
                     model: model.name.clone(),
                     form: model.form.code(),
                     os: local_os().to_owned(),

@@ -1678,12 +1678,13 @@ impl App {
         let aspect = |(w, h): (f32, f32)| (h > 0.0).then_some(w / h);
         let local_model = crate::device_model::local();
         let local_os = if mac_ui { "macOS" } else { "Windows" };
+        // 空间排列只显示名字与系统；机型、电脑名等详情在「我的设备」里。
+        let local_name = cfg.local_display_name();
         draw_screen(
             &painter,
             frame.windows_rect,
             &ScreenVisual {
-                title: local_model
-                    .map_or(if mac_ui { "Mac" } else { "Windows" }, |m| m.name.as_str()),
+                title: &local_name,
                 badge: local_os,
                 role: "本机",
                 form: local_model.map_or(crate::device_model::DeviceForm::Display, |m| m.form),
@@ -1703,7 +1704,7 @@ impl App {
             frame.mac_rect,
             &ScreenVisual {
                 title: peer_name,
-                badge: peer_model.as_ref().map_or(peer_os, |m| m.name.as_str()),
+                badge: peer_os,
                 role: "当前连接目标",
                 form: peer_model
                     .as_ref()
