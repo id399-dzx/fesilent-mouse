@@ -252,6 +252,7 @@ pub(super) async fn receive_in_dir(
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
     use super::*;
     use ms_net::{Endpoint, Identity};
 
