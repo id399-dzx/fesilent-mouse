@@ -61,6 +61,11 @@ fn main() -> ExitCode {
 
     // 隔离预览先于所有副作用入口：不初始化文件日志，也不能意外进入自检、录制或 daemon。
     if ui::ui_preview_enabled() {
+        // 预览只把日志打到标准错误，不写日志文件，便于单机查看渲染帧统计等诊断信息。
+        let _ = tracing_subscriber::fmt()
+            .with_writer(std::io::stderr)
+            .with_ansi(false)
+            .try_init();
         return if ui::run(args, None, None) {
             ExitCode::SUCCESS
         } else {

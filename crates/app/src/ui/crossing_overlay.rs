@@ -5,7 +5,7 @@
 //! 首次穿越时创建并复用。系统「减弱动态效果」开启时只淡入淡出一个光圈。
 
 use std::num::NonZeroU32;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use egui_glow::glow::{self, HasContext as _};
 use glutin::config::GlConfig as _;
@@ -24,6 +24,9 @@ const DEPTH: f64 = 260.0;
 const DURATION: f32 = 1.35;
 /// 减弱动态效果时的时长（秒）。
 const REDUCED_DURATION: f32 = 0.7;
+/// 浮层帧间隔（约 60 FPS）。自己定时、不依赖 SwapInterval：Windows 分层窗口上
+/// 驱动常忽略垂直同步，不限速会变成每秒数百帧的重绘，拖慢 DWM 与光标。
+const FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
 
 /// 平台全局坐标系中的矩形：macOS 为逻辑点，Windows 为物理像素（左上原点）。
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -387,6 +390,13 @@ fn transparency_rank(supports: Option<bool>, alpha_bits: u8, compositor_alpha: b
 /// 平台坐标是否为物理像素（Windows）。macOS 为逻辑点。
 const PHYSICAL_COORDS: bool = cfg!(target_os = "windows");
 
+#[derive(Debug, Default, Clone, Copy)]
+struct FrameStats {
+    frames: u32,
+    draw_total_ms: f64,
+    draw_max_ms: f64,
+}
+
 pub(super) struct CrossingOverlay {
     window: Window,
     gl_context: glutin::context::PossiblyCurrentContext,
@@ -398,6 +408,17 @@ pub(super) struct CrossingOverlay {
     /// 落点（平台坐标）。
     anchor: (f64, f64),
     reduced_motion: bool,
+    /// 下一帧到期时间；None 表示没有动画在播放。
+    next_frame_at: Option<Instant>,
+    /// 已请求重绘、尚未收到 RedrawRequested：期间不再请求，也不让事件循环空转。
+    redraw_pending: bool,
+    /// 上次请求的窗口尺寸，尺寸不变时不再触发 resize。
+    requested_size: Option<(f64, f64)>,
+    /// 本次动画的帧统计（动画结束时写一行日志）。
+    stats: FrameStats,
+    /// 演示/截图用环境变量，启动时读一次。
+    demo_freeze: Option<f32>,
+    demo_cursor: bool,
 }
 
 impl CrossingOverlay {
@@ -495,10 +516,14 @@ impl CrossingOverlay {
         let gl_context = not_current
             .make_current(&gl_surface)
             .map_err(|e| format!("激活浮层 GL 上下文失败：{e}"))?;
-        let _ = gl_surface.set_swap_interval(
-            &gl_context,
-            glutin::surface::SwapInterval::Wait(NonZeroU32::MIN),
-        );
+        // Windows 由 FRAME_INTERVAL 自己定时，交换缓冲不再等垂直同步，避免阻塞 UI 线程；
+        // macOS 保持垂直同步。
+        let interval = if cfg!(target_os = "windows") {
+            glutin::surface::SwapInterval::DontWait
+        } else {
+            glutin::surface::SwapInterval::Wait(NonZeroU32::MIN)
+        };
+        let _ = gl_surface.set_swap_interval(&gl_context, interval);
         // SAFETY: 用本浮层 glutin display 的 proc 加载器构造 glow 上下文（当前上下文即本浮层）。
         let gl = unsafe {
             glow::Context::from_loader_function(|s| {
@@ -508,6 +533,7 @@ impl CrossingOverlay {
             })
         };
         let pipeline = build_pipeline(&gl)?;
+        log_gl_renderer(&gl, "穿越提示浮层");
         let _ = window.set_cursor_hittest(false);
         configure_native(&window);
         Ok(Self {
@@ -520,6 +546,14 @@ impl CrossingOverlay {
             placement: None,
             anchor: (0.0, 0.0),
             reduced_motion: false,
+            next_frame_at: None,
+            redraw_pending: false,
+            requested_size: None,
+            stats: FrameStats::default(),
+            demo_freeze: std::env::var("FESILENT_DEMO_FREEZE")
+                .ok()
+                .and_then(|v| v.parse::<f32>().ok()),
+            demo_cursor: std::env::var_os("FESILENT_DEMO_CROSSING").is_some(),
         })
     }
 
@@ -552,25 +586,77 @@ impl CrossingOverlay {
             return;
         };
         let rect = placement.window;
+        // 尺寸只在换到不同缩放的显示器或贴边方向变化时才改，避免每次触发都走 resize。
+        let resize = self.requested_size != Some((rect.w, rect.h));
         if PHYSICAL_COORDS {
             self.window
                 .set_outer_position(winit::dpi::PhysicalPosition::new(rect.x, rect.y));
-            let _ = self
-                .window
-                .request_inner_size(winit::dpi::PhysicalSize::new(rect.w, rect.h));
+            if resize {
+                let _ = self
+                    .window
+                    .request_inner_size(winit::dpi::PhysicalSize::new(rect.w, rect.h));
+            }
         } else {
             self.window
                 .set_outer_position(winit::dpi::LogicalPosition::new(rect.x, rect.y));
-            let _ = self
-                .window
-                .request_inner_size(winit::dpi::LogicalSize::new(rect.w, rect.h));
+            if resize {
+                let _ = self
+                    .window
+                    .request_inner_size(winit::dpi::LogicalSize::new(rect.w, rect.h));
+            }
         }
+        self.requested_size = Some((rect.w, rect.h));
+        if self.started.is_some() {
+            // 上一次动画被新的穿越打断，先把它的统计写出来。
+            self.log_stats("interrupted");
+        }
+        let now = Instant::now();
         self.placement = Some(placement);
         self.anchor = (x, y);
         self.reduced_motion = reduced_motion;
-        self.started = Some(Instant::now());
+        self.started = Some(now);
+        self.stats = FrameStats::default();
+        self.next_frame_at = Some(now);
         show_native(&self.window);
+    }
+
+    /// 下一帧已到期且尚未请求重绘。
+    pub(super) fn frame_due(&self, now: Instant) -> bool {
+        !self.redraw_pending && self.next_frame_at.is_some_and(|due| now >= due)
+    }
+
+    /// 请求一次重绘（到期时由事件循环调用）。
+    pub(super) fn request_frame(&mut self) {
+        self.redraw_pending = true;
         self.window.request_redraw();
+    }
+
+    /// 事件循环应在何时醒来画下一帧；已请求重绘或没有动画时为 None。
+    pub(super) fn next_wake(&self) -> Option<Instant> {
+        if self.redraw_pending {
+            None
+        } else {
+            self.next_frame_at
+        }
+    }
+
+    fn log_stats(&self, outcome: &str) {
+        let Some(started) = self.started else {
+            return;
+        };
+        let s = self.stats;
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let frames = s.frames.max(1);
+        tracing::info!(
+            target: "mouseshare::ui",
+            outcome,
+            frames = s.frames,
+            elapsed_ms = format_args!("{elapsed_ms:.0}"),
+            avg_interval_ms = format_args!("{:.1}", elapsed_ms / f64::from(frames)),
+            avg_draw_ms = format_args!("{:.2}", s.draw_total_ms / f64::from(frames)),
+            max_draw_ms = format_args!("{:.2}", s.draw_max_ms),
+            "穿越提示动画帧统计"
+        );
     }
 
     pub(super) fn resized(&self, size: winit::dpi::PhysicalSize<u32>) {
@@ -581,15 +667,18 @@ impl CrossingOverlay {
         );
     }
 
-    /// 绘制一帧；动画结束时隐藏浮层。调用后当前 GL 上下文是浮层的。
-    pub(super) fn draw(&mut self) {
+    /// 绘制一帧；动画结束时隐藏浮层。`make_current` 为 false 时调用方保证浮层上下文
+    /// 已是当前上下文。返回后当前 GL 上下文是浮层的。
+    pub(super) fn draw(&mut self, make_current: bool) {
+        self.redraw_pending = false;
         let (Some(started), Some(placement)) = (self.started, self.placement) else {
+            self.next_frame_at = None;
             return;
         };
+        let frame_start = Instant::now();
         // 演示/截图用：FESILENT_DEMO_FREEZE=秒 把动画定格在该时刻（发布环境无此变量）。
-        let t = std::env::var("FESILENT_DEMO_FREEZE")
-            .ok()
-            .and_then(|v| v.parse::<f32>().ok())
+        let t = self
+            .demo_freeze
             .unwrap_or_else(|| started.elapsed().as_secs_f32());
         let duration = if self.reduced_motion {
             REDUCED_DURATION
@@ -597,11 +686,14 @@ impl CrossingOverlay {
             DURATION
         };
         if t >= duration {
+            self.log_stats("finished");
             self.started = None;
+            self.next_frame_at = None;
             hide_native(&self.window);
             return;
         }
-        if self.gl_context.make_current(&self.gl_surface).is_err() {
+        if make_current && self.gl_context.make_current(&self.gl_surface).is_err() {
+            self.next_frame_at = Some(frame_start + FRAME_INTERVAL);
             return;
         }
         let size = self.window.inner_size();
@@ -617,8 +709,7 @@ impl CrossingOverlay {
         };
         let anchor = to_gl(self.anchor.0, self.anchor.1);
         // 演示模式下真实光标不在落点，固定为落点稍向屏内处，便于单机查看效果。
-        let demo = std::env::var_os("FESILENT_DEMO_CROSSING").is_some();
-        let cursor = if demo {
+        let cursor = if self.demo_cursor {
             let inward = 30.0 * scale as f32;
             match placement.edge {
                 CrossedEdge::Left => [anchor[0] + inward, anchor[1]],
@@ -663,8 +754,25 @@ impl CrossingOverlay {
             gl.use_program(None);
         }
         let _ = self.gl_surface.swap_buffers(&self.gl_context);
-        self.window.request_redraw();
+        let draw_ms = frame_start.elapsed().as_secs_f64() * 1000.0;
+        self.stats.frames += 1;
+        self.stats.draw_total_ms += draw_ms;
+        self.stats.draw_max_ms = self.stats.draw_max_ms.max(draw_ms);
+        // 下一帧按本帧开始时间排期，由事件循环在 about_to_wait 里到点请求重绘。
+        self.next_frame_at = Some(frame_start + FRAME_INTERVAL);
     }
+}
+
+/// 记录 GL 上下文所在显卡，排查双显卡机器上的跨显卡拷贝。
+pub(super) fn log_gl_renderer(gl: &glow::Context, which: &str) {
+    // SAFETY: 调用方保证 gl 对应的上下文是当前上下文；只读取驱动字符串。
+    let (vendor, renderer) = unsafe {
+        (
+            gl.get_parameter_string(glow::VENDOR),
+            gl.get_parameter_string(glow::RENDERER),
+        )
+    };
+    tracing::info!(target: "mouseshare::ui", which, %vendor, %renderer, "GL 显卡");
 }
 
 fn platform_cursor() -> Option<(f64, f64)> {

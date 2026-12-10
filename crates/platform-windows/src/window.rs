@@ -77,19 +77,29 @@ pub fn configure_overlay(hwnd: isize) -> bool {
     ensure_layered_visible(hwnd)
 }
 
-/// 窗口带 `WS_EX_LAYERED` 时设置分层属性（不透明度 255、`LWA_ALPHA`），否则分层
-/// 窗口不显示。没有分层样式时不做任何事。返回窗口此刻是否可显示。
+/// 窗口带 `WS_EX_LAYERED` 时确保分层属性为不透明度 255 + `LWA_ALPHA`，否则分层
+/// 窗口不显示。已是该属性时不重复设置（重复设置会让 DWM 重建分层状态）；没有分层
+/// 样式时不做任何事。返回窗口此刻是否可显示。
 fn ensure_layered_visible(hwnd: isize) -> bool {
     use windows::Win32::Foundation::{COLORREF, HWND};
     use windows::Win32::UI::WindowsAndMessaging::{
-        GWL_EXSTYLE, GetWindowLongPtrW, LWA_ALPHA, SetLayeredWindowAttributes, WS_EX_LAYERED,
+        GWL_EXSTYLE, GetLayeredWindowAttributes, GetWindowLongPtrW,
+        LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, SetLayeredWindowAttributes, WS_EX_LAYERED,
     };
     let handle = HWND(hwnd as *mut core::ffi::c_void);
-    // SAFETY: handle 为本进程 UI 线程上存活的窗口句柄；读取扩展样式并设置分层属性，
-    // 不传递任何指针。
+    // SAFETY: handle 为本进程 UI 线程上存活的窗口句柄；读取扩展样式与分层属性
+    // （输出参数指向栈上变量，系统在调用返回前写完且不保留指针），必要时设置分层属性。
     unsafe {
         let style = GetWindowLongPtrW(handle, GWL_EXSTYLE);
         if style & (WS_EX_LAYERED.0 as isize) == 0 {
+            return true;
+        }
+        let mut key = COLORREF(0);
+        let mut alpha = 0u8;
+        let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
+        let current =
+            GetLayeredWindowAttributes(handle, Some(&mut key), Some(&mut alpha), Some(&mut flags));
+        if current.is_ok() && alpha == 255 && flags.contains(LWA_ALPHA) {
             return true;
         }
         SetLayeredWindowAttributes(handle, COLORREF(0), 255, LWA_ALPHA).is_ok()

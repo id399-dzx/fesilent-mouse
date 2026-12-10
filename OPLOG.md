@@ -247,3 +247,4 @@
 | 2026-12-09 | F-1043 本机安装 | 13:04 安装完成；重复的后台安装任务又执行了一次相同版本，覆盖了备份目录中的「Fesilent Mouse.app」，上一版完好保存在 dist/install-backups/2026-12-09-before-F-1043/replaced-Fesilent Mouse.app；trusted=true、已重连、cert/key/trust 不变 | 安装完成；待双机实测穿越效果 | 本次提交 |
 | 2026-12-09 | F-1044 修复 Windows WGL 下穿越浮层被透明检测拦截 | WGL 不报告 supports_transparency；改为按透明能力排序挑配置，Windows 上有 8 位 alpha 即可用（DWM 合成），只在完全无 alpha 或非合成平台明确不支持时放弃 | 通过 | 本次提交 |
 | 2026-12-09 | F-1045 修复 Windows 穿越浮层隐形（winit 分层窗口未设属性） | winit 0.30.13 的 set_cursor_hittest(false) 加 WS_EX_LAYERED 却不调用 SetLayeredWindowAttributes，分层窗口不显示；配置浮层与每次显示前补设 255+LWA_ALPHA，并更正原注释（根因由用户在 Windows 端定位） | 通过 | 本次提交 |
+| 2026-12-09 | F-1046 穿越浮层限帧约60FPS，消除 Windows 上的狂刷卡顿 | 浮层自定时 16.7ms、about_to_wait 统一请求重绘与唤醒；Windows 交换不等垂直同步；只在窗口切换时 make_current；尺寸不变不 resize；分层属性已是 255+LWA_ALPHA 不重设；演示环境变量启动时缓存；浮层唤醒不触发主窗口重绘；记录 GL 显卡与帧耗时；预览模式日志输出到 stderr（分析由用户在 Windows 端定位） | 通过 | 本次提交 |

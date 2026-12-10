@@ -815,6 +815,11 @@ struct App {
     /// 穿越提示浮层（首次穿越时创建）；创建失败后不再重试。
     crossing_overlay: Option<crossing_overlay::CrossingOverlay>,
     crossing_overlay_failed: bool,
+    /// 当前绑定的是浮层的 GL 上下文：只在两个窗口之间切换时才 make_current
+    /// （Windows WGL 上重复 make_current 也会触发驱动同步）。
+    overlay_context_current: bool,
+    /// 主窗口自己的下一次唤醒时间：浮层定时器把事件循环叫醒时，主窗口未到期就不重绘。
+    main_wake_at: Option<std::time::Instant>,
     gl: Option<Arc<egui_glow::glow::Context>>,
     egui_glow: Option<egui_glow::EguiGlow>,
     tray: Option<TrayIcon>,
@@ -912,6 +917,8 @@ impl App {
             gl_window: None,
             crossing_overlay: None,
             crossing_overlay_failed: false,
+            overlay_context_current: false,
+            main_wake_at: None,
             gl: None,
             egui_glow: None,
             tray: None,
@@ -1118,7 +1125,10 @@ impl App {
         else {
             return;
         };
-        gl_window.make_current();
+        if self.overlay_context_current {
+            gl_window.make_current();
+            self.overlay_context_current = false;
+        }
         egui_glow.run(gl_window.window(), |ctx| self.draw(ctx));
         if let Some(gl) = &self.gl {
             use egui_glow::glow::HasContext as _;
@@ -1178,6 +1188,7 @@ impl App {
                     .unwrap_or(std::ptr::null())
             })
         };
+        crossing_overlay::log_gl_renderer(&gl, "主窗口");
         let gl = Arc::new(gl);
         let egui_glow = egui_glow::EguiGlow::new(event_loop, gl.clone(), None, None, true);
         install_cjk_font(&egui_glow.egui_ctx);
@@ -1219,7 +1230,11 @@ impl App {
         if self.crossing_overlay.is_none() {
             // SAFETY: 在事件循环回调（主线程、循环活跃）中创建浮层 GL 上下文。
             match unsafe { crossing_overlay::CrossingOverlay::new(event_loop) } {
-                Ok(overlay) => self.crossing_overlay = Some(overlay),
+                Ok(overlay) => {
+                    // 创建时浮层上下文已设为当前。
+                    self.crossing_overlay = Some(overlay);
+                    self.overlay_context_current = true;
+                }
                 Err(error) => {
                     tracing::warn!(target: "mouseshare::ui", %error, "穿越提示浮层不可用，本次运行不再尝试");
                     self.crossing_overlay_failed = true;
@@ -1291,7 +1306,10 @@ impl ApplicationHandler<UserEvent> for App {
             && overlay.id() == id
         {
             match event {
-                WindowEvent::RedrawRequested => overlay.draw(),
+                WindowEvent::RedrawRequested => {
+                    overlay.draw(!self.overlay_context_current);
+                    self.overlay_context_current = true;
+                }
                 WindowEvent::Resized(size) => overlay.resized(size),
                 _ => {}
             }
@@ -1392,8 +1410,37 @@ impl ApplicationHandler<UserEvent> for App {
         }
     }
 
+    /// 每轮事件处理完、即将休眠前：穿越浮层到期就请求一帧，并把下一帧时间并入唤醒时间。
+    /// 放在这里而不是 new_events：trigger/draw 都发生在 new_events 之后，且 Windows 上
+    /// 事件循环常因其他消息醒来（WaitCancelled），这里每轮都会检查。
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(overlay) = self.crossing_overlay.as_mut() else {
+            return;
+        };
+        if overlay.frame_due(std::time::Instant::now()) {
+            overlay.request_frame();
+        }
+        if let Some(wake) = overlay.next_wake() {
+            let cf = match event_loop.control_flow() {
+                ControlFlow::Poll => ControlFlow::Poll,
+                ControlFlow::Wait => ControlFlow::WaitUntil(wake),
+                ControlFlow::WaitUntil(at) => ControlFlow::WaitUntil(at.min(wake)),
+            };
+            event_loop.set_control_flow(cf);
+        }
+    }
+
     fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: StartCause) {
         let hidden = !self.window_visible || self.window_occluded;
+        let now = std::time::Instant::now();
+        let main_due = self.main_wake_at.is_none_or(|at| now >= at);
+        // 只是穿越浮层的定时器到期：主窗口保持原排期，不重绘也不推迟。
+        if matches!(cause, StartCause::ResumeTimeReached { .. }) && !main_due {
+            if let Some(at) = self.main_wake_at {
+                event_loop.set_control_flow(ControlFlow::WaitUntil(at));
+            }
+            return;
+        }
         if let StartCause::ResumeTimeReached { .. } = cause {
             if hidden {
                 // 隐藏态不请求系统重绘，只做轻量同步（redraw 内部会提前返回）。
@@ -1413,6 +1460,11 @@ impl ApplicationHandler<UserEvent> for App {
             ControlFlow::WaitUntil(t)
         } else {
             ControlFlow::Wait
+        };
+        self.main_wake_at = match cf {
+            ControlFlow::WaitUntil(at) => Some(at),
+            ControlFlow::Poll => Some(now),
+            ControlFlow::Wait => None,
         };
         event_loop.set_control_flow(cf);
     }
