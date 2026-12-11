@@ -1019,24 +1019,53 @@ struct InputPerformance {
     clock: Option<std::time::Instant>,
     /// 上一帧统计过的移动序号：对端经可靠流补发的兜底帧与数据报同序号，不重复计入。
     last_motion_seq: Option<u32>,
+    /// 停手 ≥200ms 后第一帧的单程额外延迟（M4，判断 P2 预唤醒是否值得做）。
+    resume_first: LatencyHistogram,
+    /// 同一次恢复后第 5 帧的单程额外延迟：与首帧同一基准，两者之差即「唤醒代价」，
+    /// 不受长时间停顿中两端时钟漂移影响。
+    resume_settled: LatencyHistogram,
+    /// 距最近一次恢复已到达的帧数（含首帧）；None 表示本次恢复的统计已完成或尚未恢复。
+    since_resume: Option<u8>,
 }
+
+/// 恢复后第几帧视为无线已唤醒的稳定态。
+const RESUME_SETTLED_FRAME: u8 = 5;
 
 /// 会话时钟的微秒数，按 u32 回绕（约 71 分钟一圈，单程延迟比较只看差值）。
 fn session_us(base: std::time::Instant) -> u32 {
-    u32::try_from(base.elapsed().as_micros() & u128::from(u32::MAX)).unwrap_or(0)
+    session_us_at(base, std::time::Instant::now())
+}
+
+fn session_us_at(base: std::time::Instant, now: std::time::Instant) -> u32 {
+    u32::try_from(now.saturating_duration_since(base).as_micros() & u128::from(u32::MAX))
+        .unwrap_or(0)
 }
 
 impl InputPerformance {
     /// 被控端收到一帧（合并后）要注入的对端移动。
     fn note_peer_motion(&mut self, seq: u32, sent_us: Option<u32>) {
+        self.note_peer_motion_at(seq, sent_us, std::time::Instant::now());
+    }
+
+    fn note_peer_motion_at(&mut self, seq: u32, sent_us: Option<u32>, now: std::time::Instant) {
         if self.last_motion_seq.replace(seq) == Some(seq) {
             return;
         }
-        let now = std::time::Instant::now();
-        self.gaps.note(now);
+        if self.gaps.note(now) {
+            self.since_resume = Some(0);
+        }
+        let frame = self.since_resume.map(|n| n.saturating_add(1));
+        self.since_resume = frame.filter(|n| *n < RESUME_SETTLED_FRAME);
         if let Some(sent_us) = sent_us {
             let base = *self.clock.get_or_insert(now);
-            self.one_way.sample(sent_us, session_us(base));
+            let excess = std::time::Duration::from_micros(
+                self.one_way.sample(sent_us, session_us_at(base, now)),
+            );
+            match frame {
+                Some(1) => self.resume_first.record(excess),
+                Some(RESUME_SETTLED_FRAME) => self.resume_settled.record(excess),
+                _ => {}
+            }
         }
     }
 
@@ -1049,6 +1078,8 @@ impl InputPerformance {
         let send_coalesced = std::mem::take(&mut self.send_coalesced);
         let rtt = self.rtt.take();
         let one_way_excess = self.one_way.take();
+        let resume_first = self.resume_first.take();
+        let resume_settled = self.resume_settled.take();
         let motion = self.gaps.take();
         let (sent_total, lost_total) = conn.path_counters();
         let (sent_before, lost_before) = self
@@ -1063,10 +1094,12 @@ impl InputPerformance {
         tracing::info!(target: "mouseshare::input_perf",
             ?capture, ?platform, ?send, received_moves, merged, send_coalesced,
             "本机输入耗时窗口（微秒，分位数为桶上界；不能当作跨机端到端延迟）");
-        // P0 链路指标：rtt 为每秒一次的平滑往返；one_way_excess 为单程比本窗口基准多出的
+        // P0 链路指标：resume_first / resume_settled 为停手后首帧与第 5 帧的单程额外延迟（两者之差
+        // 即无线唤醒代价，决定 P2 是否值得做）；rtt 为每秒一次的平滑往返；one_way_excess 为单程比本窗口基准多出的
         // 排队/抖动延迟（绝对单程 ≈ rtt 最小值/2 + 该值）；hitches 为密集移动中 ≥33ms 的停顿。
         tracing::info!(target: "mouseshare::link_perf",
-            ?rtt, ?one_way_excess, motion_gaps = ?motion.gaps, hitches = motion.hitches,
+            ?rtt, ?one_way_excess, ?resume_first, ?resume_settled,
+            motion_gaps = ?motion.gaps, hitches = motion.hitches,
             resumes = motion.resumes, packets_sent, packets_lost,
             "跨机链路窗口（微秒，分位数为桶上界）");
     }
@@ -2163,6 +2196,34 @@ mod tests {
             os: None,
             busy,
         }
+    }
+
+    #[test]
+    fn 停手后首帧与第5帧分开统计_兜底重发同序号不计() {
+        let mut stats = InputPerformance::default();
+        let start = std::time::Instant::now();
+        let at = |ms: u64| start + std::time::Duration::from_millis(ms);
+        // 对端时钟与本端同步推进；第 1 帧单程 3ms（基准），其后 2ms 间隔、单程 3ms。
+        let feed = |stats: &mut InputPerformance, seq: u32, ms: u64, one_way_ms: u64| {
+            let sent = u32::try_from((ms - one_way_ms) * 1_000).unwrap();
+            stats.note_peer_motion_at(seq, Some(sent), at(ms));
+        };
+        for (seq, ms) in (1..=6).zip((10..).step_by(2)) {
+            feed(&mut stats, seq, ms, 3);
+        }
+        // 兜底帧与第 6 帧同序号：不重复计入。
+        feed(&mut stats, 6, 60, 3);
+        // 停手 500ms 后恢复：首帧单程 30ms（唤醒慢 27ms），第 5 帧回到 3ms。
+        feed(&mut stats, 7, 560, 30);
+        for (seq, ms) in (8..=11).zip((562..).step_by(2)) {
+            feed(&mut stats, seq, ms, 3);
+        }
+        let first = stats.resume_first.take();
+        let settled = stats.resume_settled.take();
+        assert_eq!(first.count, 2, "会话开始与停手后各一次首帧");
+        assert_eq!(first.max_us, 27_000);
+        assert_eq!(settled.count, 2);
+        assert_eq!(settled.max_us, 0);
     }
 
     #[test]

@@ -121,7 +121,8 @@ pub struct OneWayDelay {
 
 impl OneWayDelay {
     /// `sent_us` 为对端会话时钟、`received_us` 为本端会话时钟，均为回绕的微秒数。
-    pub fn sample(&mut self, sent_us: u32, received_us: u32) {
+    /// 返回本样本的额外延迟（微秒），供调用方按场景（如停手后首帧）另行归类。
+    pub fn sample(&mut self, sent_us: u32, received_us: u32) -> u64 {
         let raw = received_us.wrapping_sub(sent_us);
         let origin = *self.origin.get_or_insert(raw);
         // 相对首样本的有符号差值：±35 分钟内不会因回绕误判（漂移远小于此）。
@@ -136,6 +137,7 @@ impl OneWayDelay {
         };
         let excess = u64::try_from(relative - floor).unwrap_or(0);
         self.excess.record(Duration::from_micros(excess));
+        excess
     }
 
     /// 结束一个窗口：返回额外延迟分布，下一窗口以本窗口最小值为基准。
@@ -178,7 +180,11 @@ pub struct MotionGapSnapshot {
 }
 
 impl MotionGaps {
-    pub fn note(&mut self, now: Instant) {
+    /// 记一次到达；返回这是否是停手（或会话开始）后的第一帧。
+    pub fn note(&mut self, now: Instant) -> bool {
+        let resumed = self
+            .last
+            .is_none_or(|last| now.saturating_duration_since(last) >= PAUSE_GAP);
         if let Some(last) = self.last {
             let gap = now.saturating_duration_since(last);
             if gap >= PAUSE_GAP {
@@ -198,6 +204,7 @@ impl MotionGaps {
             }
         }
         self.last = Some(now);
+        resumed
     }
 
     pub fn take(&mut self) -> MotionGapSnapshot {
@@ -257,9 +264,11 @@ mod tests {
         for ms in [300, 350, 400, 450] {
             gaps.note(at(ms));
         }
+        assert!(gaps.note(at(1_000)), "停手 ≥200ms 后的第一帧是恢复");
+        assert!(!gaps.note(at(1_001)));
         let snapshot = gaps.take();
+        assert_eq!(snapshot.resumes, 2);
         assert_eq!(snapshot.hitches, 1);
-        assert_eq!(snapshot.resumes, 1);
         assert_eq!(snapshot.gaps.max_us, 40_000, "只统计密集移动之后的间隔");
         assert_eq!(gaps.take(), MotionGapSnapshot::default());
     }
