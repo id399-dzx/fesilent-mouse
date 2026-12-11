@@ -72,7 +72,7 @@ app/网络层的**真机功能验证**仍归 H-2 批次（T-501/T-701）；但"�
 
 ## 4. 验证协议（"完成"的定义）
 
-- **每个任务的最低门槛**：`cargo fmt --check`、`cargo clippy --workspace -- -D warnings`、`cargo test --workspace` 三连全绿。（UI 为 egui + tray-icon 纯 Rust，无前端工程；UI 任务的额外验证是 `cargo build -p ms-app` 通过，**不涉及 pnpm/npm**。）
+- **每个任务的最低门槛**：`bash scripts/verify.sh` 全绿（= CI 同命令：fmt --check、`clippy --workspace --all-targets -D warnings`、Windows 目标平台层 clippy、`test --workspace --no-fail-fast`）。不得用 `命令 | tail` 之类会吞退出码的写法自行拼凑校验；未跑通该脚本不得提交。（UI 为 egui + tray-icon 纯 Rust，无前端工程；UI 任务的额外验证是 `cargo build -p ms-app` 通过，**不涉及 pnpm/npm**。）
 - **平台相关代码**：macOS 侧本机实测；Windows 侧编译通过 + 单测（可在 mac 上跑的逻辑部分）通过即可标 `已完成`，并自动在对应的 H-2 批次任务中登记待真机验证项。
 - **禁止**：跳过验证直接标完成；为让测试通过而放宽断言/删除测试；用 `#[ignore]` 掩盖失败（确需 ignore 必须在备注说明原因与恢复条件）。
 - 回归保障：修一个 bug 必须先写复现测试（能写的话），再修。
@@ -84,3 +84,34 @@ app/网络层的**真机功能验证**仍归 H-2 批次（T-501/T-701）；但"�
 - 所有断连/回退路径必须打带 reason code 的 tracing 日志（枚举见 SPEC.md §5）。
 - 安全回退顺序（停 grab → release_all → 停捕获 → 通知）是**不可重排的事务**，实现处必须注释引用 TECH-REVIEW A-1/B-2。
 - 参考 Deskflow（GPL）只看思路，**禁止复制任何代码**；lan-mouse（GPL-3.0 同理）。
+
+## 6. 复盘沉淀规则（2026-12 复盘，详见 docs/RETRO-2026-12.md）
+
+> 以下每条都对应一次以上已付出的返工成本（括号内为复盘事件号）。违反任何一条前须先向用户说明理由。
+
+**验证（R1）**
+- 提交前只用 `bash scripts/verify.sh`；报告「通过」「CI 绿」必须引用本轮实际命令输出或 `gh run view` 结果，不得转述推测（事件 1、2、3）。
+- 改动着色器、GL 窗口、浮层时，额外本机预览冒烟（`FESILENT_UI_PREVIEW=mac` + 演示变量），日志里不得有 `GL error` / `不可用`（事件 6，TECH-REVIEW B-16）。
+
+**跨机功能先对齐场景（R2，R6）**
+- 涉及两台电脑的功能（拖放、剪贴板、键鼠、反馈提示等）动手前，按 `.claude/skills/cross-machine-feature` 列出「物理键鼠所在端 × 方向 × 两端系统」场景矩阵，并从现有日志确认用户实际落在哪一格；一期必须覆盖用户当前所在格（事件 7、14）。
+- 验收标准必须包含用户可感知的过程反馈与结果反馈，不得把「看得出正在发生 / 已经完成」放到二期（事件 8、9）。
+- 默认值不得写死平台组合（如「对端一定是另一种系统」），按对端上报的信息计算（事件 14）。
+- 场景矩阵定稿后一次设计完整的消息集；每新增一个 ALPN 版本，同提交补上一版的 `new_legacy_vN` 兼容测试（事件 12）。
+
+**不能本机验证的平台代码（R3）**
+- 先在本项目里找已真机验证过的同类写法并复用（如浮层「先显示再画」），找不到才新写；新踩的平台坑当场写入 TECH-REVIEW（事件 4、5）。
+- 每个只能真机验证的步骤都必须打「成功 / 失败原因」日志，保证用户一轮真机测试即可从日志判定断点（事件 10）。
+- 平台回调（窗口过程、钩子、COM/OLE）里：锁内只做决定，释放锁后再调用会同步回调本线程的 API；COM 回调内不直接操作窗口（事件 11，TECH-REVIEW B-14）。
+- Windows 平台层改动用 `cargo check/clippy --target x86_64-pc-windows-gnu -p ms-platform-windows` 本机先过，再交 CI（`verify.sh` 已包含）。
+
+**已知风险闭环与先取证后改（R4）**
+- TECH-REVIEW 的每条对策必须写明落地任务号与状态；任务只有「验证」列全部满足才能标已完成，不能因标题完成而关闭（事件 13）。
+- 用户回报的问题，先取两端日志定位断点（注意两端时钟差，按事件序列对齐），再改代码；同一问题已回退过一次的，第二次修改前必须拿到判别性证据（事件 13）。
+- 偶发失败的测试不得以「负载 / 与本次改动无关」放过：必须找出时序原因或复现条件，修掉或在 TASKS 登记（事件 21）。
+
+**工程操作（R5）**
+- 修改前先 `cargo fmt`，再按文件当前文本编辑；批量补丁脚本须先校验全部替换点、再统一写入，不能部分写入（事件 15）。
+- 固定流程用脚本，不再手抄：更新本机 `bash scripts/install-local-mac.sh 标签`；取 Windows 包 `bash scripts/fetch-ci-windows.sh 标签`（事件 17）。
+- 改安装 / 打包脚本（NSIS、DMG）前，先在本机装好对应工具编一次，不用 CI 当编译器（事件 20）。
+- 改动 `.github/workflows` 前先 `gh auth status` 确认含 `workflow` 权限；需授权时后台运行 `echo | gh auth refresh -h github.com -s workflow`，验证码交用户在浏览器输入（事件 16，TECH-REVIEW B-18）。
