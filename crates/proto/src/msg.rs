@@ -186,6 +186,28 @@ pub struct MouseMove {
     pub y: f32,
 }
 
+/// v10：带发送时刻的鼠标移动，语义与 [`MouseMove`] 完全相同，只多一个时间戳。
+/// `sent_us` 是发送端本会话单调时钟的微秒数（u32 回绕）。两端时钟不同步，
+/// 接收端只能用它估计「相对最小值多出的单程延迟」（排队与抖动），不能直接相减当绝对延迟。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct MouseMoveStamped {
+    pub seq: u32,
+    pub x: f32,
+    pub y: f32,
+    pub sent_us: u32,
+}
+
+impl MouseMoveStamped {
+    /// 去掉时间戳，交给既有的移动处理逻辑。
+    pub fn plain(self) -> MouseMove {
+        MouseMove {
+            seq: self.seq,
+            x: self.x,
+            y: self.y,
+        }
+    }
+}
+
 // ── Stream 2 剪贴板 ──
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

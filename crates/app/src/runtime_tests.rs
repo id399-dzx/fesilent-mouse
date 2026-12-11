@@ -587,6 +587,42 @@ async fn 会话_新版对端移动走数据报_点击落点正确且迟到旧帧
 }
 
 #[tokio::test]
+async fn 会话_v10对端带时间戳的移动经数据报和可靠流都能注入() {
+    let session = Session::start_with(true).await;
+    assert!(session.own.move_stamps() && session.peer.move_stamps());
+    session
+        .commands
+        .send(Msg::EnterScreen(ms_proto::EnterScreen {
+            entry_edge: Edge::Left,
+            ratio: 0.5,
+        }))
+        .unwrap();
+    until(|| session.status.control_state() == ms_core::control::ControlState::Controlled).await;
+    let stamped = |seq: u32, x: f32| {
+        Msg::from(ms_proto::MouseMoveStamped {
+            seq,
+            x,
+            y: 40.0,
+            sent_us: seq * 1_000,
+        })
+    };
+    for seq in 1..=20 {
+        session
+            .peer
+            .send_datagram(&stamped(seq, seq as f32))
+            .unwrap();
+    }
+    until(|| session.state.pointer.lock().unwrap().last() == Some(&PointerCall::Move(20.0, 40.0)))
+        .await;
+    // 可靠流上的带时间戳移动（拖动或兜底路径）同样还原为普通移动。
+    session.commands.send(stamped(21, 300.0)).unwrap();
+    until(|| session.state.pointer.lock().unwrap().last() == Some(&PointerCall::Move(300.0, 40.0)))
+        .await;
+    session.running.store(false, Ordering::Release);
+    session.finish(None).await;
+}
+
+#[tokio::test]
 async fn 会话_v3对端互发机型_本端记录对端机型() {
     let session = Session::start_with(true).await;
     assert!(session.own.protocol_version() >= 3, "新版之间至少协商到 v3");

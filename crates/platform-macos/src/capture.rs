@@ -316,6 +316,8 @@ impl InputCapture for MacCapture {
         let handle = std::thread::Builder::new()
             .name("ms-mac-capture".into())
             .spawn(move || {
+                // 监听回调在系统事件的必经路径上：与系统处理鼠标的线程同级调度（P4）。
+                crate::latency::mark_current_thread_interactive();
                 // SAFETY: 仅查询授权状态，无副作用
                 let trusted = unsafe { AXIsProcessTrusted() };
                 if !trusted {

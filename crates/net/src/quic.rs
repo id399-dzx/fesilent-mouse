@@ -26,7 +26,8 @@ use crate::verify::{AnyClientCert, AnyServerCert};
 /// 格式不变，另声明本端监听 [`ALPN_FILES`] 文件专用连接；v6：在 v5 基础上支持跨屏拖放
 /// 落点消息（DragDrop 0x0E）；v7：另支持被控端拖起文件、回到控制端松手（DragHold 0x35 /
 /// DragPull 0x36）；v8：另支持拖动中告知对端显示文件图标（DragCarry 0x37）；v9：握手时互报
-/// 操作系统（PlatformInfo 0x0F），同系统组合据此调整。两端按 TLS ALPN 协商到共同
+/// 操作系统（PlatformInfo 0x0F），同系统组合据此调整；v10：鼠标移动带发送时刻
+/// （MouseMoveStamped 0x19），供接收端统计单程延迟抖动。两端按 TLS ALPN 协商到共同
 /// 最高版本，新消息只发给支持它的对端。
 const ALPN_V1: &[u8] = b"mouseshare/1";
 const ALPN_V2: &[u8] = b"mouseshare/2";
@@ -37,6 +38,7 @@ const ALPN_V6: &[u8] = b"mouseshare/6";
 const ALPN_V7: &[u8] = b"mouseshare/7";
 const ALPN_V8: &[u8] = b"mouseshare/8";
 const ALPN_V9: &[u8] = b"mouseshare/9";
+const ALPN_V10: &[u8] = b"mouseshare/10";
 /// 文件专用连接：发送方从低优先级（DSCP CS1）socket 拨向对端监听端口，只承载文件
 /// 流（FileOffer/FileChunk/FileDone，线路格式同主连接），拥塞窗口与键鼠主连接分开。
 const ALPN_FILES: &[u8] = b"mouseshare-files/1";
@@ -44,7 +46,7 @@ const ALPN_FILES: &[u8] = b"mouseshare-files/1";
 const MOTION_DATAGRAM_SEND_BUFFER: usize = 4 * 1024;
 /// 本版本支持的 ALPN，优先级从高到低。
 const SUPPORTED_ALPN: &[&[u8]] = &[
-    ALPN_V9, ALPN_V8, ALPN_V7, ALPN_V6, ALPN_V5, ALPN_V4, ALPN_V3, ALPN_V2, ALPN_V1,
+    ALPN_V10, ALPN_V9, ALPN_V8, ALPN_V7, ALPN_V6, ALPN_V5, ALPN_V4, ALPN_V3, ALPN_V2, ALPN_V1,
 ];
 /// 监听端额外接受的 ALPN：v5 端点接受文件专用连接。
 const SERVER_EXTRA_ALPN: &[&[u8]] = &[ALPN_FILES];
@@ -151,6 +153,12 @@ impl Endpoint {
         Self::with_alpn(bind, identity, &[ALPN_V4, ALPN_V3, ALPN_V2, ALPN_V1])
     }
 
+    /// 模拟只支持到 v9 的版本（移动不带时间戳），仅供兼容性测试。
+    #[doc(hidden)]
+    pub fn new_legacy_v9(bind: SocketAddr, identity: &Identity) -> Result<Self> {
+        Self::with_alpn(bind, identity, &SUPPORTED_ALPN[1..])
+    }
+
     /// 模拟只支持 v1 的旧版本端点，仅供兼容性测试。
     #[doc(hidden)]
     pub fn new_legacy_v1(bind: SocketAddr, identity: &Identity) -> Result<Self> {
@@ -175,7 +183,7 @@ impl Endpoint {
         let mut server_alpn = alpn.to_vec();
         if alpn
             .iter()
-            .any(|p| [ALPN_V5, ALPN_V6, ALPN_V7, ALPN_V8, ALPN_V9].contains(p))
+            .any(|p| [ALPN_V5, ALPN_V6, ALPN_V7, ALPN_V8, ALPN_V9, ALPN_V10].contains(p))
         {
             server_alpn.extend_from_slice(SERVER_EXTRA_ALPN);
         }
@@ -301,7 +309,7 @@ impl Conn {
         self.conn.remote_address()
     }
 
-    /// 协商到的协议版本（1–9）；未协商 ALPN 视为 1。
+    /// 协商到的协议版本（1–10）；未协商 ALPN 视为 1。
     pub fn protocol_version(&self) -> u8 {
         let protocol = self
             .conn
@@ -309,6 +317,7 @@ impl Conn {
             .and_then(|data| data.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
             .and_then(|data| data.protocol);
         match protocol.as_deref() {
+            Some(p) if p == ALPN_V10 => 10,
             Some(p) if p == ALPN_V9 => 9,
             Some(p) if p == ALPN_V8 => 8,
             Some(p) if p == ALPN_V7 => 7,
@@ -354,6 +363,22 @@ impl Conn {
     /// 对端是否会报告操作系统（v9+）。
     pub fn platform_info(&self) -> bool {
         self.protocol_version() >= 9
+    }
+
+    /// 对端是否理解带发送时刻的鼠标移动（v10+）。
+    pub fn move_stamps(&self) -> bool {
+        self.protocol_version() >= 10
+    }
+
+    /// 本连接路径的累计计数（发出包数、判定丢失包数），用于统计丢包率。
+    pub fn path_counters(&self) -> (u64, u64) {
+        let path = self.conn.stats().path;
+        (path.sent_packets, path.lost_packets)
+    }
+
+    /// 当前平滑 RTT（未饱和截断的原值），用于统计分布。
+    pub fn rtt(&self) -> Duration {
+        self.conn.rtt()
     }
 
     /// 对端是否支持拖动中显示文件图标（v8+）。

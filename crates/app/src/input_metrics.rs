@@ -104,9 +104,165 @@ impl LatencyHistogram {
     }
 }
 
+/// 单程延迟中「排队与抖动」部分的估计（v10 带时间戳的移动）。
+///
+/// 两端时钟不同步：`收到时刻 - 发送时刻` = 单程延迟 + 未知的固定钟差。取一段时间内的
+/// 最小值当作「无排队时的单程延迟 + 钟差」，每个样本比最小值多出的部分就是排队与抖动
+/// 带来的额外延迟（LEDBAT / 延迟型拥塞控制的同一思路）。绝对单程延迟 ≈ 最小 RTT/2 + 本值。
+/// 基准每个统计窗口换成上一窗口的最小值，以跟随两端晶振的缓慢漂移（约 ≤50 ppm）。
+#[derive(Debug, Default)]
+pub struct OneWayDelay {
+    /// 首个样本的原始差值，后续差值都相对它计算，避免 u32 回绕。
+    origin: Option<u32>,
+    floor: Option<i64>,
+    window_min: Option<i64>,
+    excess: LatencyHistogram,
+}
+
+impl OneWayDelay {
+    /// `sent_us` 为对端会话时钟、`received_us` 为本端会话时钟，均为回绕的微秒数。
+    pub fn sample(&mut self, sent_us: u32, received_us: u32) {
+        let raw = received_us.wrapping_sub(sent_us);
+        let origin = *self.origin.get_or_insert(raw);
+        // 相对首样本的有符号差值：±35 分钟内不会因回绕误判（漂移远小于此）。
+        let relative = i64::from(raw.wrapping_sub(origin) as i32);
+        self.window_min = Some(self.window_min.map_or(relative, |m| m.min(relative)));
+        let floor = match self.floor {
+            Some(floor) if floor <= relative => floor,
+            _ => {
+                self.floor = Some(relative);
+                relative
+            }
+        };
+        let excess = u64::try_from(relative - floor).unwrap_or(0);
+        self.excess.record(Duration::from_micros(excess));
+    }
+
+    /// 结束一个窗口：返回额外延迟分布，下一窗口以本窗口最小值为基准。
+    pub fn take(&mut self) -> LatencySnapshot {
+        if let Some(min) = self.window_min.take() {
+            self.floor = Some(min);
+        }
+        self.excess.take()
+    }
+}
+
+/// 持续移动中两次到达的间隔不超过它，视为「密集移动」（1000Hz 鼠标约 1ms，60Hz 约 16ms 以内也会出现）。
+const DENSE_GAP: Duration = Duration::from_millis(8);
+/// 密集移动后突然停顿这么久仍继续，计为一次卡顿（约 60Hz 下两帧）。
+const HITCH_GAP: Duration = Duration::from_millis(33);
+/// 间隔超过它视为用户停了手，下一次移动算「恢复」，不计卡顿。
+const PAUSE_GAP: Duration = Duration::from_millis(200);
+
+/// 被控端移动到达间隔统计（M2 卡顿率）。只在「前一个间隔很密」时才统计下一个间隔，
+/// 避免把用户自己慢慢移动时的自然稀疏误判为卡顿；这是近似指标，不区分网络与对端捕获，
+/// 用户从快速移动骤然放慢（200ms 内）也会被计入，因此只用于同环境前后对比，不当绝对值。
+#[derive(Debug, Default)]
+pub struct MotionGaps {
+    last: Option<Instant>,
+    previous_gap: Option<Duration>,
+    dense_gaps: LatencyHistogram,
+    hitches: u64,
+    resumes: u64,
+}
+
+/// 一个窗口的卡顿统计。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct MotionGapSnapshot {
+    /// 密集移动之后的下一个到达间隔分布。
+    pub gaps: LatencySnapshot,
+    /// 其中 ≥33ms 且 <200ms 的次数。
+    pub hitches: u64,
+    /// 停手 ≥200ms 后重新开始移动的次数。
+    pub resumes: u64,
+}
+
+impl MotionGaps {
+    pub fn note(&mut self, now: Instant) {
+        if let Some(last) = self.last {
+            let gap = now.saturating_duration_since(last);
+            if gap >= PAUSE_GAP {
+                self.resumes += 1;
+                self.previous_gap = None;
+            } else {
+                if self
+                    .previous_gap
+                    .is_some_and(|previous| previous < DENSE_GAP)
+                {
+                    self.dense_gaps.record(gap);
+                    if gap >= HITCH_GAP {
+                        self.hitches += 1;
+                    }
+                }
+                self.previous_gap = Some(gap);
+            }
+        }
+        self.last = Some(now);
+    }
+
+    pub fn take(&mut self) -> MotionGapSnapshot {
+        MotionGapSnapshot {
+            gaps: self.dense_gaps.take(),
+            hitches: std::mem::take(&mut self.hitches),
+            resumes: std::mem::take(&mut self.resumes),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 单程额外延迟以最小值为基准且不受钟差与回绕影响() {
+        let mut delay = OneWayDelay::default();
+        // 对端时钟比本端快很多且接近回绕：原始差值巨大，但额外延迟只看相对最小值。
+        let offset = 4_000_000_000u32;
+        for (sent, one_way) in [
+            (0u32, 3_000u32),
+            (10_000, 3_000),
+            (20_000, 13_000),
+            (30_000, 4_000),
+        ] {
+            delay.sample(sent.wrapping_add(offset), sent.wrapping_add(one_way));
+        }
+        let snapshot = delay.take();
+        assert_eq!(snapshot.count, 4);
+        assert_eq!(snapshot.max_us, 10_000, "比最小单程多 10ms 的那一包");
+        assert_eq!(snapshot.p50_upper_us, 0);
+    }
+
+    #[test]
+    fn 后到的更小样本会下调基准_新窗口沿用上窗最小值() {
+        let mut delay = OneWayDelay::default();
+        delay.sample(0, 5_000);
+        delay.sample(1_000, 3_000); // 单程 2ms，低于首样本 → 成为新基准，本样本额外为 0
+        delay.sample(2_000, 6_000); // 单程 4ms → 额外 2ms
+        assert_eq!(delay.take().max_us, 2_000);
+        delay.sample(10_000, 12_500); // 新窗口：基准为上窗最小（2ms），本样本额外 0.5ms
+        assert_eq!(delay.take().max_us, 500);
+        assert_eq!(delay.take(), LatencySnapshot::default(), "空窗口无样本");
+    }
+
+    #[test]
+    fn 密集移动中的长停顿计为卡顿_停手和慢移不计() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let mut gaps = MotionGaps::default();
+        // 密集移动（每 1ms）后停顿 40ms 再继续：一次卡顿。
+        for ms in [0, 1, 2, 3, 43, 44] {
+            gaps.note(at(ms));
+        }
+        // 停手 ≥200ms 后慢慢移动（每 50ms，前一个间隔都不密）：计一次恢复，不计卡顿。
+        for ms in [300, 350, 400, 450] {
+            gaps.note(at(ms));
+        }
+        let snapshot = gaps.take();
+        assert_eq!(snapshot.hitches, 1);
+        assert_eq!(snapshot.resumes, 1);
+        assert_eq!(snapshot.gaps.max_us, 40_000, "只统计密集移动之后的间隔");
+        assert_eq!(gaps.take(), MotionGapSnapshot::default());
+    }
 
     #[test]
     fn 空窗口和真实零耗时以样本数区分() {

@@ -94,6 +94,7 @@ messages! {
     0x11 => MouseButton,
     0x12 => Scroll,
     0x18 => MouseMove,
+    0x19 => MouseMoveStamped,
     0x20 => ClipboardData,
     0x30 => FileOffer,
     0x31 => FileAccept,

@@ -200,8 +200,9 @@ async fn 协商到两端共同最高版本() {
     let server = Endpoint::new(loopback(), &Identity::generate().unwrap()).unwrap();
     let client = Endpoint::new(loopback(), &Identity::generate().unwrap()).unwrap();
     let (client_conn, server_conn) = pair_with(server, client).await;
-    assert_eq!(client_conn.protocol_version(), 9);
-    assert_eq!(server_conn.protocol_version(), 9);
+    assert_eq!(client_conn.protocol_version(), 10);
+    assert_eq!(server_conn.protocol_version(), 10);
+    assert!(client_conn.move_stamps() && server_conn.move_stamps());
     assert!(client_conn.platform_info() && server_conn.platform_info());
     assert!(client_conn.drag_feedback() && server_conn.drag_feedback());
     assert!(client_conn.drag_drop() && server_conn.drag_drop());
@@ -209,6 +210,22 @@ async fn 协商到两端共同最高版本() {
     assert!(client_conn.device_info() && client_conn.motion_datagrams() && client_conn.name_sync());
     assert!(client_conn.file_link() && server_conn.file_link());
     assert!(!client_conn.is_file_link() && !server_conn.is_file_link());
+    // v9 版本 ↔ 新版：v9，其余能力不变、移动不带时间戳（两种角色都验）
+    for old_is_server in [true, false] {
+        let old = Endpoint::new_legacy_v9(loopback(), &Identity::generate().unwrap()).unwrap();
+        let new = Endpoint::new(loopback(), &Identity::generate().unwrap()).unwrap();
+        let (client_conn, server_conn) = if old_is_server {
+            pair_with(old, new).await
+        } else {
+            pair_with(new, old).await
+        };
+        for conn in [&client_conn, &server_conn] {
+            assert_eq!(conn.protocol_version(), 9);
+            assert!(!conn.move_stamps());
+            assert!(conn.platform_info() && conn.drag_feedback() && conn.file_link());
+            assert!(conn.motion_datagrams());
+        }
+    }
     // v4 版本 ↔ 新版：v4，名称同步可用、文件不走专用连接
     let v4 = Endpoint::new_legacy_v4(loopback(), &Identity::generate().unwrap()).unwrap();
     let v5 = Endpoint::new(loopback(), &Identity::generate().unwrap()).unwrap();

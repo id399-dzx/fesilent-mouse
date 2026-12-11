@@ -21,8 +21,8 @@ use ms_proto::{Edge, Layout, Msg, Ping, Pong};
 use crate::cli::Args;
 use crate::clip;
 use crate::config::{Config, DEFAULT_PEER_PORT, normalize_peer_address};
-use crate::input_metrics::LatencyHistogram;
-use crate::input_transport::InputReceiver;
+use crate::input_metrics::{LatencyHistogram, MotionGaps, OneWayDelay};
+use crate::input_transport::{InputReceiver, split_stamp};
 use crate::session_safety;
 use crate::status::{ConnStatus, ConnectionPhase, PairingRequest};
 use crate::transfers;
@@ -167,7 +167,15 @@ pub fn run_until(
         }
     };
     args.serve = args.connect.is_none();
-    let rt = match tokio::runtime::Runtime::new() {
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .on_thread_start(|| {
+            // 会话、网络与注入都在运行时线程上：不让系统把它们当后台任务降级（P4）。
+            #[cfg(target_os = "macos")]
+            ms_platform_macos::latency::mark_current_thread_user_initiated();
+        })
+        .build()
+    {
         Ok(r) => r,
         Err(e) => {
             status.set_error("无法启动连接服务，请退出软件后重新打开。");
@@ -999,22 +1007,68 @@ struct InputPerformance {
     merged: u64,
     /// 发送端被更新影子坐标取代、未上线路的移动帧数。
     send_coalesced: u64,
+    /// 每秒采样一次的 QUIC 平滑往返时间（P0，docs/PERF-10X-PLAN.md）。
+    rtt: LatencyHistogram,
+    /// 被控端：交给引擎的移动比最小单程多出的延迟（v10 对端才有样本）。
+    one_way: OneWayDelay,
+    /// 被控端：密集移动中的到达间隔与卡顿次数。
+    gaps: MotionGaps,
+    /// 上一窗口末的路径累计（发出包数、丢失包数）。
+    path_last: Option<(u64, u64)>,
+    /// 本端会话时钟起点，用于把收到时刻换成微秒数与对端时间戳比较。
+    clock: Option<std::time::Instant>,
+    /// 上一帧统计过的移动序号：对端经可靠流补发的兜底帧与数据报同序号，不重复计入。
+    last_motion_seq: Option<u32>,
+}
+
+/// 会话时钟的微秒数，按 u32 回绕（约 71 分钟一圈，单程延迟比较只看差值）。
+fn session_us(base: std::time::Instant) -> u32 {
+    u32::try_from(base.elapsed().as_micros() & u128::from(u32::MAX)).unwrap_or(0)
 }
 
 impl InputPerformance {
-    fn report(&mut self) {
+    /// 被控端收到一帧（合并后）要注入的对端移动。
+    fn note_peer_motion(&mut self, seq: u32, sent_us: Option<u32>) {
+        if self.last_motion_seq.replace(seq) == Some(seq) {
+            return;
+        }
+        let now = std::time::Instant::now();
+        self.gaps.note(now);
+        if let Some(sent_us) = sent_us {
+            let base = *self.clock.get_or_insert(now);
+            self.one_way.sample(sent_us, session_us(base));
+        }
+    }
+
+    fn report(&mut self, conn: &Conn) {
         let capture = self.capture_queue.take();
         let platform = self.platform_apply.take();
         let send = self.send_wait.take();
         let received_moves = std::mem::take(&mut self.received_moves);
         let merged = std::mem::take(&mut self.merged);
         let send_coalesced = std::mem::take(&mut self.send_coalesced);
+        let rtt = self.rtt.take();
+        let one_way_excess = self.one_way.take();
+        let motion = self.gaps.take();
+        let (sent_total, lost_total) = conn.path_counters();
+        let (sent_before, lost_before) = self
+            .path_last
+            .replace((sent_total, lost_total))
+            .unwrap_or((sent_total, lost_total));
+        let packets_sent = sent_total.saturating_sub(sent_before);
+        let packets_lost = lost_total.saturating_sub(lost_before);
         if capture.count == 0 && platform.count == 0 && send.count == 0 && received_moves == 0 {
             return;
         }
         tracing::info!(target: "mouseshare::input_perf",
             ?capture, ?platform, ?send, received_moves, merged, send_coalesced,
             "本机输入耗时窗口（微秒，分位数为桶上界；不能当作跨机端到端延迟）");
+        // P0 链路指标：rtt 为每秒一次的平滑往返；one_way_excess 为单程比本窗口基准多出的
+        // 排队/抖动延迟（绝对单程 ≈ rtt 最小值/2 + 该值）；hitches 为密集移动中 ≥33ms 的停顿。
+        tracing::info!(target: "mouseshare::link_perf",
+            ?rtt, ?one_way_excess, motion_gaps = ?motion.gaps, hitches = motion.hitches,
+            resumes = motion.resumes, packets_sent, packets_lost,
+            "跨机链路窗口（微秒，分位数为桶上界）");
     }
 }
 
@@ -1148,6 +1202,8 @@ struct InputSender {
     stream: MsgSendStream,
     conn: Conn,
     datagrams: bool,
+    /// v10 对端：移动带本端会话时钟的发送时刻（起点），旧对端为 None、发普通移动。
+    stamp_base: Option<std::time::Instant>,
     /// 本端发出且尚未抬起的鼠标按键位图：拖动期间移动保持可靠有序。
     buttons: u8,
     /// 只经数据报发出、尚未经可靠流兜底的最后一帧移动。
@@ -1177,19 +1233,36 @@ fn track_buttons(buttons: u8, msg: &Msg) -> u8 {
 
 impl InputSender {
     fn new(stream: MsgSendStream, conn: Conn, datagrams: bool) -> Self {
+        let stamp_base = conn.move_stamps().then(std::time::Instant::now);
         Self {
             stream,
             conn,
             datagrams,
+            stamp_base,
             buttons: 0,
             unsettled: None,
             settle_at: None,
         }
     }
 
+    /// 线路上实际发出的消息：v10 对端的移动加上发送时刻，其余原样。
+    fn on_wire<'a>(&self, msg: &'a Msg) -> std::borrow::Cow<'a, Msg> {
+        match (self.stamp_base, msg) {
+            (Some(base), Msg::MouseMove(motion)) => {
+                std::borrow::Cow::Owned(Msg::from(ms_proto::MouseMoveStamped {
+                    seq: motion.seq,
+                    x: motion.x,
+                    y: motion.y,
+                    sent_us: session_us(base),
+                }))
+            }
+            _ => std::borrow::Cow::Borrowed(msg),
+        }
+    }
+
     async fn send(&mut self, msg: &Msg, stats: &mut InputPerformance) -> Result<(), String> {
         if motion_via_datagram(self.datagrams, self.buttons, msg) {
-            match self.conn.send_datagram(msg) {
+            match self.conn.send_datagram(&self.on_wire(msg)) {
                 Ok(()) => {
                     self.unsettled = Some(msg.clone());
                     self.settle_at = Some(tokio::time::Instant::now() + MOTION_SETTLE);
@@ -1209,7 +1282,8 @@ impl InputSender {
             self.settle(stats).await?;
         }
         self.buttons = track_buttons(self.buttons, msg);
-        send_measured(&mut self.stream, msg, stats).await
+        let wire = self.on_wire(msg).into_owned();
+        send_measured(&mut self.stream, &wire, stats).await
     }
 
     /// 经可靠流补发最后一帧数据报移动（若有）。
@@ -1435,6 +1509,12 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
     let mut datagrams_open = motion_datagrams;
     let mut sender = InputSender::new(send_stream, conn.clone(), motion_datagrams);
     tracing::info!(target: "mouseshare::app", motion_datagrams, protocol = conn.protocol_version(), "鼠标移动通道");
+    // 会话期间声明延迟敏感，避免窗口隐藏时被 App Nap 节流（P4）；会话结束随 Drop 撤销。
+    #[cfg(target_os = "macos")]
+    let _latency_activity =
+        ms_platform_macos::latency::LatencyActivity::begin("Fesilent Mouse 键鼠共享");
+    #[cfg(target_os = "macos")]
+    tracing::info!(target: "mouseshare::app", enabled = _latency_activity.is_some(), move_stamps = conn.move_stamps(), "延迟敏感声明（App Nap 豁免与线程调度级别）");
     tracing::info!(
         target: "mouseshare::app",
         own_scale, peer_scale, motion_scale = engine.motion_scale(),
@@ -1600,29 +1680,33 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
                 sender.settle(&mut input_stats).await?;
             }
             r = conn.recv_datagram(), if datagrams_open => {
-                match r {
-                    Ok(Msg::MouseMove(first)) => {
+                match r.map(split_stamp) {
+                    Ok((Msg::MouseMove(first), first_stamp)) => {
                         // 只注入已到达移动中的最新一帧，丢弃排队的过时轨迹点。
                         let mut latest = first;
+                        let mut latest_stamp = first_stamp;
                         let mut drained = 0u64;
                         while drained < MAX_SEND_COALESCE as u64 {
                             match tokio::time::timeout(std::time::Duration::ZERO, conn.recv_datagram()).await {
-                                Ok(Ok(Msg::MouseMove(next))) => {
-                                    if seq_newer(next.seq, latest.seq) {
+                                Ok(Ok(message)) => {
+                                    if let (Msg::MouseMove(next), stamp) = split_stamp(message)
+                                        && seq_newer(next.seq, latest.seq)
+                                    {
                                         latest = next;
+                                        latest_stamp = stamp;
                                     }
                                     drained += 1;
                                 }
-                                Ok(Ok(_)) => drained += 1,
                                 _ => break,
                             }
                         }
                         input_stats.merged = input_stats.merged.saturating_add(drained);
                         input_stats.received_moves = input_stats.received_moves.saturating_add(drained + 1);
+                        input_stats.note_peer_motion(latest.seq, latest_stamp);
                         let out = engine.feed_peer(Msg::MouseMove(latest));
                         apply(out, &mut capture, &mut inject, &mut sender, &mut key_stats, &mut input_stats, status).await?;
                     }
-                    Ok(other) => {
+                    Ok((other, _)) => {
                         tracing::debug!(target: "mouseshare::app", ?other, "忽略非移动数据报");
                     }
                     // 连接关闭时数据报读取失败；断连由 wait_closed 分支统一处理。
@@ -1677,7 +1761,8 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
                     }
                 }
                 screen_tick += 1;
-                if screen_tick.is_multiple_of(5) { input_stats.report(); }
+                input_stats.rtt.record(conn.rtt());
+                if screen_tick.is_multiple_of(5) { input_stats.report(conn); }
                 status.set_rtt_ms(conn.rtt_ms());
                 // 设置即时生效：每秒重读共享配置，引擎相关项有变化则热应用（无需重启互控）。
                 let cur = LiveSettings::from_config(config, peer_os);
@@ -1780,9 +1865,10 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
             }
             r = receiver.recv(engine.peer_motion_sequence(), engine.state() == ms_core::control::ControlState::Controlled) => {
                 let r = r.map(|received| received.map(|received| {
-                    if matches!(received.message, Msg::MouseMove(_)) {
+                    if let Msg::MouseMove(motion) = &received.message {
                         input_stats.merged = input_stats.merged.saturating_add(received.coalesced);
                         input_stats.received_moves = input_stats.received_moves.saturating_add(received.coalesced + 1);
+                        input_stats.note_peer_motion(motion.seq, received.sent_us);
                     }
                     received.message
                 }));
@@ -1898,7 +1984,7 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
     for error in cleanup_errors {
         tracing::warn!(target: "mouseshare::app", %error, "输入清理失败，继续释放其余状态");
     }
-    input_stats.report();
+    input_stats.report(conn);
     conn.close();
     if let Some(handle) = file_link_acceptor {
         handle.abort();
