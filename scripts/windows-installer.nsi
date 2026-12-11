@@ -4,7 +4,8 @@
 ; 建开始菜单快捷方式（桌面快捷方式可选），在「设置 → 应用」登记卸载项。
 ; 安装前若检测到软件正在运行，提示用户先从托盘退出（不强杀：互控中强杀会留下被拦截的输入）。
 ;
-; 构建：makensis /DVERSION=0.2.4 /DVERSION_NUM=0.2.4 /DEXE=<fesilent-mouse.exe> /DOUTFILE=<输出路径> scripts\windows-installer.nsi
+; 构建：makensis /DVERSION=0.2.4 /DVERSION_NUM=0.2.4 /DEXE=<exe 绝对路径> /DOUTFILE=<输出绝对路径> scripts\windows-installer.nsi
+;（makensis 会切到 scripts\ 目录执行，EXE / OUTFILE 必须传绝对路径）
 ; 静默安装 / 卸载：安装程序 /S；卸载程序 /S。
 
 Unicode true
@@ -30,7 +31,8 @@ SetCompressor /SOLID lzma
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\FesilentMouse"
 !define RUN_KEY "Software\Microsoft\Windows\CurrentVersion\Run"
 !define RUN_VALUE "FesilentMouse"
-!define ICON "${__FILEDIR__}\..\crates\app\icons\windows\mouseshare.ico"
+; makensis 默认把工作目录切到本脚本所在目录（scripts\），相对路径都以它为基准。
+!define ICON "..\crates\app\icons\windows\mouseshare.ico"
 
 Name "${APP_NAME}"
 OutFile "${OUTFILE}"

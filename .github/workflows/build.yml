@@ -82,8 +82,10 @@ jobs:
             choco install nsis -y --no-progress
             if ($LASTEXITCODE -ne 0) { throw 'install NSIS failed' }
           }
-          $out = "dist\windows-x64\FesilentMouse-Setup-$ver-x64.exe"
-          & $makensis /V2 /DVERSION=$ver /DVERSION_NUM=$num /DEXE=dist\windows-x64\fesilent-mouse.exe /DOUTFILE=$out scripts\windows-installer.nsi
+          # makensis 会切到脚本所在目录执行：程序与输出都传绝对路径（TECH-REVIEW B-17）。
+          $exe = (Resolve-Path dist\windows-x64\fesilent-mouse.exe).Path
+          $out = Join-Path (Resolve-Path dist\windows-x64).Path "FesilentMouse-Setup-$ver-x64.exe"
+          & $makensis /V2 /DVERSION=$ver /DVERSION_NUM=$num "/DEXE=$exe" "/DOUTFILE=$out" scripts\windows-installer.nsi
           if ($LASTEXITCODE -ne 0) { throw "makensis failed ($LASTEXITCODE)" }
           Push-Location dist\windows-x64
           Get-ChildItem fesilent-mouse.exe, FesilentMouse-Setup-*.exe | ForEach-Object {
