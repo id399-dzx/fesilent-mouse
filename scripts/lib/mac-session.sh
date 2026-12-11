@@ -1,4 +1,4 @@
-# 本机 Fesilent Mouse 会话的共用函数（install-local-mac.sh、ab-latency-hint.sh 复用）。
+# 本机 Fesilent Mouse 会话的共用函数（install-local-mac.sh 复用）。
 # 用法：source "$(dirname "$0")/lib/mac-session.sh"
 
 APP_DST="/Applications/Fesilent Mouse.app"

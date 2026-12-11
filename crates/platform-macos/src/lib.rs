@@ -28,9 +28,6 @@ pub mod inject;
 pub mod gui_reopen;
 
 #[cfg(target_os = "macos")]
-pub mod latency;
-
-#[cfg(target_os = "macos")]
 pub mod permission;
 
 #[cfg(target_os = "macos")]

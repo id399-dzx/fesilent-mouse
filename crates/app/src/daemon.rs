@@ -167,15 +167,7 @@ pub fn run_until(
         }
     };
     args.serve = args.connect.is_none();
-    let rt = match tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .on_thread_start(|| {
-            // 会话、网络与注入都在运行时线程上：不让系统把它们当后台任务降级（P4）。
-            #[cfg(target_os = "macos")]
-            ms_platform_macos::latency::mark_current_thread_user_initiated();
-        })
-        .build()
-    {
+    let rt = match tokio::runtime::Runtime::new() {
         Ok(r) => r,
         Err(e) => {
             status.set_error("无法启动连接服务，请退出软件后重新打开。");
@@ -1542,12 +1534,7 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
     let mut datagrams_open = motion_datagrams;
     let mut sender = InputSender::new(send_stream, conn.clone(), motion_datagrams);
     tracing::info!(target: "mouseshare::app", motion_datagrams, protocol = conn.protocol_version(), "鼠标移动通道");
-    // 会话期间声明延迟敏感，避免窗口隐藏时被 App Nap 节流（P4）；会话结束随 Drop 撤销。
-    #[cfg(target_os = "macos")]
-    let _latency_activity =
-        ms_platform_macos::latency::LatencyActivity::begin("Fesilent Mouse 键鼠共享");
-    #[cfg(target_os = "macos")]
-    tracing::info!(target: "mouseshare::app", enabled = _latency_activity.is_some(), move_stamps = conn.move_stamps(), "延迟敏感声明（App Nap 豁免与线程调度级别）");
+    tracing::info!(target: "mouseshare::app", move_stamps = conn.move_stamps(), "移动消息带发送时刻（单程延迟统计）");
     tracing::info!(
         target: "mouseshare::app",
         own_scale, peer_scale, motion_scale = engine.motion_scale(),
