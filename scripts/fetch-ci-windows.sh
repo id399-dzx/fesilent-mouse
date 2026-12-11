@@ -27,5 +27,6 @@ echo "Windows x64：$state"
 D="dist/windows-${LABEL}"
 rm -rf "$D" && mkdir -p "$D"
 gh run download "$RUN" -n fesilent-mouse-Windows-x64 -D "$D"
-(cd "$D" && shasum -a 256 -c SHA256SUMS)
+# Windows 写出的 SHA256SUMS 是 CRLF 行尾，去掉 \r 再核对，否则文件名带 \r 找不到。
+(cd "$D" && tr -d '\r' < SHA256SUMS | shasum -a 256 -c -)
 ls -la "$D"
