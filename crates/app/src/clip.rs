@@ -170,6 +170,18 @@ struct FileBatch {
     generation: u64,
     /// 本批开始/上次写回时的本机序号；本机用户复制新内容后旧批不再写回。
     clipboard_count: Option<u64>,
+    /// 已处理流的最大序号（文本或文件，按对端开流顺序编号）。新旧由开流顺序决定，
+    /// 不由各流任务被调度的先后决定：旧流晚到时不能让更新的内容失效。
+    newest: u64,
+    /// 已处理文本流的最大序号。同一次复制的多个文件并发到达、互不淘汰，
+    /// 文件只与更新的文本比新旧。
+    newest_text: u64,
+}
+
+/// 序号为 `seq` 的流是否比 `newer` 还旧（纯函数，可单测）：文本与 `newest` 比，
+/// 文件与 `newest_text` 比。
+fn is_stale(seq: u64, newer: u64) -> bool {
+    seq < newer
 }
 
 impl FileBatch {
@@ -219,9 +231,13 @@ fn spawn_receiver_with_dir<P: Platform>(
         last_offer: None,
         generation: 0,
         clipboard_count: None,
+        newest: 0,
+        newest_text: 0,
     }));
     Ok(tokio::spawn(async move {
         let mut tasks = tokio::task::JoinSet::new();
+        // 流按对端开流顺序被接受（QUIC 流 ID 递增），在接受时编号，任务里据此判定新旧。
+        let mut next_seq: u64 = 0;
         while running.load(Ordering::Acquire) {
             let mut stream = tokio::select! {
                 _ = wait_until_stopped(&running) => break,
@@ -231,6 +247,8 @@ fn spawn_receiver_with_dir<P: Platform>(
                     Err(_) => break, // 连接关闭
                 },
             };
+            next_seq += 1;
+            let seq = next_seq;
             let clip = clip.clone();
             let state = state.clone();
             let batch = batch.clone();
@@ -239,7 +257,16 @@ fn spawn_receiver_with_dir<P: Platform>(
                 match stream.recv().await {
                     Ok(Some(Msg::ClipboardData(first))) => {
                         // 到达时立刻使旧文件批次失效，不能等文本接收完才清空路径。
-                        let generation = lock_batch(&batch).invalidate();
+                        // 比已处理内容还旧的文本（任务调度晚到）不再写入。
+                        let generation = {
+                            let mut b = lock_batch(&batch);
+                            if is_stale(seq, b.newest) {
+                                return;
+                            }
+                            b.newest = seq;
+                            b.newest_text = seq;
+                            b.invalidate()
+                        };
                         // 诊断（排查「文件传输后文本不同步」）：收到剪贴板流首条
                         tracing::info!(
                             target: "mouseshare::clip",
@@ -281,14 +308,21 @@ fn spawn_receiver_with_dir<P: Platform>(
                         // 归批按 offer 到达时刻判定（须在接收前，落地耗时不影响归批）：
                         // 同一次复制的多个文件由发送端同时开流，offer 几乎同时到达；
                         // 距上一条超过窗口即视为新的复制操作、重开一批（T-807）。
+                        // 比已处理的最新内容还旧的文件照常落地，但不归批、不写回剪贴板
+                        // （代数取不可能匹配的值），避免旧文件让更新的文本失效。
                         let generation = {
                             let mut b = lock_batch(&batch);
-                            if b.last_offer.is_none_or(|t| t.elapsed() > FILE_BATCH_WINDOW) {
-                                b.invalidate();
-                                b.clipboard_count = lock_clip(&clip).change_count().ok();
+                            if is_stale(seq, b.newest_text) {
+                                u64::MAX
+                            } else {
+                                b.newest = b.newest.max(seq);
+                                if b.last_offer.is_none_or(|t| t.elapsed() > FILE_BATCH_WINDOW) {
+                                    b.invalidate();
+                                    b.clipboard_count = lock_clip(&clip).change_count().ok();
+                                }
+                                b.last_offer = Some(Instant::now());
+                                b.generation
                             }
-                            b.last_offer = Some(Instant::now());
-                            b.generation
                         };
                         let path = match receive_dir.as_deref() {
                             Some(dir) => crate::xfer::receive_in_dir(&mut stream, offer, dir).await,
@@ -889,6 +923,17 @@ mod tests {
 
     /// 跨屏拖放（T-508）：登记过落点的文件落到松手处的文件夹，不写剪贴板；
     /// 落点仍在解析时先等待，DragDrop 晚到时小文件也会被挪到落点。
+    #[test]
+    fn 新旧按开流顺序判定_不按任务调度先后() {
+        assert!(!is_stale(2, 1));
+        assert!(!is_stale(3, 3));
+        // 先开的文件流（1）在后开的文本流（2）之后才被处理：文件为旧，不能让文本失效。
+        assert!(is_stale(1, 2));
+        // 同一次复制的文件（1、2、3）乱序到达：文件只与文本比，彼此不淘汰。
+        let newest_text = 0;
+        assert!(!is_stale(1, newest_text) && !is_stale(2, newest_text));
+    }
+
     #[tokio::test]
     async fn 回环_拖放文件落到松手处文件夹且不写剪贴板() {
         for case in ["ready", "resolving", "late"] {
