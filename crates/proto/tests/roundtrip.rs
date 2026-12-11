@@ -176,11 +176,12 @@ fn 全消息样本_roundtrip_且编号锁定() {
             0x36,
         ),
         (DragCarry { files: 3 }.into(), 0x37),
+        (PlatformInfo { os: OS_MACOS }.into(), 0x0F),
     ];
     assert_eq!(
         samples.len(),
-        27,
-        "SPEC §3 共 27 种消息（含 v3 DeviceInfo、v4 DeviceName、v6 DragDrop、v7 DragHold/DragPull、v8 DragCarry），缺一不可"
+        28,
+        "SPEC §3 共 28 种消息（含 v3 DeviceInfo、v4 DeviceName、v6 DragDrop、v7 DragHold/DragPull、v8 DragCarry、v9 PlatformInfo），缺一不可"
     );
     for (msg, expect_code) in samples {
         assert_eq!(msg.msg_type(), expect_code, "{msg:?} 编号与 SPEC §3 不符");

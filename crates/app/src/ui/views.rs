@@ -972,7 +972,7 @@ impl App {
             self.form_error = Some("请先完成或取消文件传输，再更改连接。".into());
             return false;
         }
-        let address = if self.is_mac_ui() && !cfg.mac_control {
+        let address = if !self.can_initiate_here(cfg) {
             // Mac 固定等待接入，不再暴露容易造成两端主动拨号的地址表单。
             None
         } else if self.manual_connection {
@@ -1013,7 +1013,7 @@ impl App {
         }
         self.handle.start();
         self.connection_notice = Some(
-            if self.is_mac_ui() && !cfg.mac_control {
+            if !self.can_initiate_here(cfg) {
                 "正在等待已配对的电脑连接。"
             } else {
                 "连接设置已应用。"
@@ -1073,12 +1073,12 @@ impl App {
             let (title, detail, color) = match phase {
                 ConnectionPhase::Discovering => (
                     "正在搜索设备",
-                    "请确认两台电脑连接同一局域网，Mac 已开始等待接入。",
+                    "请确认两台电脑连接同一局域网，且另一台已打开 Fesilent Mouse 并启用互控。",
                     PURPLE,
                 ),
                 ConnectionPhase::Listening => (
                     "等待对端接入",
-                    "在 Windows 上打开 Fesilent Mouse，选择连接这台 Mac。",
+                    "在另一台电脑上打开 Fesilent Mouse 并启用互控，会自动连接这台电脑。",
                     PURPLE,
                 ),
                 ConnectionPhase::Connecting => ("正在连接设备", "正在与对端建立加密连接。", PURPLE),
@@ -1298,7 +1298,7 @@ impl App {
     }
 
     fn draw_connection(&mut self, ui: &mut egui::Ui, cfg: &mut Config, dirty: &mut bool) {
-        let editable = !self.is_mac_ui() || cfg.mac_control;
+        let editable = self.can_initiate_here(cfg);
         let side = Side::from_config(&cfg.side);
         let now = ui.ctx().input(|input| input.time);
         let reduced_motion = self.motion.prefers_reduced_motion(now);
@@ -1401,7 +1401,7 @@ impl App {
     fn draw_connection_details(&mut self, ui: &mut egui::Ui, cfg: &mut Config) {
         let now = ui.ctx().input(|input| input.time);
         let reduced_motion = self.motion.prefers_reduced_motion(now);
-        let can_edit_mode = !self.is_mac_ui() || cfg.mac_control;
+        let can_edit_mode = self.can_initiate_here(cfg);
         let summary = if !can_edit_mode {
             "接收模式".to_owned()
         } else if self.manual_connection {
@@ -1601,7 +1601,7 @@ impl App {
     }
 
     fn draw_device_workspace(&mut self, ui: &mut egui::Ui, cfg: &mut Config, dirty: &mut bool) {
-        let editable = !self.is_mac_ui() || cfg.mac_control;
+        let editable = self.can_initiate_here(cfg);
         let now = ui.ctx().input(|input| input.time);
         let reduced_motion = self.motion.prefers_reduced_motion(now);
         // Mac 的 cfg.side 不是 Windows 传来的布局，不能把它当成已同步的位置。
@@ -1762,7 +1762,14 @@ impl App {
         let peer_model = active_record
             .and_then(|record| record.id().ok())
             .and_then(|id| self.handle.status.peer_model(id.fingerprint()));
-        let peer_os = if mac_ui { "Windows" } else { "macOS" };
+        // v9 对端会报告系统；旧版对端没有，按「另一种系统」显示（原 Win+Mac 组合）。
+        let peer_os = match self.handle.status.peer_os() {
+            Some(ms_proto::OS_WINDOWS) => "Windows",
+            Some(ms_proto::OS_MACOS) => "macOS",
+            Some(ms_proto::OS_LINUX) => "Linux",
+            _ if mac_ui => "Windows",
+            _ => "macOS",
+        };
         draw_screen(
             &painter,
             frame.mac_rect,
@@ -1886,7 +1893,7 @@ impl App {
                 if setting_toggle_row(
                     ui,
                     "允许这台 Mac 主动控制对端",
-                    "开启后可从屏幕边缘切入并操控另一台电脑。",
+                    "开启后可从屏幕边缘切入并操控另一台电脑。两台 Mac 互连时会自动允许。",
                     &mut cfg.mac_control,
                 ) {
                     cfg.no_takeover = false;
@@ -1894,7 +1901,7 @@ impl App {
                 }
                 ui.add_space(8.0);
             }
-            if !self.is_mac_ui() || cfg.mac_control {
+            if self.can_initiate_here(cfg) {
                 if setting_toggle_row(
                     ui,
                     "这台电脑只接收控制",
@@ -2230,7 +2237,7 @@ impl App {
             if setting_toggle_row(
                 ui,
                 "按功能交换 Ctrl / Command",
-                "在接收端生效：Windows Ctrl+C 与 Mac ⌘C 按功能对应（需两端键盘布局一致）。",
+                "跨系统时生效：Windows Ctrl+C 与 Mac ⌘C 按功能对应（需两端键盘布局一致）；两端系统相同时自动不交换。",
                 &mut cfg.swap_modifiers,
             ) {
                 *dirty = true;

@@ -21,6 +21,7 @@ MouseShare 是一款纯软件方案：两台电脑接入同一局域网后，用
 
 - 类似 Deskflow / Synergy / Input Leap / Microsoft Mouse Without Borders 的软件 KVM。
 - 第一版只支持 **1 台 Windows + 1 台 macOS** 的双机场景（架构上预留多机扩展能力）。
+- 2026-12-11（F-1055，用户要求）：同系统双机（Windows+Windows、macOS+macOS）可用——两端互报系统，同系统时不交换修饰键、两台 Mac 都可发起控制；真机验证归 H-2。
 - 面向个人用户与开发者，强调 **开箱即用、连接稳定、低延迟**。
 
 ### 1.3 竞品分析

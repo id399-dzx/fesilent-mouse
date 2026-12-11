@@ -68,6 +68,8 @@ pub struct ConnStatus {
     /// 光标穿过屏幕边界（入屏/交还）时的回调，界面据此播放穿越提示。
     crossing_listener: Mutex<Option<CrossingListener>>,
     drag_badge_listener: Mutex<Option<DragBadgeListener>>,
+    /// 当前会话对端的操作系统（ms_proto::OS_*；未知/旧版对端为 None）。
+    peer_os: Mutex<Option<u8>>,
     /// 名称同步：界面 → 守护（待发给对端）。
     name_outbox: Mutex<Vec<ms_proto::DeviceName>>,
     /// 名称同步：守护 → 界面（对端报来的自己的名字）。
@@ -123,6 +125,7 @@ impl ConnStatus {
             pair_target: Mutex::new(None),
             crossing_listener: Mutex::new(None),
             drag_badge_listener: Mutex::new(None),
+            peer_os: Mutex::new(None),
             name_outbox: Mutex::new(Vec::new()),
             peer_reported_name: Mutex::new(None),
             local_rename_request: Mutex::new(None),
@@ -330,6 +333,15 @@ impl ConnStatus {
         {
             listener(x, y);
         }
+    }
+
+    pub fn set_peer_os(&self, os: Option<u8>) {
+        *self.peer_os.lock().unwrap_or_else(|e| e.into_inner()) = os;
+    }
+
+    /// 当前会话对端的操作系统（ms_proto::OS_*）。
+    pub fn peer_os(&self) -> Option<u8> {
+        *self.peer_os.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn set_drag_badge_listener(&self, listener: Option<DragBadgeListener>) {

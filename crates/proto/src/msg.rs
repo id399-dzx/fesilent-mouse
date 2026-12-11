@@ -112,6 +112,18 @@ pub struct DeviceName {
     pub yours: bool,
 }
 
+/// 本机操作系统（ALPN v9 起，握手时紧随 DeviceInfo 发送）：两端据此判断同系统/跨系统，
+/// 同系统时不交换 Ctrl/Command，两台 Mac 互连时都可主动发起控制。
+/// `os` 用原始编号：0 未知，[`OS_WINDOWS`]，[`OS_MACOS`]，[`OS_LINUX`]；未知编号按 0 处理。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlatformInfo {
+    pub os: u8,
+}
+
+pub const OS_WINDOWS: u8 = 1;
+pub const OS_MACOS: u8 = 2;
+pub const OS_LINUX: u8 = 3;
+
 /// 跨屏拖放落下（ALPN v6 起，经键鼠可靠流、紧跟左键抬起发送）：源端把拖着的文件
 /// 带过屏幕边缘后在对端松手。`files` 为随后各文件流 FileOffer 的 id；接收端按松手时
 /// 光标下的文件夹（资源管理器/Finder 窗口或桌面）落地，不写回剪贴板。

@@ -1130,6 +1130,14 @@ impl App {
         }
     }
 
+    /// 本机能否从屏幕边缘主动发起控制：非 Mac 可以；Mac 需用户打开「允许这台 Mac 主动
+    /// 控制对端」，或对端也是 Mac（两台 Mac 互连时没有 Windows 作主控，自动允许）。
+    fn can_initiate_here(&self, cfg: &Config) -> bool {
+        !self.is_mac_ui()
+            || cfg.mac_control
+            || self.handle.status.peer_os() == Some(ms_proto::OS_MACOS)
+    }
+
     fn is_mac_ui(&self) -> bool {
         if self.ui_preview {
             preview_platform(std::env::var("FESILENT_UI_PREVIEW").ok().as_deref())

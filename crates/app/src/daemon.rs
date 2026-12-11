@@ -43,17 +43,30 @@ struct LiveSettings {
     display_offset: f64,
 }
 
+/// 本机操作系统（线路编号 ms_proto::OS_*）。
+pub const LOCAL_OS: u8 = if cfg!(target_os = "macos") {
+    ms_proto::OS_MACOS
+} else if cfg!(target_os = "windows") {
+    ms_proto::OS_WINDOWS
+} else {
+    ms_proto::OS_LINUX
+};
+
 impl LiveSettings {
-    /// 从共享配置取一份快照（方位非法时回退 Right）。
-    fn from_config(cfg: &Arc<Mutex<Config>>) -> Self {
+    /// 从共享配置取一份快照（方位非法时回退 Right）。`peer_os` 为对端报告的系统
+    /// （v9+；未知为 None，行为与旧版一致）。
+    fn from_config(cfg: &Arc<Mutex<Config>>, peer_os: Option<u8>) -> Self {
         let c = cfg.lock().unwrap_or_else(|e| e.into_inner());
+        let same_os = peer_os == Some(LOCAL_OS);
         Self {
             side: parse_side(&c.side).unwrap_or(Edge::Right),
-            // 保持旧Mac默认从属；用户显式打开mac_control后才能发起控制。
-            no_takeover: (cfg!(target_os = "macos") && !c.mac_control) || c.no_takeover,
+            // Mac 与 Windows 搭配时保持旧默认（Mac 从属，用户显式打开 mac_control 才能发起）；
+            // 两台 Mac 互连时没有 Windows 作主控，两端都可发起。
+            no_takeover: (cfg!(target_os = "macos") && !c.mac_control && !same_os) || c.no_takeover,
             invert_scroll: c.invert_scroll,
             scroll_speed: crate::config::normalize_scroll_speed(c.scroll_speed),
-            swap_modifiers: c.swap_modifiers,
+            // 按功能交换 Ctrl/Command 只对跨系统有意义；同系统时两端键位本就一致。
+            swap_modifiers: c.swap_modifiers && !same_os,
             smooth_scroll: c.smooth_scroll,
             edge_push: c.edge_push,
             return_push: c.return_push,
@@ -422,7 +435,7 @@ async fn run_async(
             Ok(None) => break, // 发现等待中收到暂停
             Err(e) => {
                 if running.load(Ordering::Acquire) {
-                    status.set_error("尚未连接。请确认两台电脑在同一局域网，Mac 端地址留空并启用互控；Windows 端填写 Mac 的 IP，且防火墙允许 UDP 53728。");
+                    status.set_error("尚未连接。请确认两台电脑在同一局域网、都已启用互控；手动连接时填写对端的 IP，且防火墙允许 UDP 53728。");
                 }
                 tracing::warn!(target: "mouseshare::app", error = %e, "建立连接失败，将重试");
                 continue;
@@ -532,7 +545,7 @@ async fn run_async(
                 tracing::warn!(target: "mouseshare::app", reason = ?DisconnectReason::QuicError, error = %e, "会话异常，已执行输入回退");
             }
             Ok(()) if running.load(Ordering::Acquire) => {
-                status.set_error("连接已中断，正在重连。请确认 Mac 仍在运行、已启用互控，并且两台电脑仍在同一局域网。");
+                status.set_error("连接已中断，正在重连。请确认另一台电脑仍在运行、已启用互控，并且两台电脑仍在同一局域网。");
             }
             Ok(()) => {}
         }
@@ -1244,7 +1257,7 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
     // 平台层
     let mut capture = platform.input_capture().map_err(|e| e.to_string())?;
     let mut inject = platform.input_inject().map_err(|e| e.to_string())?;
-    inject.set_smooth_scroll(LiveSettings::from_config(config).smooth_scroll);
+    inject.set_smooth_scroll(LiveSettings::from_config(config, None).smooth_scroll);
 
     // 本机屏幕：自动检测（开机过渡值会重试校验，T-509），失败回退 CLI --screen
     let own = detect_own_screen(
@@ -1300,6 +1313,15 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
             .await
             .map_err(|e| e.to_string())?;
         let info = Msg::from(local.to_wire());
+        let Some(sent) = handshake_step(send_bounded(&mut send_stream, &info), running).await?
+        else {
+            return Ok(());
+        };
+        sent?;
+    }
+    // v9：报上本机操作系统（对端据此判断同系统组合）。
+    if conn.platform_info() {
+        let info = Msg::from(ms_proto::PlatformInfo { os: LOCAL_OS });
         let Some(sent) = handshake_step(send_bounded(&mut send_stream, &info), running).await?
         else {
             return Ok(());
@@ -1392,7 +1414,9 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
     };
     tracing::info!(target: "mouseshare::app", w = peer.w, h = peer.h, "对端屏幕");
     // 引擎设置从共享配置取初值并应用（方位/从属/滚轮/修饰键），运行期可热更新（见主循环）。
-    let mut live = LiveSettings::from_config(config);
+    // 对端报告的操作系统（v9+）：同系统组合据此调整修饰键与发起权。
+    let mut peer_os: Option<u8> = None;
+    let mut live = LiveSettings::from_config(config, peer_os);
     let mut engine = Engine::new(
         own,
         peer,
@@ -1656,7 +1680,7 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
                 if screen_tick.is_multiple_of(5) { input_stats.report(); }
                 status.set_rtt_ms(conn.rtt_ms());
                 // 设置即时生效：每秒重读共享配置，引擎相关项有变化则热应用（无需重启互控）。
-                let cur = LiveSettings::from_config(config);
+                let cur = LiveSettings::from_config(config, peer_os);
                 if cur != live {
                     // 布局/主控角色变化先安全返回，再热应用，避免旧影子坐标继续注入。
                     if cur.side != live.side || cur.display_offset != live.display_offset || cur.no_takeover != live.no_takeover {
@@ -1803,6 +1827,21 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
                             crate::xfer::spawn_send_with_ids(files_link, files);
                         }
                     }
+                    Ok(Some(Msg::PlatformInfo(info))) => {
+                        let os = match info.os {
+                            ms_proto::OS_WINDOWS | ms_proto::OS_MACOS | ms_proto::OS_LINUX => Some(info.os),
+                            _ => None,
+                        };
+                        tracing::info!(target: "mouseshare::app", peer_os = ?os, same_os = (os == Some(LOCAL_OS)), "对端操作系统");
+                        peer_os = os;
+                        status.set_peer_os(os);
+                        // 立即按对端系统重算设置（修饰键映射、发起权），不等下一次心跳。
+                        let cur = LiveSettings::from_config(config, peer_os);
+                        if cur != live {
+                            cur.apply(&mut engine);
+                            live = cur;
+                        }
+                    }
                     Ok(Some(Msg::DeviceInfo(info))) => {
                         let model = crate::device_model::DeviceModel::from_wire(&info);
                         tracing::info!(target: "mouseshare::app", name = %model.name, form = ?model.form, "对端机型");
@@ -1874,6 +1913,7 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
         let _ = handle.await;
     }
     status.set_connected(false);
+    status.set_peer_os(None);
     tracing::info!(target: "mouseshare::app", "会话已按安全顺序清理");
     session_result
 }
@@ -2630,32 +2670,32 @@ mod tests {
     #[test]
     fn live_settings_读取与变更检测() {
         let c = cfg("left", true, false, true);
-        let s = LiveSettings::from_config(&c);
+        let s = LiveSettings::from_config(&c, None);
         assert_eq!(s.side, Edge::Left);
         assert!(s.no_takeover && !s.invert_scroll && s.swap_modifiers);
         // 无变化 → 相等（不触发热应用）
-        assert_eq!(s, LiveSettings::from_config(&c));
+        assert_eq!(s, LiveSettings::from_config(&c, None));
         assert_eq!(s.edge_push, 100.0, "edge_push 默认 100");
         assert_eq!(s.return_push, 60.0, "return_push 默认 60");
         assert_eq!(s.scroll_speed, 1.0, "scroll_speed 默认 1.0");
         // 改一项 → 不等（触发热应用）
         c.lock().unwrap().invert_scroll = true;
-        let s2 = LiveSettings::from_config(&c);
+        let s2 = LiveSettings::from_config(&c, None);
         assert_ne!(s, s2);
         assert!(s2.invert_scroll);
         // 改边缘推挤 → 触发热应用
         c.lock().unwrap().edge_push = 80.0;
-        let s3 = LiveSettings::from_config(&c);
+        let s3 = LiveSettings::from_config(&c, None);
         assert_ne!(s2, s3);
         assert_eq!(s3.edge_push, 80.0);
         // 倍率按 0.1 档位规范化，并参与变化检测。
         c.lock().unwrap().scroll_speed = 1.46;
-        let s4 = LiveSettings::from_config(&c);
+        let s4 = LiveSettings::from_config(&c, None);
         assert_eq!(s4.scroll_speed, 1.5);
         assert_ne!(s3, s4);
         // 非法方位回退 Right
         assert_eq!(
-            LiveSettings::from_config(&cfg("nonsense", false, false, false)).side,
+            LiveSettings::from_config(&cfg("nonsense", false, false, false), None).side,
             Edge::Right
         );
     }
@@ -2665,22 +2705,50 @@ mod tests {
         // T-608 复现：UI 已按「Windows=控制端、mac=被控端」裁剪（T-606），但引擎若仍按
         // 配置允许 mac 发起穿越，残留的 side（用户实测 "bottom"）会把 mac 屏幕对应边
         // 变成 100px 蓄力穿越边——挡住自动隐藏的程序坞，推够还会误穿越去控制 Windows。
-        let s = LiveSettings::from_config(&cfg("bottom", false, false, true));
+        let s = LiveSettings::from_config(&cfg("bottom", false, false, true), None);
         if cfg!(target_os = "macos") {
             assert!(s.no_takeover, "旧Mac配置仍默认从属");
             let c = cfg("bottom", false, false, true);
             c.lock().unwrap().mac_control = true;
             assert!(
-                !LiveSettings::from_config(&c).no_takeover,
+                !LiveSettings::from_config(&c, None).no_takeover,
                 "只有明确开启Mac主控才发起跨屏"
             );
             c.lock().unwrap().no_takeover = true;
             assert!(
-                LiveSettings::from_config(&c).no_takeover,
+                LiveSettings::from_config(&c, None).no_takeover,
                 "只接收模式仍优先"
             );
         } else {
             assert!(!s.no_takeover, "非 mac 端仍按配置取值");
+        }
+    }
+
+    #[test]
+    fn 同系统组合_不交换修饰键且两台_mac_都可发起() {
+        let other_os = if LOCAL_OS == ms_proto::OS_MACOS {
+            ms_proto::OS_WINDOWS
+        } else {
+            ms_proto::OS_MACOS
+        };
+        let c = cfg("right", false, false, true);
+        // 跨系统：保持用户的交换设置；未知对端（旧版）同样保持。
+        assert!(LiveSettings::from_config(&c, Some(other_os)).swap_modifiers);
+        assert!(LiveSettings::from_config(&c, None).swap_modifiers);
+        // 同系统：两端键位一致，不交换。
+        let same = LiveSettings::from_config(&c, Some(LOCAL_OS));
+        assert!(!same.swap_modifiers);
+        // 同系统时双方都可发起（Mac+Mac 不再两端都从属）。
+        assert!(!same.no_takeover);
+        // 用户显式「只接收」仍优先。
+        c.lock().unwrap().no_takeover = true;
+        assert!(LiveSettings::from_config(&c, Some(LOCAL_OS)).no_takeover);
+        if cfg!(target_os = "macos") {
+            c.lock().unwrap().no_takeover = false;
+            assert!(
+                LiveSettings::from_config(&c, Some(ms_proto::OS_WINDOWS)).no_takeover,
+                "Mac 与 Windows 搭配仍默认从属"
+            );
         }
     }
 
