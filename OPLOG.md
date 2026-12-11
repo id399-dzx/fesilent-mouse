@@ -269,3 +269,4 @@
 | 2026-12-11 | F-1054 Windows 键盘钩子看门狗 | 用户回报键盘在 Mac 上时有时无。Mac 日志确认失败时段被控端未收到任何按键（断在 Windows）。实现 TECH-REVIEW A-3 早已定下但未落地的 Raw Input 看门狗：捕获线程建消息专用窗口注册 RIDEV_INPUTSINK 键盘 Raw Input，与钩子看到的物理按下对账，连续漏 2 个即卸载重装并告警；捕获线程优先级 TIME_CRITICAL。Windows 侧经本机 windows-gnu clippy | 通过（真机待测） | 本次提交 |
 | 2026-12-11 | F-1055 同系统组合适配 | 用户要求适配 Win+Win、Mac+Mac。ALPN v9 + PlatformInfo 0x0F 握手互报系统；LiveSettings 按对端系统计算（同系统不交换修饰键、Mac+Mac 双方可发起），收到后立即重算；UI 以 can_initiate_here 统一 5 处 Mac 从属判断，对端系统标签读真实系统，连接提示改为通用文案。布局各端独立保存，无同步覆盖问题 | 通过（真机待测） | 本次提交 |
 | 2026-12-11 | F-1055 本机安装 | 鼠标稳定停在本机 10 秒后替换（备份 dist/install-backups/2026-12-11-before-F-1055）；trusted=true、已自动重连（对端仍为 v8，protocol=8）；cert/key/trust 不变 | 安装完成 | 本次提交 |
+| 2026-12-11 | F-1056 安装程序打包 | 新增 scripts/windows-installer.nsi（NSIS 简体中文、按用户安装无需管理员、卸载保留配置与配对）与 scripts/build-macos-dmg.sh（本机生成并挂载校验通过）；build.yml 增 Windows 安装包构建+静默安装卸载冒烟、macOS DMG、v* 标签草稿 Release 作业（校验标签与 Cargo 版本一致）；发布说明模板 .github/release-notes.md | CI 验证中 | 本次提交 |
