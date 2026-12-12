@@ -2062,7 +2062,7 @@ fn spawn_transfer_watcher(proxy: EventLoopProxy<UserEvent>, status: Arc<ConnStat
             #[cfg(target_os = "windows")]
             let theme_changed = {
                 tick = tick.wrapping_add(1);
-                tick % 10 == 0 && refresh_taskbar_theme()
+                tick.is_multiple_of(10) && refresh_taskbar_theme()
             };
             #[cfg(not(target_os = "windows"))]
             let theme_changed = false;
