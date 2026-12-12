@@ -18,11 +18,20 @@ pub fn system_model() -> SystemModel {
     imp::system_model()
 }
 
+/// 任务栏是否为浅色（设置→个性化→颜色→「选择默认 Windows 模式」）。读不到时按深色处理
+/// （Windows 10 的默认值）。托盘图标据此选深色或白色图形（F-1066）。
+#[cfg(target_os = "windows")]
+pub fn taskbar_is_light() -> bool {
+    imp::taskbar_is_light()
+}
+
 #[cfg(target_os = "windows")]
 mod imp {
     use windows::Win32::Foundation::ERROR_SUCCESS;
     use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
-    use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
+    use windows::Win32::System::Registry::{
+        HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegGetValueW,
+    };
     use windows::core::{PCWSTR, w};
 
     use super::SystemModel;
@@ -63,6 +72,25 @@ mod imp {
         }
         let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
         String::from_utf16_lossy(&buf[..len]).trim().to_owned()
+    }
+
+    pub(super) fn taskbar_is_light() -> bool {
+        let mut value = 0u32;
+        let mut size = std::mem::size_of::<u32>() as u32;
+        // SAFETY: 子键与值名为静态宽串；pvdata 指向栈上 u32，pcbdata 为其字节长度，
+        // RRF_RT_REG_DWORD 保证只写入 4 字节。
+        let r = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+                w!("SystemUsesLightTheme"),
+                RRF_RT_REG_DWORD,
+                None,
+                Some((&raw mut value).cast()),
+                Some(&mut size),
+            )
+        };
+        r == ERROR_SUCCESS && value != 0
     }
 
     fn has_battery() -> Option<bool> {

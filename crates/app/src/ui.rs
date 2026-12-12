@@ -836,8 +836,35 @@ impl TrayActivity {
     }
 }
 
+/// Windows 任务栏为浅色（F-1066）：白色托盘图形在浅色底上看不清，改画深色。
+/// mac 菜单栏用模板图标由系统反色，不受影响。
+static LIGHT_TASKBAR: AtomicBool = AtomicBool::new(false);
+/// 浅色任务栏上的图形颜色（接近 Windows 浅色模式图标的墨色）。
+const TRAY_INK_ON_LIGHT: [u8; 3] = [28, 28, 30];
+
+/// 只换图形颜色、保留透明度（原图为白色图形 + 透明背景）。
+fn tint_shape(rgba: &mut [u8], rgb: [u8; 3]) {
+    for pixel in rgba.as_chunks_mut::<4>().0 {
+        pixel[..3].copy_from_slice(&rgb);
+    }
+}
+
+/// Windows：读一次任务栏深浅色，变化时返回 true（托盘图标需重画）。
+#[cfg(target_os = "windows")]
+fn refresh_taskbar_theme() -> bool {
+    let light = ms_platform_windows::system_info::taskbar_is_light();
+    let changed = LIGHT_TASKBAR.swap(light, Ordering::Relaxed) != light;
+    if changed {
+        tracing::info!(target: "mouseshare::ui", light_taskbar = light, "托盘图标按任务栏深浅色切换");
+    }
+    changed
+}
+
 fn tray_icon_for(activity: TrayActivity) -> Option<Icon> {
     let (mut rgba, width, height) = load_icon_rgba(include_bytes!("../icons/tray.png"))?;
+    if LIGHT_TASKBAR.load(Ordering::Relaxed) {
+        tint_shape(&mut rgba, TRAY_INK_ON_LIGHT);
+    }
     if activity.shows_dot() {
         draw_activity_dot(&mut rgba, width, height);
     }
@@ -1900,6 +1927,8 @@ pub fn run(
     #[cfg(target_os = "windows")]
     if !ui_preview_enabled() {
         check_windows_autostart(args.tray);
+        let _ = refresh_taskbar_theme();
+        tracing::info!(target: "mouseshare::ui", light_taskbar = LIGHT_TASKBAR.load(Ordering::Relaxed), "托盘图标配色");
     }
 
     #[cfg(target_os = "macos")]
@@ -2024,10 +2053,20 @@ fn spawn_transfer_watcher(proxy: EventLoopProxy<UserEvent>, status: Arc<ConnStat
     std::thread::spawn(move || {
         let mut pairing_shown = None;
         let mut activity_shown = TrayActivity::Idle;
+        #[cfg(target_os = "windows")]
+        let mut tick: u32 = 0;
         loop {
             std::thread::sleep(Duration::from_millis(200));
             let activity = TrayActivity::from_status(status.connected(), status.control_state());
-            if activity != activity_shown {
+            // 每 2 秒看一次任务栏深浅色；用户切换主题后图标随之换色。
+            #[cfg(target_os = "windows")]
+            let theme_changed = {
+                tick = tick.wrapping_add(1);
+                tick % 10 == 0 && refresh_taskbar_theme()
+            };
+            #[cfg(not(target_os = "windows"))]
+            let theme_changed = false;
+            if activity != activity_shown || theme_changed {
                 if proxy.send_event(UserEvent::TrayActivity(activity)).is_err() {
                     return;
                 }
@@ -2076,6 +2115,17 @@ mod tests {
         assert!(!TrayActivity::Connected.shows_dot() && !TrayActivity::Idle.shows_dot());
 
         let (plain, width, height) = load_icon_rgba(include_bytes!("../icons/tray.png")).unwrap();
+        let mut inked = plain.clone();
+        tint_shape(&mut inked, TRAY_INK_ON_LIGHT);
+        for (a, b) in plain
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(inked.as_chunks::<4>().0)
+        {
+            assert_eq!(a[3], b[3], "换色不改透明度");
+            assert_eq!(b[..3], TRAY_INK_ON_LIGHT, "图形换成深色");
+        }
         let mut dotted = plain.clone();
         draw_activity_dot(&mut dotted, width, height);
         assert_eq!(dotted.len(), plain.len());
