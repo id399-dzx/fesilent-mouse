@@ -170,6 +170,12 @@ const LAND_MIN: Duration = Duration::from_millis(350);
 const LAND_GRACE: Duration = Duration::from_millis(900);
 
 /// 本机正在接收的文件的总进度；没有进行中的接收返回 None。
+#[cfg(target_os = "windows")]
+fn receive_progress() -> Option<f32> {
+    crate::transfers::center().receive_progress()
+}
+
+#[cfg(not(target_os = "windows"))]
 fn receive_progress() -> Option<f32> {
     let views = crate::transfers::center().snapshot();
     let active: Vec<_> = views
@@ -186,6 +192,17 @@ fn receive_progress() -> Option<f32> {
     Some((done as f64 / total as f64) as f32)
 }
 
+/// 落地时只有进度会变。首帧、进度变化和淡出都要画，未成功提交的帧下次重试。
+#[cfg(target_os = "windows")]
+fn paint_landing(
+    painted: bool,
+    previous: Option<f32>,
+    current: Option<f32>,
+    finished: bool,
+) -> bool {
+    !painted || previous != current || finished
+}
+
 pub(super) struct DragBadge {
     gl: GlWindow,
     program: QuadProgram,
@@ -200,6 +217,8 @@ pub(super) struct DragBadge {
     next_tick: Option<Instant>,
     /// 落地后最近一次读到的接收进度。
     last_progress: Option<f32>,
+    #[cfg(target_os = "windows")]
+    landing_painted: bool,
 }
 
 impl DragBadge {
@@ -227,6 +246,8 @@ impl DragBadge {
             shown: false,
             next_tick: None,
             last_progress: None,
+            #[cfg(target_os = "windows")]
+            landing_painted: false,
         })
     }
 
@@ -236,6 +257,15 @@ impl DragBadge {
 
     pub(super) fn set(&mut self, state: DragBadgeState) {
         let now = Instant::now();
+        #[cfg(target_os = "windows")]
+        if let DragBadgeState::Carry(count) = state {
+            if let Mode::Following { files, .. } = self.mode
+                && files != count
+            {
+                self.gl.window.request_redraw();
+            }
+            self.landing_painted = false;
+        }
         self.mode = match (state, self.mode) {
             (DragBadgeState::Hidden, _) => {
                 self.hide();
@@ -282,12 +312,12 @@ impl DragBadge {
         };
         if cfg!(target_os = "windows") {
             let s = self.gl.window.scale_factor();
-            self.gl
-                .window
-                .set_outer_position(winit::dpi::PhysicalPosition::new(
-                    x + OFFSET.0 * s,
-                    y + OFFSET.1 * s,
-                ));
+            // 比较实际物理位置，移动失败或系统挪动窗口后仍会重试。
+            let target = winit::dpi::PhysicalPosition::new(x + OFFSET.0 * s, y + OFFSET.1 * s);
+            if self.gl.window.outer_position().ok() == Some(target.cast::<i32>()) {
+                return;
+            }
+            self.gl.window.set_outer_position(target);
         } else {
             self.gl
                 .window
@@ -313,6 +343,8 @@ impl DragBadge {
                 }
             }
             Mode::Landing { files, since } => {
+                #[cfg(target_os = "windows")]
+                let previous = self.last_progress;
                 let progress = receive_progress();
                 let elapsed = now.duration_since(since);
                 let finished = progress.is_none()
@@ -326,7 +358,13 @@ impl DragBadge {
                 } else if let Some(p) = progress {
                     self.last_progress = Some(p);
                 }
+                #[cfg(not(target_os = "windows"))]
                 self.gl.window.request_redraw();
+                #[cfg(target_os = "windows")]
+                if paint_landing(self.landing_painted, previous, self.last_progress, finished) {
+                    self.landing_painted = false;
+                    self.gl.window.request_redraw();
+                }
             }
             Mode::Leaving { since, .. } => {
                 if now.duration_since(since) >= LEAVE {
@@ -351,6 +389,15 @@ impl DragBadge {
             NonZeroU32::new(size.width).unwrap_or(NonZeroU32::MIN),
             NonZeroU32::new(size.height).unwrap_or(NonZeroU32::MIN),
         );
+        #[cfg(target_os = "windows")]
+        self.refresh_if_visible();
+    }
+
+    #[cfg(target_os = "windows")]
+    pub(super) fn refresh_if_visible(&self) {
+        if self.shown {
+            self.gl.window.request_redraw();
+        }
     }
 
     /// 画一帧。返回后当前 GL 上下文是本窗口的。
@@ -403,10 +450,32 @@ impl DragBadge {
             gl.bind_vertex_array(None);
             gl.use_program(None);
         }
+        #[cfg(target_os = "windows")]
+        {
+            let presented = self.gl.gl_surface.swap_buffers(&self.gl.gl_context).is_ok();
+            self.landing_painted = presented && matches!(self.mode, Mode::Landing { .. });
+        }
+        #[cfg(not(target_os = "windows"))]
         let _ = self.gl.gl_surface.swap_buffers(&self.gl.gl_context);
         if !self.shown {
             show_native(&self.gl.window);
             self.shown = true;
         }
+    }
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod tests {
+    use super::paint_landing;
+
+    #[test]
+    fn landing_repaints_first_changed_retry_and_exit_frames() {
+        assert!(paint_landing(false, None, None, false));
+        assert!(!paint_landing(true, None, None, false));
+        assert!(paint_landing(true, None, Some(0.0), false));
+        assert!(paint_landing(true, Some(0.0), Some(0.2), false));
+        assert!(!paint_landing(true, Some(0.2), Some(0.2), false));
+        assert!(paint_landing(false, Some(0.2), Some(0.2), false));
+        assert!(paint_landing(true, Some(0.2), Some(0.2), true));
     }
 }

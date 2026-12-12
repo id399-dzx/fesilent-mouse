@@ -1677,6 +1677,10 @@ impl ApplicationHandler<UserEvent> for App {
                     self.current_overlay = Some(OverlayKind::Badge);
                 }
                 WindowEvent::Resized(size) => badge.resized(size),
+                #[cfg(target_os = "windows")]
+                WindowEvent::ScaleFactorChanged { .. } | WindowEvent::Occluded(false) => {
+                    badge.refresh_if_visible();
+                }
                 _ => {}
             }
             return;
@@ -1793,9 +1797,11 @@ impl ApplicationHandler<UserEvent> for App {
     /// 事件循环常因其他消息醒来（WaitCancelled），这里每轮都会检查。
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let now = std::time::Instant::now();
+        #[cfg(not(target_os = "windows"))]
         let mut wakes = Vec::new();
         if let Some(badge) = self.drag_badge.as_mut() {
             badge.tick(now);
+            #[cfg(not(target_os = "windows"))]
             wakes.extend(badge.next_wake());
         }
         #[cfg(target_os = "macos")]
@@ -1815,9 +1821,21 @@ impl ApplicationHandler<UserEvent> for App {
                 #[cfg(not(target_os = "windows"))]
                 overlay.request_frame();
             }
+            #[cfg(not(target_os = "windows"))]
             wakes.extend(overlay.next_wake());
         }
-        if let Some(wake) = wakes.into_iter().min() {
+        // Windows 只有两个浮层。直接取最早期限，避免每轮消息处理都分配 Vec。
+        #[cfg(target_os = "windows")]
+        let wake = [
+            self.drag_badge.as_ref().and_then(|b| b.next_wake()),
+            self.crossing_overlay.as_ref().and_then(|o| o.next_wake()),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
+        #[cfg(not(target_os = "windows"))]
+        let wake = wakes.into_iter().min();
+        if let Some(wake) = wake {
             let cf = match event_loop.control_flow() {
                 ControlFlow::Poll => ControlFlow::Poll,
                 ControlFlow::Wait => ControlFlow::WaitUntil(wake),
