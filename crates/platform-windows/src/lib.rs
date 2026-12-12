@@ -26,6 +26,12 @@ pub mod drag;
 pub mod drag_source;
 
 #[cfg(target_os = "windows")]
+pub mod foreground;
+
+#[cfg(any(target_os = "windows", test))]
+mod hook_watch;
+
+#[cfg(target_os = "windows")]
 pub mod inject;
 
 #[cfg(target_os = "windows")]

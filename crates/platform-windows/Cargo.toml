@@ -13,6 +13,7 @@ png.workspace = true
 # Windows 原生依赖只在目标平台引入，保证 macOS 上 workspace 全量可编译
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.59", features = [
+    "Win32_Security",
     "Win32_Security_Cryptography",
     "Win32_Foundation",
     "Win32_Storage_FileSystem",
