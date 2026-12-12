@@ -283,3 +283,4 @@
 | 2026-12-11 | 本机更新到最新提交 | 用户要求「最新版更新到本机」：从 4b7db79 构建 0.2.5-dev，install-local-mac.sh 安装，配对身份不变，v10 自动重连 Windows 对端 | 完成 | 4b7db79 |
 | 2026-12-11 | F-1062 单按 Shift 切换输入法 | 用户回报 Windows 键盘控制 Mac 时切不了输入法；取证：Mac 被控 cap=0，切换热键为 Ctrl+空格，交换修饰键开启；TIS 直接切换本机实测可用（无需辅助功能权限）。用户选「单按 Shift」。实现 ShiftTap 判定 + input_source.rs；verify.sh 全绿（388 测试）；本机安装，日志 enabled=true，待真机按键验证 | 完成 | 09af5a7 |
 | 2026-12-12 | F-1062 真机验证 | 用户确认 Windows 键盘单按 Shift 能切换 Mac 输入法；日志两次切换均成功（ITABC↔ABC，约 11ms），无失败记录；任务标已完成 | 完成 | 本次提交 |
+| 2026-12-12 | 合并到 main | 用户要求「开 PR 合并」：PR #1（perf/input-send-coalesce-priority → main，68 个提交，F-1030～F-1062）以合并提交方式合入，main = f0bbd63；合并前确认 09af5a7 CI 全绿，前一次失败为 macOS 机器未分配 | 完成 | f0bbd63 |
