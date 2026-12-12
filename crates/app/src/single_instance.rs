@@ -406,7 +406,7 @@ mod tests {
             .current_dir(cwd)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(fs::File::create(result.with_extension("stderr")).unwrap())
             .spawn()
             .unwrap();
         (ChildGuard(child), result)
@@ -422,8 +422,9 @@ mod tests {
             }
             assert!(
                 Instant::now() < deadline,
-                "子进程未发布结果：{}",
-                path.display()
+                "子进程未发布结果：{}\n子进程错误输出：{}",
+                path.display(),
+                fs::read_to_string(path.with_extension("stderr")).unwrap_or_default()
             );
             std::thread::sleep(Duration::from_millis(15));
         }

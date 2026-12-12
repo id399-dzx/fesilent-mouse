@@ -130,3 +130,161 @@ async fn datagram_鼠标移动round_trip() {
     }
     assert_eq!(received, Some(msg), "datagram 鼠标移动 round-trip 失配");
 }
+
+#[tokio::test]
+async fn 输入流可设发送优先级且消息照常送达() {
+    let (client_conn, server_conn, _, _) = connect_pair().await;
+    let mut send = client_conn.open_msg_stream().await.unwrap();
+    send.set_priority(1_000).unwrap();
+    let message = Msg::MouseMove(MouseMove {
+        seq: 1,
+        x: 10.0,
+        y: 20.0,
+    });
+    send.send(&message).await.unwrap();
+    let mut recv = server_conn.accept_msg_stream().await.unwrap();
+    assert_eq!(recv.recv().await.unwrap(), Some(message));
+}
+
+async fn pair_with(server: Endpoint, client: Endpoint) -> (ms_net::Conn, ms_net::Conn) {
+    let server_addr = server.local_addr().unwrap();
+    let accept = tokio::spawn(async move {
+        let conn = server.accept().await.unwrap().unwrap();
+        std::mem::forget(server);
+        conn
+    });
+    let client_conn = client.connect(server_addr).await.unwrap();
+    std::mem::forget(client);
+    (client_conn, accept.await.unwrap())
+}
+
+#[tokio::test]
+async fn 新版两端协商移动数据报_数据报可达() {
+    let server = Endpoint::new(loopback(), &Identity::generate().unwrap()).unwrap();
+    let client = Endpoint::new(loopback(), &Identity::generate().unwrap()).unwrap();
+    let (client_conn, server_conn) = pair_with(server, client).await;
+    assert!(client_conn.motion_datagrams() && server_conn.motion_datagrams());
+    let message = Msg::MouseMove(MouseMove {
+        seq: 7,
+        x: 1.0,
+        y: 2.0,
+    });
+    client_conn.send_datagram(&message).unwrap();
+    let received = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        server_conn.recv_datagram(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(received, message);
+}
+
+#[tokio::test]
+async fn 任一端为旧版时回落可靠流且仍能连接() {
+    // 旧版服务端 + 新版客户端
+    let server = Endpoint::new_legacy_v1(loopback(), &Identity::generate().unwrap()).unwrap();
+    let client = Endpoint::new(loopback(), &Identity::generate().unwrap()).unwrap();
+    let (client_conn, server_conn) = pair_with(server, client).await;
+    assert!(!client_conn.motion_datagrams() && !server_conn.motion_datagrams());
+    // 新版服务端 + 旧版客户端
+    let server = Endpoint::new(loopback(), &Identity::generate().unwrap()).unwrap();
+    let client = Endpoint::new_legacy_v1(loopback(), &Identity::generate().unwrap()).unwrap();
+    let (client_conn, server_conn) = pair_with(server, client).await;
+    assert!(!client_conn.motion_datagrams() && !server_conn.motion_datagrams());
+}
+
+#[tokio::test]
+async fn 协商到两端共同最高版本() {
+    // 新版 ↔ 新版：v3，可发机型与移动数据报
+    let server = Endpoint::new(loopback(), &Identity::generate().unwrap()).unwrap();
+    let client = Endpoint::new(loopback(), &Identity::generate().unwrap()).unwrap();
+    let (client_conn, server_conn) = pair_with(server, client).await;
+    assert_eq!(client_conn.protocol_version(), 10);
+    assert_eq!(server_conn.protocol_version(), 10);
+    assert!(client_conn.move_stamps() && server_conn.move_stamps());
+    assert!(client_conn.platform_info() && server_conn.platform_info());
+    assert!(client_conn.drag_feedback() && server_conn.drag_feedback());
+    assert!(client_conn.drag_drop() && server_conn.drag_drop());
+    assert!(client_conn.drag_hold() && server_conn.drag_hold());
+    assert!(client_conn.device_info() && client_conn.motion_datagrams() && client_conn.name_sync());
+    assert!(client_conn.file_link() && server_conn.file_link());
+    assert!(!client_conn.is_file_link() && !server_conn.is_file_link());
+    // v9 版本 ↔ 新版：v9，其余能力不变、移动不带时间戳（两种角色都验）
+    for old_is_server in [true, false] {
+        let old = Endpoint::new_legacy_v9(loopback(), &Identity::generate().unwrap()).unwrap();
+        let new = Endpoint::new(loopback(), &Identity::generate().unwrap()).unwrap();
+        let (client_conn, server_conn) = if old_is_server {
+            pair_with(old, new).await
+        } else {
+            pair_with(new, old).await
+        };
+        for conn in [&client_conn, &server_conn] {
+            assert_eq!(conn.protocol_version(), 9);
+            assert!(!conn.move_stamps());
+            assert!(conn.platform_info() && conn.drag_feedback() && conn.file_link());
+            assert!(conn.motion_datagrams());
+        }
+    }
+    // v4 版本 ↔ 新版：v4，名称同步可用、文件不走专用连接
+    let v4 = Endpoint::new_legacy_v4(loopback(), &Identity::generate().unwrap()).unwrap();
+    let v5 = Endpoint::new(loopback(), &Identity::generate().unwrap()).unwrap();
+    let (client_conn, server_conn) = pair_with(v4, v5).await;
+    for conn in [&client_conn, &server_conn] {
+        assert_eq!(conn.protocol_version(), 4);
+        assert!(conn.name_sync() && !conn.file_link() && !conn.drag_drop());
+    }
+    // v3 版本 ↔ 新版：v3，有机型、无名称同步
+    let v3 = Endpoint::new_legacy_v3(loopback(), &Identity::generate().unwrap()).unwrap();
+    let v4 = Endpoint::new(loopback(), &Identity::generate().unwrap()).unwrap();
+    let (client_conn, server_conn) = pair_with(v3, v4).await;
+    for conn in [&client_conn, &server_conn] {
+        assert_eq!(conn.protocol_version(), 3);
+        assert!(conn.device_info() && !conn.name_sync());
+    }
+    // v2 版本 ↔ 新版：v2，保留数据报、不发机型
+    for v2_is_server in [true, false] {
+        let v2 = Endpoint::new_legacy_v2(loopback(), &Identity::generate().unwrap()).unwrap();
+        let v3 = Endpoint::new(loopback(), &Identity::generate().unwrap()).unwrap();
+        let (client_conn, server_conn) = if v2_is_server {
+            pair_with(v2, v3).await
+        } else {
+            pair_with(v3, v2).await
+        };
+        for conn in [&client_conn, &server_conn] {
+            assert_eq!(conn.protocol_version(), 2);
+            assert!(!conn.device_info() && conn.motion_datagrams());
+        }
+    }
+}
+
+#[tokio::test]
+async fn 文件专用连接只连到v5端点且对端身份一致() {
+    use ms_net::FilesEndpoint;
+    let server_id = Identity::generate().unwrap();
+    let client_id = Identity::generate().unwrap();
+    let server = Endpoint::new(loopback(), &server_id).unwrap();
+    let addr = server.local_addr().unwrap();
+    let files = FilesEndpoint::new(loopback(), &client_id).unwrap();
+    let accept = tokio::spawn(async move { server.accept().await.unwrap().unwrap() });
+    let link = files.connect(addr).await.unwrap();
+    let accepted = accept.await.unwrap();
+    assert!(link.is_file_link() && accepted.is_file_link());
+    assert_eq!(link.peer_fingerprint(), Some(server_id.fingerprint()));
+    assert_eq!(accepted.peer_fingerprint(), Some(client_id.fingerprint()));
+    // 文件连接上照常收发帧消息
+    let mut tx = link.open_msg_stream().await.unwrap();
+    tx.send(&Msg::from(Ping { seq: 7, t0: 1 })).await.unwrap();
+    let mut rx = accepted.accept_msg_stream().await.unwrap();
+    assert!(matches!(rx.recv().await.unwrap(), Some(Msg::Ping(p)) if p.seq == 7));
+
+    // v4 端点不接受文件连接（ALPN 无交集，握手失败），调用方回退主连接。
+    let old = Endpoint::new_legacy_v4(loopback(), &Identity::generate().unwrap()).unwrap();
+    let old_addr = old.local_addr().unwrap();
+    let _old_accept = tokio::spawn(async move { old.accept().await });
+    let files = FilesEndpoint::new(loopback(), &client_id).unwrap();
+    let refused = tokio::time::timeout(std::time::Duration::from_secs(5), files.connect(old_addr))
+        .await
+        .expect("握手应及时失败");
+    assert!(refused.is_err());
+}

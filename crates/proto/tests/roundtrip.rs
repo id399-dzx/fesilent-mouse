@@ -73,6 +73,29 @@ fn 全消息样本_roundtrip_且编号锁定() {
         (ReleaseAll {}.into(), 0x0A),
         (Suspend {}.into(), 0x0B),
         (
+            DeviceInfo {
+                form: 1,
+                model: "MacBook Pro".into(),
+            }
+            .into(),
+            0x0C,
+        ),
+        (
+            DeviceName {
+                name: "书房 Mac".into(),
+                yours: true,
+            }
+            .into(),
+            0x0D,
+        ),
+        (
+            DragDrop {
+                files: vec![Uuid::new_v4(), Uuid::new_v4()],
+            }
+            .into(),
+            0x0E,
+        ),
+        (
             KeyEvent {
                 hid: 0x04,
                 down: true,
@@ -138,8 +161,38 @@ fn 全消息样本_roundtrip_且编号锁定() {
         ),
         (FileDone { id: Uuid::new_v4() }.into(), 0x33),
         (FileCancel { id: Uuid::new_v4() }.into(), 0x34),
+        (
+            DragHold {
+                files: vec![Uuid::new_v4()],
+            }
+            .into(),
+            0x35,
+        ),
+        (
+            DragPull {
+                files: vec![Uuid::new_v4()],
+            }
+            .into(),
+            0x36,
+        ),
+        (DragCarry { files: 3 }.into(), 0x37),
+        (PlatformInfo { os: OS_MACOS }.into(), 0x0F),
+        (
+            MouseMoveStamped {
+                seq: 7,
+                x: 1.5,
+                y: -2.0,
+                sent_us: u32::MAX,
+            }
+            .into(),
+            0x19,
+        ),
     ];
-    assert_eq!(samples.len(), 21, "SPEC §3 共 21 种消息，缺一不可");
+    assert_eq!(
+        samples.len(),
+        29,
+        "SPEC §3 共 29 种消息（含 v3 DeviceInfo、v4 DeviceName、v6 DragDrop、v7 DragHold/DragPull、v8 DragCarry、v9 PlatformInfo、v10 MouseMoveStamped），缺一不可"
+    );
     for (msg, expect_code) in samples {
         assert_eq!(msg.msg_type(), expect_code, "{msg:?} 编号与 SPEC §3 不符");
         assert_eq!(roundtrip(msg.clone()), msg);

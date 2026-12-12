@@ -5,6 +5,7 @@
 //! 左上原点、y 向下、f64 物理像素；键码统一 USB HID Usage ID（page 0x07）。
 
 pub mod scroll;
+pub mod smooth_scroll;
 pub mod stub;
 pub mod synthetic;
 
@@ -186,9 +187,20 @@ pub trait InputInject: Send {
     }
     fn mouse_button(&mut self, btn: Button, down: bool) -> Result<()>;
     fn scroll(&mut self, dx: f64, dy: f64, precise: bool) -> Result<()>;
+    /// 普通滚轮是否平滑滚动（只影响非精密滚动的到达方式，不改变总量）。默认不支持。
+    fn set_smooth_scroll(&mut self, _enabled: bool) {}
+    /// 单按 Shift（中间不按别的键、不点鼠标）是否切换本机中英输入法。用于 Windows 键盘控制 Mac，
+    /// 对齐 Windows 微软拼音的习惯；只有需要的平台实现，默认无操作。
+    fn set_shift_toggles_input_source(&mut self, _enabled: bool) {}
     /// 释放所有按下状态。断连/切换/权限回退的安全事务成员（FR-305），
     /// 实现必须幂等且尽力而为（单键失败不中断其余释放）。
     fn release_all(&mut self) -> Result<()>;
+
+    /// 不再跟踪某个已注入按下的按钮（之后 `release_all` 不会抬起它）：由别处负责抬起，
+    /// 例如跨屏拖放交给拖放桥收尾。默认无操作。
+    fn forget_button(&mut self, btn: Button) {
+        let _ = btn;
+    }
 }
 
 /// 系统剪贴板访问。
@@ -216,6 +228,74 @@ pub trait ClipboardAccess: Send {
     }
 }
 
+/// 拖放落点的类型。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DropKind {
+    /// 松手在文件管理器窗口的空白处：落到窗口当前目录，落地后在窗口里选中。
+    FolderWindow,
+    /// 松手在窗口里的某个子文件夹图标上：落进该子文件夹。
+    Subfolder,
+    /// 松手在桌面：落到桌面，并摆到松手处。
+    Desktop,
+}
+
+/// 跨屏拖放的落点（T-508）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct DropTarget {
+    pub folder: PathBuf,
+    pub kind: DropKind,
+    /// 松手时的光标位置（平台全局坐标：macOS 逻辑点，Windows 物理像素）。
+    pub point: (f64, f64),
+    /// 平台私有：文件管理器顶层窗口句柄（Windows HWND），落地后选中文件用。
+    pub window: isize,
+}
+
+/// 跨屏拖放桥（T-508）。源端：识别「正拖着文件」并取消本机拖放会话；目标端：
+/// 求松手处光标下的文件夹。默认实现表示平台不支持，上层退回粘贴式传输。
+pub trait DragBridge: Send {
+    /// 系统拖放板的变更序号（macOS 拖放用的 NSPasteboard「Apple CFPasteboard drag」）。
+    /// 按下左键时记一次、穿越屏幕边缘时再读一次：变化说明按下之后开始了一次新的拖放。
+    fn drag_change_count(&mut self) -> Option<u64> {
+        None
+    }
+
+    /// 左键按下（本机物理或对端注入）时 `true`、抬起或穿越后 `false`：没有全局拖放板的
+    /// 平台（Windows）据此准备边缘接收条。默认无操作。
+    fn set_armed(&mut self, armed: bool) {
+        let _ = armed;
+    }
+
+    /// 当前拖放板上的文件（真实绝对路径）；没有文件返回空。
+    fn dragged_files(&mut self) -> Vec<PathBuf> {
+        Vec::new()
+    }
+
+    /// 结束本机仍在进行的拖放会话（拖动已带到对端）：避免源应用一直等松手，或在交还
+    /// 控制时把文件误放到本机。优先让拖放被本程序的接收窗口「接住」（源端不播放弹回
+    /// 动画），做不到再取消。返回 `true` 表示本桥会自己抬起被拖住的左键——对端注入的
+    /// 左键随后不应再由注入器抬起（否则文件会先落在本机屏幕边缘）。
+    fn cancel_local_drag(&mut self) -> bool {
+        false
+    }
+
+    /// 光标当前位置下的落点：文件管理器窗口的当前目录、其中的子文件夹，或桌面。解析不到
+    /// 返回 `None`（上层落到默认接收目录）。可能阻塞（COM / osascript），放到阻塞线程调用。
+    fn drop_target_at_cursor(&mut self) -> Option<DropTarget> {
+        None
+    }
+
+    /// 文件已落到 `target`：在文件管理器里选中它，桌面上摆到松手处（同一次拖放的第
+    /// `index` 个文件依次错开）。尽力而为、可能阻塞，放到阻塞线程调用。默认无操作。
+    fn after_drop(&mut self, file: &std::path::Path, target: &DropTarget, index: usize) {
+        let _ = (file, target, index);
+    }
+}
+
+/// 不支持拖放的平台。
+pub struct NoDrag;
+
+impl DragBridge for NoDrag {}
+
 /// 屏幕信息。
 pub trait ScreenInfo: Send {
     /// 多显示器并集的虚拟屏幕外边界（FR-204）。
@@ -223,6 +303,11 @@ pub trait ScreenInfo: Send {
     /// 键盘布局标识（如 "com.apple.keylayout.ABC" / KLID 字符串），
     /// 用于布局一致性检测（TECH-REVIEW B-3）。
     fn keyboard_layout(&mut self) -> Result<String>;
+    /// 本机坐标单位与逻辑像素之比：Windows 坐标为物理像素，等于 DPI/96；
+    /// macOS 坐标本身是逻辑点，为 1.0。用于两端光标速度一致的换算。
+    fn coordinate_scale(&mut self) -> f32 {
+        1.0
+    }
 }
 
 /// 开机自启。
@@ -247,6 +332,11 @@ pub trait Platform {
     fn screen_info(&self) -> Result<Box<dyn ScreenInfo>>;
     fn autostart(&self) -> Result<Box<dyn Autostart>>;
     fn secure_store(&self) -> Result<Box<dyn SecureStore>>;
+
+    /// 跨屏拖放桥（T-508）；默认不支持。
+    fn drag(&self) -> Box<dyn DragBridge> {
+        Box::new(NoDrag)
+    }
 
     /// 输入捕获/注入所需的系统授权是否已就绪（macOS「辅助功能」；Windows 普通进程无需
     /// 特殊授权，默认 `true`）。供首次使用引导页检测（FR-803）。

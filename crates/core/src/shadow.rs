@@ -34,6 +34,15 @@ impl ShadowCursor {
         }
     }
 
+    /// 进入 REMOTE 时重置到入口坐标，但序号从 `seq` 继续递增。数据报模式下用它让
+    /// 迟到的上一轮移动帧在对端序号门处被丢弃（对端不再随 EnterScreen 清空序号门）。
+    pub fn reset_continuing(entry: Point, peer_rect: Rect, seq: u32) -> Self {
+        Self {
+            seq,
+            ..Self::reset(entry, peer_rect)
+        }
+    }
+
     /// 累积一次相对位移，clamp 到被控端虚拟屏，自增序号，返回要发送的帧。
     pub fn apply_delta(&mut self, dx: f64, dy: f64) -> MoveFrame {
         self.pos = clamp_to_rect(

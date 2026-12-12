@@ -4,10 +4,12 @@
 //! 鼠标移动：grab 期间把光标重置到屏幕中心，用与中心的偏移作相对位移（FPS 式相对
 //! 捕获），非 grab 期间用与上次位置的差。
 //!
-//! 注：钩子被系统静默摘除时的 Raw Input 参照源看门狗（TECH-REVIEW A-3）作为后续硬化，
-//! 当前实现先保证基础捕获可用。
+//! 键盘钩子看门狗（TECH-REVIEW A-3）：回调一旦超时（Win10 1709+ 固定 1 秒），系统会
+//! 静默摘除低级钩子且不通知——表现为鼠标照常、键盘却不再转发到对端。捕获线程另用
+//! Raw Input（`RIDEV_INPUTSINK`，系统不会摘除）作参照：每个物理按下与钩子看到的物理
+//! 按下对账，钩子连续漏掉 [`KBD_MISS_LIMIT`] 个即判定被摘，立即卸载并重装。
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread::JoinHandle;
@@ -15,13 +17,18 @@ use std::thread::JoinHandle;
 use ms_platform::synthetic::is_own_event;
 use ms_platform::{EventSink, InputCapture, InputEvent, PlatformError, Result};
 
-use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::{
+    GetRawInputData, HRAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RAWKEYBOARD, RID_INPUT,
+    RIDEV_INPUTSINK, RIM_TYPEKEYBOARD, RegisterRawInputDevices,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics, KBDLLHOOKSTRUCT,
-    MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, SM_CXSCREEN, SM_CYSCREEN,
+    CallNextHookEx, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetCursorPos, GetMessageW,
+    GetSystemMetrics, HHOOK, HWND_MESSAGE, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG, MSLLHOOKSTRUCT,
+    PM_NOREMOVE, PeekMessageW, PostThreadMessageW, RegisterClassExW, SM_CXSCREEN, SM_CYSCREEN,
     SetCursorPos, SetWindowsHookExW, ShowCursor, TranslateMessage, UnhookWindowsHookEx,
-    WH_KEYBOARD_LL, WH_MOUSE_LL, WM_QUIT,
+    WH_KEYBOARD_LL, WH_MOUSE_LL, WINDOW_EX_STYLE, WINDOW_STYLE, WM_INPUT, WM_QUIT, WNDCLASSEXW,
 };
 
 use crate::event_decode::{key_down, mouse_button, wheel, wm};
@@ -29,9 +36,146 @@ use crate::keymap::{scancode_to_hid, vk_modifier_to_hid};
 
 const LLKHF_EXTENDED: u32 = 0x01;
 const HC_ACTION: i32 = 0;
+/// 钩子连续漏掉这么多个物理按下即判定已被系统摘除。
+const KBD_MISS_LIMIT: u64 = 2;
+/// RAWKEYBOARD.Flags 的抬起位。
+const RI_KEY_BREAK: u16 = 1;
 
 thread_local! {
     static CTX: RefCell<Option<HookCtx>> = const { RefCell::new(None) };
+    /// 当前键盘钩子与模块句柄（看门狗重装用；HHOOK 原始值）。
+    static KBD_HOOK: Cell<(isize, isize)> = const { Cell::new((0, 0)) };
+    /// 钩子看到的物理按下数 / Raw Input 看到的物理按下数。
+    static HOOK_DOWNS: Cell<u64> = const { Cell::new(0) };
+    static RAW_DOWNS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Raw Input 对账：钩子落后超过上限就重装键盘钩子。纯函数，便于单测。
+fn hook_lost(raw_downs: u64, hook_downs: u64) -> bool {
+    raw_downs.saturating_sub(hook_downs) >= KBD_MISS_LIMIT
+}
+
+/// 重装键盘钩子（在捕获线程上调用）。
+fn reinstall_keyboard_hook() {
+    let (old, hmod) = KBD_HOOK.get();
+    // SAFETY: 句柄均为本线程先前安装/取得；旧钩子可能已被系统摘除，卸载失败无妨。
+    unsafe {
+        if old != 0 {
+            let _ = UnhookWindowsHookEx(HHOOK(old as *mut _));
+        }
+        match SetWindowsHookExW(
+            WH_KEYBOARD_LL,
+            Some(keyboard_proc),
+            Some(HINSTANCE(hmod as *mut _)),
+            0,
+        ) {
+            Ok(hook) => {
+                KBD_HOOK.set((hook.0 as isize, hmod));
+                tracing::warn!(target: "mouseshare::win", "键盘钩子已被系统摘除（回调超时），已重新安装");
+            }
+            Err(error) => {
+                tracing::error!(target: "mouseshare::win", %error, "键盘钩子重装失败");
+            }
+        }
+    }
+    HOOK_DOWNS.set(RAW_DOWNS.get());
+}
+
+/// 看门狗窗口：只处理 WM_INPUT（物理键盘按下计数并对账）。
+unsafe extern "system" fn watch_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_INPUT {
+        let mut buf = [0u64; 8];
+        let mut size = std::mem::size_of_val(&buf) as u32;
+        let header = std::mem::size_of::<RAWINPUTHEADER>() as u32;
+        // SAFETY: lparam 为本消息携带的 HRAWINPUT；buf 足够容纳键盘 RAWINPUT（头 + RAWKEYBOARD）。
+        let read = unsafe {
+            GetRawInputData(
+                HRAWINPUT(lparam.0 as *mut _),
+                RID_INPUT,
+                Some(buf.as_mut_ptr().cast()),
+                &mut size,
+                header,
+            )
+        };
+        if read != u32::MAX && read as usize >= header as usize + std::mem::size_of::<RAWKEYBOARD>()
+        {
+            // SAFETY: 读到的数据以 RAWINPUTHEADER 开头，键盘数据紧随其后（已校验长度）。
+            let (head, kb) = unsafe {
+                let base = buf.as_ptr().cast::<u8>();
+                (
+                    std::ptr::read_unaligned(base.cast::<RAWINPUTHEADER>()),
+                    std::ptr::read_unaligned(base.add(header as usize).cast::<RAWKEYBOARD>()),
+                )
+            };
+            // 只数真实设备的按下（注入事件的 hDevice 为空）。
+            let physical_down = head.dwType == RIM_TYPEKEYBOARD.0
+                && !head.hDevice.is_invalid()
+                && kb.Flags & RI_KEY_BREAK == 0;
+            if physical_down {
+                RAW_DOWNS.set(RAW_DOWNS.get() + 1);
+                // 钩子在系统投递 Raw Input 之前回调：此刻钩子应已数到这一下。
+                if hook_lost(RAW_DOWNS.get(), HOOK_DOWNS.get()) {
+                    reinstall_keyboard_hook();
+                } else if HOOK_DOWNS.get() > RAW_DOWNS.get() {
+                    HOOK_DOWNS.set(RAW_DOWNS.get());
+                }
+            }
+        }
+    }
+    // SAFETY: 其余消息交给系统默认处理（WM_INPUT 也须交给 DefWindowProc 做清理）。
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+/// 在捕获线程上建只收消息的窗口并注册键盘 Raw Input（后台也收）。失败只告警。
+///
+/// # Safety
+/// 只在捕获线程上调用。
+unsafe fn start_keyboard_watchdog(hmod: HINSTANCE) {
+    // SAFETY: 见函数约定；类名/窗口过程为 'static，窗口为消息专用。
+    unsafe {
+        let class = windows::core::w!("FesilentKbdWatch");
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(watch_proc),
+            hInstance: hmod,
+            lpszClassName: class,
+            ..Default::default()
+        };
+        RegisterClassExW(&wc);
+        let Ok(hwnd) = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            class,
+            windows::core::PCWSTR::null(),
+            WINDOW_STYLE(0),
+            0,
+            0,
+            0,
+            0,
+            Some(HWND_MESSAGE),
+            None,
+            Some(hmod),
+            None,
+        ) else {
+            tracing::warn!(target: "mouseshare::win", "键盘钩子看门狗窗口创建失败");
+            return;
+        };
+        let device = RAWINPUTDEVICE {
+            usUsagePage: 0x01,
+            usUsage: 0x06,
+            dwFlags: RIDEV_INPUTSINK,
+            hwndTarget: hwnd,
+        };
+        if let Err(error) =
+            RegisterRawInputDevices(&[device], std::mem::size_of::<RAWINPUTDEVICE>() as u32)
+        {
+            tracing::warn!(target: "mouseshare::win", %error, "键盘 Raw Input 注册失败，钩子看门狗不可用");
+        }
+    }
 }
 
 struct HookCtx {
@@ -61,6 +205,10 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
         }
         let message = wparam.0 as u32;
         let extended = (kb.flags.0 & LLKHF_EXTENDED) != 0;
+        // 看门狗对账：只数真实键盘的按下（其它软件注入的不计）。
+        if key_down(message) == Some(true) && kb.flags.0 & LLKHF_INJECTED.0 == 0 {
+            HOOK_DOWNS.set(HOOK_DOWNS.get() + 1);
+        }
         // 修饰键优先用 vkCode（左右区分可靠），其余键用 scanCode+extended
         if let Some(down) = key_down(message)
             && let Some(hid) = vk_modifier_to_hid(kb.vkCode)
@@ -100,6 +248,12 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
             let grabbed = ctx.grabbed();
             if message == wm::MOUSEMOVE {
                 let (x, y) = (ms.pt.x, ms.pt.y);
+                if grabbed && crate::drag_source::holding_cursor() {
+                    // 正在把跨屏拖放「放」到边缘接收条上（光标被临时移到接收条）：
+                    // 吞掉移动、不拉回中心也不计位移，结束后重新建立基准。
+                    ctx.last_mouse = None;
+                    return true;
+                }
                 if grabbed {
                     // REMOTE：FPS 式相对捕获——用「与上一帧基准的差值」算位移，再把
                     // 光标拉回中心并以**真实落点**为下一帧基准。关键：不能假设
@@ -258,6 +412,21 @@ impl InputCapture for WinCapture {
                     }
                 };
 
+                // 钩子回调超时（1 秒）会被系统摘除：捕获线程只做极轻的转发，提到最高优先级，
+                // 避免系统繁忙或后台降频时被饿到超时。
+                // SAFETY: 设置当前线程优先级，伪句柄始终有效。
+                unsafe {
+                    use windows::Win32::System::Threading::{
+                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL,
+                    };
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+                }
+                KBD_HOOK.set((kbd.0 as isize, hmod.0 as isize));
+                HOOK_DOWNS.set(0);
+                RAW_DOWNS.set(0);
+                // SAFETY: 在本捕获线程上建看门狗窗口；hmod 为本模块句柄。
+                unsafe { start_keyboard_watchdog(hmod) };
+
                 // PostThreadMessage 仅能向已有消息队列的线程投递。先强制建队列，
                 // 再发布就绪，避免 start 后立即 stop 丢失 WM_QUIT 并永久 join。
                 let mut msg = MSG::default();
@@ -278,11 +447,13 @@ impl InputCapture for WinCapture {
                     }
                 }
 
-                // SAFETY: 卸载钩子
+                // SAFETY: 卸载钩子（键盘钩子可能已被看门狗重装，取当前句柄）。
                 unsafe {
-                    let _ = UnhookWindowsHookEx(kbd);
+                    let (current, _) = KBD_HOOK.get();
+                    let _ = UnhookWindowsHookEx(HHOOK(current as *mut _));
                     let _ = UnhookWindowsHookEx(mouse);
                 }
+                KBD_HOOK.set((0, 0));
                 CTX.with_borrow_mut(|c| *c = None);
                 tid_slot.store(0, Ordering::Release);
                 tracing::info!(target: "mouseshare::win", "捕获线程退出");
@@ -363,4 +534,17 @@ impl Drop for WinCapture {
 fn current_thread_id() -> u32 {
     // SAFETY: 无副作用查询当前线程 ID
     unsafe { windows::Win32::System::Threading::GetCurrentThreadId() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::hook_lost;
+
+    #[test]
+    fn 钩子连续漏掉两个物理按下才判定被摘() {
+        assert!(!hook_lost(1, 0));
+        assert!(hook_lost(2, 0));
+        assert!(!hook_lost(5, 4));
+        assert!(!hook_lost(3, 5));
+    }
 }

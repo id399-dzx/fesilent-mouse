@@ -57,6 +57,48 @@ pub struct ConnStatus {
     locked: AtomicBool,
     lock_request: AtomicU8,
     add_device: AtomicBool,
+    /// 最近一次会话两端的屏幕尺寸（逻辑像素 宽, 高），供界面按真实比例画屏幕。
+    screens: Mutex<Option<ScreenPair>>,
+    /// 对端（证书指纹）通过 DeviceInfo 报告的机型；旧版本对端不发送。
+    peer_model: Mutex<Option<([u8; 32], crate::device_model::DeviceModel)>>,
+    /// 局域网内正在广播的其他设备（按发现 ID）。
+    nearby: Mutex<std::collections::BTreeMap<String, ms_net::PeerInfo>>,
+    /// 用户在「附近的设备」里点了配对的目标；添加模式下只连它。
+    pair_target: Mutex<Option<String>>,
+    /// 光标穿过屏幕边界（入屏/交还）时的回调，界面据此播放穿越提示。
+    crossing_listener: Mutex<Option<CrossingListener>>,
+    drag_badge_listener: Mutex<Option<DragBadgeListener>>,
+    /// 当前会话对端的操作系统（ms_proto::OS_*；未知/旧版对端为 None）。
+    peer_os: Mutex<Option<u8>>,
+    /// 名称同步：界面 → 守护（待发给对端）。
+    name_outbox: Mutex<Vec<ms_proto::DeviceName>>,
+    /// 名称同步：守护 → 界面（对端报来的自己的名字）。
+    peer_reported_name: Mutex<Option<([u8; 32], String)>>,
+    /// 名称同步：守护 → 界面（对端给本机起的新名字）。
+    local_rename_request: Mutex<Option<String>>,
+}
+
+/// 穿越回调：参数为本机落点（平台全局坐标：macOS 点、Windows 物理像素）。
+pub type CrossingListener = Box<dyn Fn(f64, f64) + Send + Sync>;
+/// 跨屏拖放图标状态（T-508）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DragBadgeState {
+    /// 收起（拖回源端、放弃）。
+    Hidden,
+    /// 带着这么多文件，图标跟随光标。
+    Carry(u32),
+    /// 已在本机松手：图标停在落点，传输中显示进度，完成后收缩消失。
+    Landing,
+}
+
+/// 跨屏拖放图标回调（守护线程 → UI 事件循环）。
+pub type DragBadgeListener = Box<dyn Fn(DragBadgeState) + Send + Sync>;
+
+/// 本机与对端屏幕尺寸。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScreenPair {
+    pub local: (f32, f32),
+    pub peer: (f32, f32),
 }
 
 impl ConnStatus {
@@ -77,10 +119,43 @@ impl ConnStatus {
             locked: AtomicBool::new(false),
             lock_request: AtomicU8::new(0),
             add_device: AtomicBool::new(false),
+            screens: Mutex::new(None),
+            peer_model: Mutex::new(None),
+            nearby: Mutex::new(std::collections::BTreeMap::new()),
+            pair_target: Mutex::new(None),
+            crossing_listener: Mutex::new(None),
+            drag_badge_listener: Mutex::new(None),
+            peer_os: Mutex::new(None),
+            name_outbox: Mutex::new(Vec::new()),
+            peer_reported_name: Mutex::new(None),
+            local_rename_request: Mutex::new(None),
         }
     }
 
     /// 标记连接状态。断开时 RTT 复位为未知。
+    /// 握手交换屏幕尺寸后记录；断开后保留，界面继续按最近一次真实比例显示。
+    pub fn set_screens(&self, pair: ScreenPair) {
+        *self.screens.lock().unwrap_or_else(|e| e.into_inner()) = Some(pair);
+    }
+
+    pub fn set_peer_model(&self, fingerprint: [u8; 32], model: crate::device_model::DeviceModel) {
+        *self.peer_model.lock().unwrap_or_else(|e| e.into_inner()) = Some((fingerprint, model));
+    }
+
+    /// 指定对端最近一次报告的机型；断开后保留，供界面继续显示。
+    pub fn peer_model(&self, fingerprint: [u8; 32]) -> Option<crate::device_model::DeviceModel> {
+        self.peer_model
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .filter(|(fp, _)| *fp == fingerprint)
+            .map(|(_, model)| model.clone())
+    }
+
+    pub fn screens(&self) -> Option<ScreenPair> {
+        *self.screens.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub fn set_connected(&self, on: bool) {
         if on {
             *self.retry_at.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -197,6 +272,144 @@ impl ConnStatus {
     }
     pub fn allow_add_device(&self, allowed: bool) {
         self.add_device.store(allowed, Ordering::Release);
+        if !allowed {
+            self.set_pair_target(None);
+        }
+    }
+
+    pub fn queue_name(&self, message: ms_proto::DeviceName) {
+        let mut outbox = self.name_outbox.lock().unwrap_or_else(|e| e.into_inner());
+        // 同类消息只留最新一条。
+        outbox.retain(|m| m.yours != message.yours);
+        outbox.push(message);
+    }
+
+    pub fn take_name_outbox(&self) -> Vec<ms_proto::DeviceName> {
+        std::mem::take(&mut *self.name_outbox.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    pub fn report_peer_name(&self, fingerprint: [u8; 32], name: String) {
+        *self
+            .peer_reported_name
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some((fingerprint, name));
+    }
+
+    pub fn take_peer_reported_name(&self) -> Option<([u8; 32], String)> {
+        self.peer_reported_name
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
+
+    pub fn request_local_rename(&self, name: String) {
+        *self
+            .local_rename_request
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(name);
+    }
+
+    pub fn take_local_rename(&self) -> Option<String> {
+        self.local_rename_request
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
+
+    pub fn set_crossing_listener(&self, listener: Option<CrossingListener>) {
+        *self
+            .crossing_listener
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = listener;
+    }
+
+    /// 仅在穿越时调用（每次跨屏一次），不在移动热路径上。
+    pub fn notify_crossing(&self, x: f64, y: f64) {
+        if let Some(listener) = self
+            .crossing_listener
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            listener(x, y);
+        }
+    }
+
+    pub fn set_peer_os(&self, os: Option<u8>) {
+        *self.peer_os.lock().unwrap_or_else(|e| e.into_inner()) = os;
+    }
+
+    /// 当前会话对端的操作系统（ms_proto::OS_*）。
+    pub fn peer_os(&self) -> Option<u8> {
+        *self.peer_os.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn set_drag_badge_listener(&self, listener: Option<DragBadgeListener>) {
+        *self
+            .drag_badge_listener
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = listener;
+    }
+
+    /// 跨屏拖放图标状态变化（T-508）。
+    pub fn notify_drag_badge(&self, state: DragBadgeState) {
+        if let Some(listener) = self
+            .drag_badge_listener
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            listener(state);
+        }
+    }
+
+    pub fn set_pair_target(&self, device_id: Option<String>) {
+        *self.pair_target.lock().unwrap_or_else(|e| e.into_inner()) = device_id;
+    }
+
+    pub fn pair_target(&self) -> Option<String> {
+        self.pair_target
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn upsert_nearby(&self, peer: ms_net::PeerInfo) {
+        self.nearby
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(peer.device_id.clone(), peer);
+    }
+
+    pub fn remove_nearby(&self, device_id: &str) {
+        self.nearby
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(device_id);
+    }
+
+    pub fn clear_nearby(&self) {
+        self.nearby
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    /// 附近设备快照，按名称排序（同名按 ID），界面与连接循环顺序一致。
+    pub fn nearby(&self) -> Vec<ms_net::PeerInfo> {
+        let mut list: Vec<_> = self
+            .nearby
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        list.sort_by(|a, b| {
+            a.name
+                .cmp(&b.name)
+                .then_with(|| a.device_id.cmp(&b.device_id))
+        });
+        list
     }
     pub(crate) fn adding_device(&self) -> bool {
         self.add_device.load(Ordering::Acquire)

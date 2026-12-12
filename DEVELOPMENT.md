@@ -223,7 +223,7 @@ pub enum Msg {
     Hello { proto_ver: u16, device_id: Uuid, name: String, app_ver: String },
     PairRequest { cert_fingerprint: [u8; 32] },
     PairConfirm { sas_verified: bool },          // 配对码人工确认结果
-    ScreenInfo { virtual_rect: Rect, scale: f32 },// 虚拟屏幕尺寸，布局计算用
+    ScreenInfo { virtual_rect: Rect, scale: f32 },// 虚拟屏幕尺寸，布局计算用；scale=坐标单位/逻辑像素（Windows=DPI/96，Mac=1；旧版恒1.0），用于跨屏位移换算
     LayoutUpdate { layout: Layout },              // 任一端修改布局即广播
     EnterScreen { entry_edge: Edge, ratio: f32 }, // 控制权移交：从哪条边、比例位置进入
     LeaveScreen,                                  // 控制权归还

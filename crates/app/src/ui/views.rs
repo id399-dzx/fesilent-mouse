@@ -47,7 +47,9 @@ impl Section {
     }
 }
 
-pub(super) fn install_theme(ctx: &egui::Context) {
+pub(super) fn install_theme(ctx: &egui::Context, native_material: bool) {
+    crate::device_model::spawn_detect_local();
+    theme::set_native_material(native_material);
     theme::install(ctx);
 }
 
@@ -58,6 +60,30 @@ fn draw_segmented_pill(
     pill: &mut motion::SlidingPill,
     labels: &[&str],
     selected: Option<usize>,
+    min_size: Vec2,
+    now: f64,
+    reduced_motion: bool,
+) -> Option<usize> {
+    draw_segmented_pill_with(
+        ui,
+        pill,
+        labels,
+        selected,
+        &[],
+        min_size,
+        now,
+        reduced_motion,
+    )
+}
+
+/// `marked` 中为 true 的选项文字淡化（如已被其他设备占用），仍可点击，由调用方决定含义。
+#[allow(clippy::too_many_arguments)]
+fn draw_segmented_pill_with(
+    ui: &mut egui::Ui,
+    pill: &mut motion::SlidingPill,
+    labels: &[&str],
+    selected: Option<usize>,
+    marked: &[bool],
     min_size: Vec2,
     now: f64,
     reduced_motion: bool,
@@ -77,7 +103,21 @@ fn draw_segmented_pill(
         .inner_margin(egui::Margin::same(3))
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
-            ui.horizontal(|ui| {
+            // 先量出总宽，再在固定尺寸里从左到右排：父布局为从右到左时，
+            // horizontal 会继承方向把选项倒序（曾显示成「下 右 上 左」）。
+            let measure_font = medium_font(13.5);
+            let measure_pad = Vec2::new(11.0, 5.0);
+            let mut total = Vec2::ZERO;
+            for label in labels {
+                let size = ui
+                    .painter()
+                    .layout_no_wrap((*label).to_owned(), measure_font.clone(), Color32::WHITE)
+                    .size();
+                total.x += (size.x + measure_pad.x * 2.0).max(min_size.x);
+                total.y = total.y.max((size.y + measure_pad.y * 2.0).max(min_size.y));
+            }
+            total.x += 2.0 * labels.len().saturating_sub(1) as f32;
+            ui.allocate_ui_with_layout(total, Layout::left_to_right(Align::Center), |ui| {
                 let container = ui.max_rect();
                 let hover_idx = ui.painter().add(egui::Shape::Noop);
                 let font = FontId::proportional(13.5);
@@ -140,8 +180,13 @@ fn draw_segmented_pill(
                 );
 
                 // 第 1 层：先绘制全部选项的轨道底层文字，供滑动中的清澈凸透镜实时采样放大与折射
-                for (_, label, rect, hovered) in &items {
+                for (idx, label, rect, hovered) in &items {
                     let base_col = if *hovered { INK } else { MUTED };
+                    let base_col = if marked.get(*idx).copied().unwrap_or(false) {
+                        base_col.gamma_multiply(0.45)
+                    } else {
+                        base_col
+                    };
                     ui.painter().text(
                         rect.center(),
                         egui::Align2::CENTER_CENTER,
@@ -206,39 +251,89 @@ fn draw_segmented_pill(
     clicked
 }
 
-fn brand(ui: &mut egui::Ui) {
+/// 内容列最大宽度：宽窗口下内容随窗口变宽，超过后两侧留白。
+const CONTENT_MAX: f32 = 1120.0;
+
+/// 页面左右边距：窄窗口收窄。
+fn page_margin(window_width: f32) -> f32 {
+    if window_width < 760.0 { 14.0 } else { 22.0 }
+}
+
+/// 顶栏/底栏与正文对齐用：（左侧缩进，内容宽）。与中央面板的边距和最大宽度一致。
+fn content_span(window_width: f32) -> (f32, f32) {
+    let margin = page_margin(window_width);
+    let inner = (window_width - margin * 2.0).max(0.0);
+    let span = inner.min(CONTENT_MAX);
+    (margin + (inner - span) * 0.5, span)
+}
+
+/// 品牌标志的 X/Z 组合笔画：以底板中心为原点、底板边长为 1 的凸四边形，
+/// 取自用户上传的图标原图（icons/source/fesilent-user-icon.png）逐行测量。
+const LOGO_STROKES: [[(f32, f32); 4]; 5] = [
+    [
+        (-0.3319, -0.3308),
+        (0.1803, -0.3308),
+        (0.1137, -0.2573),
+        (-0.2707, -0.2573),
+    ],
+    [
+        (0.2431, -0.3308),
+        (0.3526, -0.3308),
+        (-0.2408, 0.3308),
+        (-0.3526, 0.3308),
+    ],
+    [
+        (-0.2293, -0.2021),
+        (-0.1313, -0.2021),
+        (-0.0387, -0.0873),
+        (-0.0886, -0.0312),
+    ],
+    [
+        (0.0725, 0.0371),
+        (0.3204, 0.3308),
+        (0.2178, 0.3308),
+        (0.0209, 0.0926),
+    ],
+    [
+        (-0.1172, 0.2665),
+        (0.1123, 0.2665),
+        (0.1641, 0.3308),
+        (-0.1745, 0.3308),
+    ],
+];
+
+/// 在 `plate` 底板上画 X/Z 标志笔画。
+fn paint_logo_glyph(painter: &egui::Painter, plate: egui::Rect, color: Color32) {
+    let c = plate.center();
+    let side = plate.width().min(plate.height());
+    for stroke in &LOGO_STROKES {
+        let points = stroke
+            .iter()
+            .map(|&(x, y)| c + Vec2::new(x * side, y * side))
+            .collect();
+        painter.add(egui::Shape::convex_polygon(points, color, Stroke::NONE));
+    }
+}
+
+fn brand(ui: &mut egui::Ui, with_name: bool) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 9.0;
         let (rect, _) = ui.allocate_exact_size(Vec2::splat(26.0), egui::Sense::hover());
         let painter = ui.painter();
-        painter.rect_filled(rect, 7.5, PRIMARY);
-        let c = rect.center();
-        let pts = [
-            c + Vec2::new(0.0, -7.0),
-            c + Vec2::new(6.2, -3.5),
-            c + Vec2::new(6.2, 3.5),
-            c + Vec2::new(0.0, 7.0),
-            c + Vec2::new(-6.2, 3.5),
-            c + Vec2::new(-6.2, -3.5),
-        ];
-        for i in 0..6 {
-            painter.line_segment(
-                [pts[i], pts[(i + 1) % 6]],
-                Stroke::new(1.3_f32, Color32::WHITE),
-            );
+        painter.rect_filled(rect, 6.5, PRIMARY);
+        paint_logo_glyph(painter, rect, Color32::WHITE);
+        if with_name {
+            ui.label(medium_text("Fesilent Mouse", 15.0));
         }
-        for i in [1, 3, 5] {
-            painter.line_segment(
-                [c, pts[i]],
-                Stroke::new(1.2_f32, Color32::from_rgb(165, 180, 252)),
-            );
-        }
-        ui.label(medium_text("Fesilent Mouse", 15.0));
     });
 }
 
 impl App {
     pub(super) fn draw(&mut self, ctx: &egui::Context) {
+        // 预览素材采集模式下保持低频重绘，让采集请求能在下一帧被处理。
+        if self.ui_preview && std::env::var_os("FESILENT_UI_CAPTURE_DIR").is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(150));
+        }
         if self.quitting || self.pending_forget_device.is_some() || self.forget_all_pending {
             egui::CentralPanel::default().show(ctx, |ui| {
                 ui.spinner();
@@ -265,7 +360,18 @@ impl App {
         {
             let hex = ms_core::topology::DeviceId::from_fingerprint(fp).to_string();
             if cfg.devices.record(&hex).is_none() {
-                let name = format!("设备 {}", cfg.devices.records.len() + 1);
+                // 名称优先用对端广播的电脑名，其次是它报告的机型，最后才是编号。
+                let nearby_name = self
+                    .handle
+                    .status
+                    .nearby()
+                    .into_iter()
+                    .find(|peer| hex.starts_with(&peer.device_id))
+                    .map(|peer| peer.name)
+                    .filter(|name| !name.is_empty() && name != "Fesilent Mouse");
+                let name = nearby_name
+                    .or_else(|| self.handle.status.peer_model(fp).map(|model| model.name))
+                    .unwrap_or_else(|| format!("设备 {}", cfg.devices.records.len() + 1));
                 let legacy_side = match cfg.side.as_str() {
                     "left" => ms_proto::Edge::Left,
                     "top" => ms_proto::Edge::Top,
@@ -308,27 +414,32 @@ impl App {
         egui::TopBottomPanel::top("workspace_header")
             .frame(
                 egui::Frame::new()
-                    .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 228))
+                    .fill(bar_fill())
                     .stroke(Stroke::new(
                         1.0_f32,
                         Color32::from_rgba_unmultiplied(226, 231, 242, 235),
                     ))
-                    .inner_margin(egui::Margin::symmetric(20, 10)),
+                    .inner_margin(egui::Margin::symmetric(0, 10)),
             )
             .show(ctx, |ui| {
-                ui.allocate_ui_with_layout(
-                    Vec2::new(ui.available_width(), 38.0),
-                    Layout::left_to_right(Align::Center),
-                    |ui| {
-                        ui.spacing_mut().item_spacing.x = 16.0;
-                        brand(ui);
-                        ui.add_space(4.0);
-                        animating |= self.draw_navigation(ui, now, reduced_motion);
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            self.draw_header_status_pill(ui);
-                        });
-                    },
-                );
+                let (pad, span) = content_span(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.add_space(pad);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(span, 38.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = 16.0;
+                            // 窄窗口只留品牌图标，给导航标签让出空间。
+                            brand(ui, span >= 720.0);
+                            ui.add_space(4.0);
+                            animating |= self.draw_navigation(ui, now, reduced_motion);
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                self.draw_header_status_pill(ui);
+                            });
+                        },
+                    );
+                });
             });
 
         let section_frame = self.motion.section_content.update(
@@ -343,7 +454,10 @@ impl App {
             .frame(
                 egui::Frame::new()
                     .fill(Color32::TRANSPARENT)
-                    .inner_margin(egui::Margin::symmetric(22, 18)),
+                    .inner_margin(egui::Margin::symmetric(
+                        page_margin(ctx.screen_rect().width()) as i8,
+                        18,
+                    )),
             )
             .show(ctx, |ui| {
                 page_background(ui);
@@ -352,7 +466,7 @@ impl App {
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         let available = ui.available_width();
-                        let max_content_width = 860.0_f32.min(available);
+                        let max_content_width = CONTENT_MAX.min(available);
                         let side_pad = ((available - max_content_width) * 0.5).max(0.0);
                         ui.horizontal(|ui| {
                             if side_pad > 0.5 {
@@ -689,12 +803,12 @@ impl App {
         egui::TopBottomPanel::bottom("workspace_footer")
             .frame(
                 egui::Frame::new()
-                    .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 228))
+                    .fill(bar_fill())
                     .stroke(Stroke::new(
                         1.0_f32,
                         Color32::from_rgba_unmultiplied(226, 231, 242, 235),
                     ))
-                    .inner_margin(egui::Margin::symmetric(20, 8)),
+                    .inner_margin(egui::Margin::symmetric(0, 8)),
             )
             .show(ctx, |ui| {
                 let items = transfers::center().snapshot();
@@ -706,98 +820,102 @@ impl App {
                     .iter()
                     .filter(|item| item.phase == Phase::Confirm)
                     .count();
-                ui.allocate_ui_with_layout(
-                    Vec2::new(ui.available_width(), 28.0),
-                    Layout::left_to_right(Align::Center),
-                    |ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        if pending > 0 {
-                            ui.label(
-                                RichText::new(format!("{pending} 项文件等待发送确认"))
-                                    .size(12.5)
-                                    .color(AMBER),
-                            );
-                        } else if !active.is_empty() {
-                            let total = active
-                                .iter()
-                                .fold(0_u64, |sum, item| sum.saturating_add(item.total));
-                            let done = active
-                                .iter()
-                                .fold(0_u64, |sum, item| sum.saturating_add(item.transferred));
-                            ui.label(
-                                RichText::new(format!("{} 个文件传输中", active.len()))
-                                    .size(12.5)
-                                    .color(PURPLE),
-                            );
-                            if total > 0 {
-                                let target_fraction = (done as f32 / total as f32).clamp(0.0, 1.0);
-                                let (smooth_fraction, anim) = self.motion.progress.update_footer(
-                                    target_fraction,
-                                    now,
-                                    reduced_motion,
-                                );
-                                footer_animating |= anim;
-                                ui.add(
-                                    egui::ProgressBar::new(smooth_fraction)
-                                        .desired_width(115.0)
-                                        .fill(PURPLE),
-                                );
-                            }
-                        } else {
-                            let (dot, _) =
-                                ui.allocate_exact_size(Vec2::splat(8.0), egui::Sense::hover());
-                            ui.painter().circle_filled(
-                                dot.center(),
-                                3.2,
-                                if cfg.clipboard { GREEN } else { MUTED },
-                            );
-                            let sharing = if cfg.clipboard {
-                                "剪贴板同步已开启"
-                            } else {
-                                "剪贴板同步已关闭"
-                            };
-                            ui.label(RichText::new(sharing).size(12.5).color(MUTED));
-                            ui.label(RichText::new("· 暂无文件传输").size(12.5).color(MUTED));
-                        }
-                        if compact_button(
-                            ui,
+                let (pad, span) = content_span(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.add_space(pad);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(span, 28.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
                             if pending > 0 {
-                                "查看并确认"
-                            } else {
-                                "共享记录"
-                            },
-                        )
-                        .clicked()
-                        {
-                            self.section = Section::Sharing;
-                            self.motion.progress.trigger_transfer_highlight(now);
-                        }
-                        if let Some((message, when)) = &self.settings_notice {
-                            let (alpha, anim) =
-                                motion::notice_alpha(when.elapsed().as_secs_f32(), 4.0);
-                            footer_animating |= anim;
-                            if alpha > 0.01 {
                                 ui.label(
-                                    RichText::new(message)
+                                    RichText::new(format!("{pending} 项文件等待发送确认"))
                                         .size(12.5)
-                                        .color(GREEN.gamma_multiply(alpha)),
+                                        .color(AMBER),
                                 );
+                            } else if !active.is_empty() {
+                                let total = active
+                                    .iter()
+                                    .fold(0_u64, |sum, item| sum.saturating_add(item.total));
+                                let done = active
+                                    .iter()
+                                    .fold(0_u64, |sum, item| sum.saturating_add(item.transferred));
+                                ui.label(
+                                    RichText::new(format!("{} 个文件传输中", active.len()))
+                                        .size(12.5)
+                                        .color(PURPLE),
+                                );
+                                if total > 0 {
+                                    let target_fraction =
+                                        (done as f32 / total as f32).clamp(0.0, 1.0);
+                                    let (smooth_fraction, anim) = self
+                                        .motion
+                                        .progress
+                                        .update_footer(target_fraction, now, reduced_motion);
+                                    footer_animating |= anim;
+                                    ui.add(
+                                        egui::ProgressBar::new(smooth_fraction)
+                                            .desired_width(115.0)
+                                            .fill(PURPLE),
+                                    );
+                                }
+                            } else {
+                                let (dot, _) =
+                                    ui.allocate_exact_size(Vec2::splat(8.0), egui::Sense::hover());
+                                ui.painter().circle_filled(
+                                    dot.center(),
+                                    3.2,
+                                    if cfg.clipboard { GREEN } else { MUTED },
+                                );
+                                let sharing = if cfg.clipboard {
+                                    "剪贴板同步已开启"
+                                } else {
+                                    "剪贴板同步已关闭"
+                                };
+                                ui.label(RichText::new(sharing).size(12.5).color(MUTED));
+                                ui.label(RichText::new("· 暂无文件传输").size(12.5).color(MUTED));
                             }
-                        }
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(
-                                RichText::new(format!(
-                                    "{} 切换 · {} 锁定",
-                                    cfg.switch_shortcut.label(),
-                                    cfg.lock_shortcut.label()
-                                ))
-                                .monospace()
-                                .size(12.0)
-                                .color(MUTED),
-                            );
-                        });
-                    },
-                );
+                            if compact_button(
+                                ui,
+                                if pending > 0 {
+                                    "查看并确认"
+                                } else {
+                                    "共享记录"
+                                },
+                            )
+                            .clicked()
+                            {
+                                self.section = Section::Sharing;
+                                self.motion.progress.trigger_transfer_highlight(now);
+                            }
+                            if let Some((message, when)) = &self.settings_notice {
+                                let (alpha, anim) =
+                                    motion::notice_alpha(when.elapsed().as_secs_f32(), 4.0);
+                                footer_animating |= anim;
+                                if alpha > 0.01 {
+                                    ui.label(
+                                        RichText::new(message)
+                                            .size(12.5)
+                                            .color(GREEN.gamma_multiply(alpha)),
+                                    );
+                                }
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} 切换 · {} 锁定",
+                                        cfg.switch_shortcut.label(),
+                                        cfg.lock_shortcut.label()
+                                    ))
+                                    .monospace()
+                                    .size(12.0)
+                                    .color(MUTED),
+                                );
+                            });
+                        },
+                    );
+                });
             });
         if footer_animating {
             ctx.request_repaint();
@@ -854,7 +972,7 @@ impl App {
             self.form_error = Some("请先完成或取消文件传输，再更改连接。".into());
             return false;
         }
-        let address = if self.is_mac_ui() && !cfg.mac_control {
+        let address = if !self.can_initiate_here(cfg) {
             // Mac 固定等待接入，不再暴露容易造成两端主动拨号的地址表单。
             None
         } else if self.manual_connection {
@@ -895,7 +1013,7 @@ impl App {
         }
         self.handle.start();
         self.connection_notice = Some(
-            if self.is_mac_ui() && !cfg.mac_control {
+            if !self.can_initiate_here(cfg) {
                 "正在等待已配对的电脑连接。"
             } else {
                 "连接设置已应用。"
@@ -955,12 +1073,12 @@ impl App {
             let (title, detail, color) = match phase {
                 ConnectionPhase::Discovering => (
                     "正在搜索设备",
-                    "请确认两台电脑连接同一局域网，Mac 已开始等待接入。",
+                    "请确认两台电脑连接同一局域网，且另一台已打开 Fesilent Mouse 并启用互控。",
                     PURPLE,
                 ),
                 ConnectionPhase::Listening => (
                     "等待对端接入",
-                    "在 Windows 上打开 Fesilent Mouse，选择连接这台 Mac。",
+                    "在另一台电脑上打开 Fesilent Mouse 并启用互控，会自动连接这台电脑。",
                     PURPLE,
                 ),
                 ConnectionPhase::Connecting => ("正在连接设备", "正在与对端建立加密连接。", PURPLE),
@@ -1180,15 +1298,15 @@ impl App {
     }
 
     fn draw_connection(&mut self, ui: &mut egui::Ui, cfg: &mut Config, dirty: &mut bool) {
-        let editable = !self.is_mac_ui() || cfg.mac_control;
+        let editable = self.can_initiate_here(cfg);
         let side = Side::from_config(&cfg.side);
         let now = ui.ctx().input(|input| input.time);
         let reduced_motion = self.motion.prefers_reduced_motion(now);
 
         // 1. 方案 A 主角：空间排列控制台（顶部标题+方位胶囊严格垂直居中，下方点阵画布）
         card_flush(ui, |ui| {
+            // 标题栏不再自填白底：直接透出卡片的玻璃底色，避免直角白块盖住卡片上方圆角。
             egui::Frame::new()
-                .fill(Color32::WHITE)
                 .inner_margin(egui::Margin::symmetric(18, 12))
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
@@ -1262,28 +1380,20 @@ impl App {
         }
 
         // 2. 方案 A 双列 Bento 速控区：左列连接控制+地址，右列我的设备
-        ui.add_space(12.0);
-        if ui.available_width() >= 680.0 {
-            let gap = 12.0;
-            let col_w = (ui.available_width() - gap) * 0.5;
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-                ui.vertical(|ui| {
-                    ui.set_width(col_w);
-                    self.draw_connection_status(ui, cfg);
-                });
-                ui.vertical(|ui| {
-                    ui.set_width(col_w);
-                    self.draw_device_catalog(ui, cfg, dirty);
-                });
-            });
-        } else {
-            self.draw_connection_status(ui, cfg);
-            ui.add_space(12.0);
-            self.draw_device_catalog(ui, cfg, dirty);
-        }
+        ui.add_space(CARD_GAP);
+        bento_row(ui, "connection_devices", &[1.0, 1.0], 380.0, |ui, col| {
+            if col == 0 {
+                self.draw_connection_status(ui, cfg);
+            } else {
+                self.draw_device_catalog(ui, cfg, dirty);
+            }
+        });
 
-        // 3. 底部整宽收起态：高级连接与配对（删去无意义的布局方案，界面清爽无冗余）
+        // 3. 整宽：局域网里的附近设备
+        ui.add_space(12.0);
+        self.draw_nearby_devices(ui, cfg, dirty);
+
+        // 4. 底部整宽收起态：高级连接与配对（删去无意义的布局方案，界面清爽无冗余）
         ui.add_space(12.0);
         self.draw_connection_details(ui, cfg);
     }
@@ -1291,7 +1401,7 @@ impl App {
     fn draw_connection_details(&mut self, ui: &mut egui::Ui, cfg: &mut Config) {
         let now = ui.ctx().input(|input| input.time);
         let reduced_motion = self.motion.prefers_reduced_motion(now);
-        let can_edit_mode = !self.is_mac_ui() || cfg.mac_control;
+        let can_edit_mode = self.can_initiate_here(cfg);
         let summary = if !can_edit_mode {
             "接收模式".to_owned()
         } else if self.manual_connection {
@@ -1491,7 +1601,7 @@ impl App {
     }
 
     fn draw_device_workspace(&mut self, ui: &mut egui::Ui, cfg: &mut Config, dirty: &mut bool) {
-        let editable = !self.is_mac_ui() || cfg.mac_control;
+        let editable = self.can_initiate_here(cfg);
         let now = ui.ctx().input(|input| input.time);
         let reduced_motion = self.motion.prefers_reduced_motion(now);
         // Mac 的 cfg.side 不是 Windows 传来的布局，不能把它当成已同步的位置。
@@ -1513,10 +1623,10 @@ impl App {
             egui::CornerRadius {
                 nw: 0,
                 ne: 0,
-                sw: 16,
-                se: 16,
+                sw: CARD_RADIUS,
+                se: CARD_RADIUS,
             },
-            SURFACE_SUBTLE,
+            canvas_fill(),
         );
         for x in (0..(canvas.width() as i32)).step_by(20) {
             for y in (0..(canvas.height() as i32)).step_by(20) {
@@ -1627,26 +1737,52 @@ impl App {
             self.motion
                 .peer_focus
                 .update(if peer_active { 1.0 } else { 0.0 }, now, reduced_motion);
+        let mac_ui = self.is_mac_ui();
+        let screens = self.handle.status.screens();
+        let aspect = |(w, h): (f32, f32)| (h > 0.0).then_some(w / h);
+        let local_model = crate::device_model::local();
+        let local_os = if mac_ui { "macOS" } else { "Windows" };
+        // 空间排列只显示名字与系统；机型、电脑名等详情在「我的设备」里。
+        let local_name = cfg.local_display_name();
         draw_screen(
             &painter,
             frame.windows_rect,
-            if self.is_mac_ui() { "Mac" } else { "Windows" },
-            "本机",
+            &ScreenVisual {
+                title: &local_name,
+                badge: local_os,
+                role: "本机",
+                form: local_model.map_or(crate::device_model::DeviceForm::Display, |m| m.form),
+                aspect: screens.and_then(|pair| aspect(pair.local)),
+            },
             local_weight,
-            self.is_mac_ui(),
         );
-        let peer_name = cfg
-            .devices
-            .active()
-            .map(|d| d.name.as_str())
-            .unwrap_or("对端设备");
+        let active_record = cfg.devices.active();
+        let peer_name = active_record.map_or("对端设备", |d| d.name.as_str());
+        // v3 对端会报告真实机型；旧版本对端没有，按系统画成显示器。
+        let peer_model = active_record
+            .and_then(|record| record.id().ok())
+            .and_then(|id| self.handle.status.peer_model(id.fingerprint()));
+        // v9 对端会报告系统；旧版对端没有，按「另一种系统」显示（原 Win+Mac 组合）。
+        let peer_os = match self.handle.status.peer_os() {
+            Some(ms_proto::OS_WINDOWS) => "Windows",
+            Some(ms_proto::OS_MACOS) => "macOS",
+            Some(ms_proto::OS_LINUX) => "Linux",
+            _ if mac_ui => "Windows",
+            _ => "macOS",
+        };
         draw_screen(
             &painter,
             frame.mac_rect,
-            peer_name,
-            "当前连接目标",
+            &ScreenVisual {
+                title: peer_name,
+                badge: peer_os,
+                role: "当前连接目标",
+                form: peer_model
+                    .as_ref()
+                    .map_or(crate::device_model::DeviceForm::Display, |m| m.form),
+                aspect: screens.and_then(|pair| aspect(pair.peer)),
+            },
             peer_weight,
-            !self.is_mac_ui(),
         );
         if editable {
             painter.line_segment(frame.crossing_segment, Stroke::new(4.0_f32, PURPLE));
@@ -1700,49 +1836,24 @@ impl App {
 
     fn draw_controls(&mut self, ui: &mut egui::Ui, cfg: &mut Config, dirty: &mut bool) {
         // 1. 顶部双列 Bento：左「控制方式」，右「启动与后台」
-        if ui.available_width() >= 680.0 {
-            let gap = 12.0;
-            let col_w = (ui.available_width() - gap) * 0.5;
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-                ui.vertical(|ui| {
-                    ui.set_width(col_w);
-                    self.draw_control_mode_card(ui, cfg, dirty);
-                });
-                ui.vertical(|ui| {
-                    ui.set_width(col_w);
-                    self.draw_startup(ui, cfg, dirty);
-                });
-            });
-        } else {
-            self.draw_control_mode_card(ui, cfg, dirty);
-            ui.add_space(12.0);
-            self.draw_startup(ui, cfg, dirty);
-        }
+        bento_row(ui, "controls_top", &[1.0, 1.0], 360.0, |ui, col| {
+            if col == 0 {
+                self.draw_control_mode_card(ui, cfg, dirty);
+            } else {
+                self.draw_startup(ui, cfg, dirty);
+            }
+        });
 
         // 2. 中部双列 Bento（允许主控时显示）：左「屏幕切换手感」，右「对端滚轮」
         if !self.is_mac_ui() || cfg.mac_control {
-            ui.add_space(12.0);
-            if ui.available_width() >= 680.0 {
-                let gap = 12.0;
-                let left_w = (ui.available_width() - gap) * 0.55;
-                let right_w = ui.available_width() - gap - left_w;
-                ui.horizontal_top(|ui| {
-                    ui.spacing_mut().item_spacing.x = gap;
-                    ui.vertical(|ui| {
-                        ui.set_width(left_w);
-                        self.draw_edge_feel_card(ui, cfg, dirty);
-                    });
-                    ui.vertical(|ui| {
-                        ui.set_width(right_w);
-                        self.draw_scroll_card(ui, cfg, dirty);
-                    });
-                });
-            } else {
-                self.draw_edge_feel_card(ui, cfg, dirty);
-                ui.add_space(12.0);
-                self.draw_scroll_card(ui, cfg, dirty);
-            }
+            ui.add_space(CARD_GAP);
+            bento_row(ui, "controls_feel", &[0.55, 0.45], 340.0, |ui, col| {
+                if col == 0 {
+                    self.draw_edge_feel_card(ui, cfg, dirty);
+                } else {
+                    self.draw_scroll_card(ui, cfg, dirty);
+                }
+            });
         }
 
         // 3. 底部整宽：快捷键与修饰键
@@ -1782,7 +1893,7 @@ impl App {
                 if setting_toggle_row(
                     ui,
                     "允许这台 Mac 主动控制对端",
-                    "开启后可从屏幕边缘切入并操控另一台电脑。",
+                    "开启后可从屏幕边缘切入并操控另一台电脑。两台 Mac 互连时会自动允许。",
                     &mut cfg.mac_control,
                 ) {
                     cfg.no_takeover = false;
@@ -1790,7 +1901,7 @@ impl App {
                 }
                 ui.add_space(8.0);
             }
-            if !self.is_mac_ui() || cfg.mac_control {
+            if self.can_initiate_here(cfg) {
                 if setting_toggle_row(
                     ui,
                     "这台电脑只接收控制",
@@ -2126,8 +2237,28 @@ impl App {
             if setting_toggle_row(
                 ui,
                 "按功能交换 Ctrl / Command",
-                "在接收端生效：Windows Ctrl+C 与 Mac ⌘C 按功能对应（需两端键盘布局一致）。",
+                "跨系统时生效：Windows Ctrl+C 与 Mac ⌘C 按功能对应（需两端键盘布局一致）；两端系统相同时自动不交换。",
                 &mut cfg.swap_modifiers,
+            ) {
+                *dirty = true;
+            }
+            if cfg!(target_os = "macos") {
+                ui.add_space(10.0);
+                if setting_toggle_row(
+                    ui,
+                    "平滑滚动",
+                    "在接收端生效：Windows 滚轮每一格在 Mac 上连贯滑过，滚动距离不变。",
+                    &mut cfg.smooth_scroll,
+                ) {
+                    *dirty = true;
+                }
+            }
+            ui.add_space(10.0);
+            if setting_toggle_row(
+                ui,
+                "穿越提示",
+                "鼠标穿过屏幕边界时，在落点播放液态突破动画并短暂圈出光标，一眼找到箭头。",
+                &mut cfg.crossing_effect,
             ) {
                 *dirty = true;
             }
@@ -2817,7 +2948,7 @@ impl App {
                 Layout::left_to_right(Align::Center),
                 |ui| {
                     ui.spacing_mut().item_spacing.x = 10.0;
-                    brand(ui);
+                    brand(ui, true);
                     tag_pill(
                         ui,
                         &format!("v{}", env!("CARGO_PKG_VERSION")),
@@ -3248,35 +3379,195 @@ fn shortcut_editor(
     *shortcut != before
 }
 
+/// 工作区里一台设备的展示信息。
+pub(super) struct ScreenVisual<'a> {
+    /// 屏内主标题（本机为型号名，对端为用户命名）。
+    pub title: &'a str,
+    /// 屏内胶囊（系统或型号）。
+    pub badge: &'a str,
+    /// 屏幕下方角色说明。
+    pub role: &'a str,
+    pub form: crate::device_model::DeviceForm,
+    /// 真实屏幕宽高比；未知时用 16:10。
+    pub aspect: Option<f32>,
+}
+
+/// 屏幕面板在设备占位矩形里的实际位置：按真实宽高比收进占位框、顶部对齐，
+/// 笔记本给键盘底座留出高度。
+fn screen_panel(
+    rect: egui::Rect,
+    form: crate::device_model::DeviceForm,
+    aspect: Option<f32>,
+) -> egui::Rect {
+    let aspect = aspect
+        .filter(|a| a.is_finite())
+        .unwrap_or(1.6)
+        .clamp(1.2, 2.4);
+    let reserve = if form == crate::device_model::DeviceForm::Laptop {
+        7.0
+    } else {
+        0.0
+    };
+    let max_h = rect.height() - reserve;
+    let mut size = Vec2::new(max_h * aspect, max_h);
+    if size.x > rect.width() {
+        size = Vec2::new(rect.width(), rect.width() / aspect);
+    }
+    egui::Rect::from_min_size(
+        egui::pos2(
+            rect.center().x - size.x * 0.5,
+            rect.top() + (max_h - size.y) * 0.5,
+        ),
+        size,
+    )
+}
+
 fn draw_screen(
     painter: &egui::Painter,
     rect: egui::Rect,
-    name: &str,
-    role: &str,
+    visual: &ScreenVisual<'_>,
     active_weight: f32,
-    mac: bool,
 ) {
+    use crate::device_model::DeviceForm;
     let active_weight = active_weight.clamp(0.0, 1.0);
-    // 柔和多层硬件投影 + 激活态淡靛紫光圈
+    let panel = screen_panel(rect, visual.form, visual.aspect);
+    let body = Color32::from_rgb(212, 217, 227);
+    let body_dark = Color32::from_rgb(190, 196, 209);
+
+    // 硬件（先画，屏幕面板压在上面）
+    let stand = |painter: &egui::Painter| {
+        let neck = egui::Rect::from_center_size(
+            panel.center_bottom() + Vec2::new(0.0, 4.5),
+            Vec2::new(14.0, 7.0),
+        );
+        painter.rect_filled(neck, 1.5, body);
+        let foot = egui::Rect::from_center_size(
+            panel.center_bottom() + Vec2::new(0.0, 9.5),
+            Vec2::new(42.0, 4.0),
+        );
+        painter.rect_filled(foot, 2.0, body);
+        foot
+    };
+    match visual.form {
+        DeviceForm::Laptop => {
+            // 键盘底座：比屏幕略宽的扁梯形 + 开合凹口
+            let top_y = panel.bottom();
+            let bottom_y = top_y + 6.0;
+            let half_top = panel.width() * 0.5 + 6.0;
+            let half_bottom = panel.width() * 0.5 + 12.0;
+            let cx = panel.center().x;
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    egui::pos2(cx - half_top, top_y),
+                    egui::pos2(cx + half_top, top_y),
+                    egui::pos2(cx + half_bottom, bottom_y - 1.5),
+                    egui::pos2(cx + half_bottom - 2.0, bottom_y),
+                    egui::pos2(cx - half_bottom + 2.0, bottom_y),
+                    egui::pos2(cx - half_bottom, bottom_y - 1.5),
+                ],
+                body,
+                Stroke::NONE,
+            ));
+            let notch = egui::Rect::from_center_size(
+                egui::pos2(cx, top_y + 1.2),
+                Vec2::new(panel.width() * 0.16, 2.4),
+            );
+            painter.rect_filled(notch, 1.2, body_dark);
+        }
+        DeviceForm::AllInOne => {
+            // 一体机：斜置支架
+            let neck = egui::Rect::from_center_size(
+                panel.center_bottom() + Vec2::new(0.0, 5.0),
+                Vec2::new(panel.width() * 0.2, 10.0),
+            );
+            painter.rect_filled(neck, 1.0, body);
+            let foot = egui::Rect::from_center_size(
+                panel.center_bottom() + Vec2::new(0.0, 10.5),
+                Vec2::new(panel.width() * 0.32, 3.0),
+            );
+            painter.rect_filled(foot, 1.5, body_dark);
+        }
+        DeviceForm::CompactDesktop => {
+            let foot = stand(painter);
+            // 小主机：显示器脚边的扁圆角方盒
+            let mini = egui::Rect::from_min_size(
+                egui::pos2(foot.right() + 10.0, foot.bottom() - 9.0),
+                Vec2::new(30.0, 9.0),
+            );
+            painter.rect_filled(
+                mini.translate(Vec2::new(0.0, 1.5)),
+                3.0,
+                Color32::from_rgba_unmultiplied(15, 23, 42, 14),
+            );
+            painter.rect_filled(mini, 3.0, body);
+            painter.circle_filled(
+                egui::pos2(mini.left() + 5.0, mini.center().y),
+                0.9,
+                Color32::WHITE,
+            );
+        }
+        DeviceForm::Tower => {
+            let foot = stand(painter);
+            // 塔式机箱：立在屏幕右侧
+            let tower_h = (panel.height() * 0.55).clamp(30.0, 46.0);
+            let tower = egui::Rect::from_min_size(
+                egui::pos2(panel.right() + 8.0, foot.bottom() - tower_h),
+                Vec2::new(16.0, tower_h),
+            );
+            painter.rect_filled(
+                tower.translate(Vec2::new(0.0, 1.5)),
+                3.0,
+                Color32::from_rgba_unmultiplied(15, 23, 42, 14),
+            );
+            painter.rect_filled(tower, 3.0, body);
+            painter.circle_filled(
+                egui::pos2(tower.center().x, tower.top() + 6.0),
+                1.4,
+                Color32::WHITE,
+            );
+        }
+        DeviceForm::Display => {
+            stand(painter);
+        }
+    }
+
+    // 柔和多层投影 + 激活态淡靛紫光圈
     painter.rect_filled(
-        rect.translate(Vec2::new(0.0, 5.0)).expand(2.0),
+        panel.translate(Vec2::new(0.0, 5.0)).expand(2.0),
         14,
         Color32::from_rgba_unmultiplied(15, 23, 42, (12.0 + 12.0 * active_weight) as u8),
     );
     if active_weight > 0.01 {
         painter.rect_filled(
-            rect.expand(3.5 + 2.0 * active_weight),
+            panel.expand(3.5 + 2.0 * active_weight),
             16,
             PURPLE.gamma_multiply(0.09 * active_weight),
         );
     }
-    // 纯白精致机身屏幕面板
-    painter.rect_filled(rect, 13, Color32::WHITE);
-    // 顶部极淡内高光线
-    let bezel = rect.shrink(3.5);
+    painter.rect_filled(panel, 13, Color32::WHITE);
+    // 一体机：屏幕下方铝制下巴
+    let glass_area = if visual.form == DeviceForm::AllInOne {
+        let chin_h = (panel.height() * 0.17).clamp(10.0, 16.0);
+        let chin =
+            egui::Rect::from_min_max(egui::pos2(panel.left(), panel.bottom() - chin_h), panel.max);
+        painter.rect_filled(
+            chin,
+            egui::CornerRadius {
+                nw: 0,
+                ne: 0,
+                sw: 13,
+                se: 13,
+            },
+            Color32::from_rgb(226, 230, 238),
+        );
+        egui::Rect::from_min_max(panel.min, egui::pos2(panel.right(), chin.top()))
+    } else {
+        panel
+    };
+    let bezel = glass_area.shrink(3.5);
     painter.rect_filled(bezel, 9.5, SURFACE_SUBTLE);
     painter.rect_stroke(
-        rect,
+        panel,
         13,
         Stroke::new(
             motion::lerp_f32(1.15, 1.85, active_weight),
@@ -3285,28 +3576,48 @@ fn draw_screen(
         egui::StrokeKind::Inside,
     );
 
-    // 居中主标题：设备名称（PingFang SC Medium）
-    painter.text(
-        rect.center() - Vec2::new(0.0, 12.0),
-        egui::Align2::CENTER_CENTER,
-        name,
-        medium_font(15.0),
-        INK,
-    );
+    // 屏内主标题与胶囊（过长时按宽度截断）
+    let center = glass_area.center();
+    let max_text_w = (glass_area.width() - 16.0).max(40.0);
+    let title_galley = painter.layout(visual.title.to_owned(), medium_font(15.0), INK, max_text_w);
+    let title_galley = if title_galley.rows.len() > 1 {
+        let mut job = egui::text::LayoutJob::simple_singleline(
+            visual.title.to_owned(),
+            medium_font(15.0),
+            INK,
+        );
+        job.wrap = egui::text::TextWrapping::truncate_at_width(max_text_w);
+        painter.layout_job(job)
+    } else {
+        title_galley
+    };
+    let title_pos = center
+        - Vec2::new(
+            title_galley.size().x * 0.5,
+            12.0 + title_galley.size().y * 0.5,
+        );
+    painter.galley(title_pos, title_galley, INK);
 
-    // 内部状态药丸（防重影：激活态“正在使用”与常规态系统标签错峰切换）
-    let badge_center = rect.center() + Vec2::new(0.0, 15.0);
-    let badge_rect = egui::Rect::from_center_size(badge_center, Vec2::new(76.0, 22.0));
-    let badge_fill = motion::lerp_color(TRACK, PURPLE_WASH, active_weight);
-    painter.rect_filled(badge_rect, 11.0, badge_fill);
+    let badge_center = center + Vec2::new(0.0, 15.0);
     let idle_alpha = 1.0 - (active_weight / 0.45).clamp(0.0, 1.0);
     let active_alpha = ((active_weight - 0.55) / 0.45).clamp(0.0, 1.0);
+    let badge_text_w = painter
+        .layout_no_wrap(visual.badge.to_owned(), medium_font(11.5), MUTED)
+        .size()
+        .x
+        .max(48.0);
+    let badge_w = (badge_text_w + 22.0).min(max_text_w + 8.0);
+    let badge_rect = egui::Rect::from_center_size(badge_center, Vec2::new(badge_w, 22.0));
+    painter.rect_filled(
+        badge_rect,
+        11.0,
+        motion::lerp_color(TRACK, PURPLE_WASH, active_weight),
+    );
     if idle_alpha > 0.01 {
-        let short_role = if mac { "Mac" } else { "Windows" };
         painter.text(
             badge_center,
             egui::Align2::CENTER_CENTER,
-            short_role,
+            visual.badge,
             medium_font(11.5),
             MUTED.gamma_multiply(idle_alpha),
         );
@@ -3321,32 +3632,10 @@ fn draw_screen(
         );
     }
 
-    // 硬件底座剪影：Mac 为宽机身铝条，Windows 为居中显示器支架
-    let stand_color = Color32::from_rgb(212, 217, 227);
-    if mac {
-        let base = egui::Rect::from_center_size(
-            rect.center_bottom() + Vec2::new(0.0, 7.0),
-            Vec2::new(rect.width() * 0.52, 4.5),
-        );
-        painter.rect_filled(base, 2.5, stand_color);
-    } else {
-        let neck = egui::Rect::from_center_size(
-            rect.center_bottom() + Vec2::new(0.0, 4.5),
-            Vec2::new(14.0, 7.0),
-        );
-        painter.rect_filled(neck, 1.5, stand_color);
-        let foot = egui::Rect::from_center_size(
-            rect.center_bottom() + Vec2::new(0.0, 9.5),
-            Vec2::new(42.0, 4.0),
-        );
-        painter.rect_filled(foot, 2.0, stand_color);
-    }
-
-    // 底部仅保留角色说明，避免与屏内设备名重复堆叠
     painter.text(
         rect.center_bottom() + Vec2::new(0.0, 26.0),
         egui::Align2::CENTER_CENTER,
-        role,
+        visual.role,
         FontId::proportional(12.5),
         MUTED,
     );

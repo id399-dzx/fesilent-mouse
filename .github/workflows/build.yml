@@ -2,6 +2,11 @@ name: Build and verify
 
 on:
   push:
+    # 推送 v* 标签时额外生成草稿 Release（见 release 作业）；标签推送不受 paths-ignore 影响。
+    tags:
+      - 'v*'
+    branches:
+      - '**'
     paths-ignore:
       - '**/*.md'
       - 'docs/**'
@@ -67,6 +72,44 @@ jobs:
       - name: Build and package Windows application
         shell: pwsh
         run: ./scripts/build-windows.ps1
+      - name: Build Windows installer
+        shell: pwsh
+        run: |
+          $ver = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          $num = ($ver -split '-')[0]
+          $makensis = "${env:ProgramFiles(x86)}\NSIS\makensis.exe"
+          if (-not (Test-Path $makensis)) {
+            choco install nsis -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw 'install NSIS failed' }
+          }
+          # makensis 会切到脚本所在目录执行：程序与输出都传绝对路径（TECH-REVIEW B-17）。
+          $exe = (Resolve-Path dist\windows-x64\fesilent-mouse.exe).Path
+          $out = Join-Path (Resolve-Path dist\windows-x64).Path "FesilentMouse-Setup-$ver-x64.exe"
+          & $makensis /V2 /DVERSION=$ver /DVERSION_NUM=$num "/DEXE=$exe" "/DOUTFILE=$out" scripts\windows-installer.nsi
+          if ($LASTEXITCODE -ne 0) { throw "makensis failed ($LASTEXITCODE)" }
+          Push-Location dist\windows-x64
+          Get-ChildItem fesilent-mouse.exe, FesilentMouse-Setup-*.exe | ForEach-Object {
+            "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant())  $($_.Name)"
+          } | Set-Content SHA256SUMS -Encoding ascii
+          Pop-Location
+      - name: Smoke test Windows installer
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem dist\windows-x64\FesilentMouse-Setup-*.exe | Select-Object -First 1
+          $dir = Join-Path $env:LOCALAPPDATA 'Programs\Fesilent Mouse'
+          $p = Start-Process -FilePath $setup.FullName -ArgumentList '/S' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "silent install failed ($($p.ExitCode))" }
+          foreach ($f in 'fesilent-mouse.exe', 'uninstall.exe') {
+            if (-not (Test-Path (Join-Path $dir $f))) { throw "missing $f after install" }
+          }
+          $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\FesilentMouse'
+          if (-not (Test-Path $key)) { throw 'uninstall entry not registered' }
+          # _?= runs the uninstaller in place and waits (otherwise it copies itself to temp and returns).
+          $u = Start-Process -FilePath (Join-Path $dir 'uninstall.exe') -ArgumentList '/S', "_?=$dir" -Wait -PassThru
+          if ($u.ExitCode -ne 0) { throw "silent uninstall failed ($($u.ExitCode))" }
+          if (Test-Path (Join-Path $dir 'fesilent-mouse.exe')) { throw 'program still present after uninstall' }
+          if (Test-Path $key) { throw 'uninstall entry still present' }
+          Write-Output 'installer smoke test passed'
       # 先上传编译产物，后跑完整验证，便于及时下载到真机检查 UI。
       - name: Upload Windows executable and checksum
         uses: actions/upload-artifact@v4
@@ -74,6 +117,7 @@ jobs:
           name: fesilent-mouse-Windows-x64
           path: |
             dist/windows-x64/fesilent-mouse.exe
+            dist/windows-x64/FesilentMouse-Setup-*.exe
             dist/windows-x64/SHA256SUMS
           if-no-files-found: error
           retention-days: 14
@@ -107,14 +151,17 @@ jobs:
           lipo dist/fesilent-mouse.app/Contents/MacOS/fesilent-mouse -verify_arch arm64
           codesign --verify --deep --strict dist/fesilent-mouse.app
           ditto -c -k --sequesterRsrc --keepParent dist/fesilent-mouse.app dist/fesilent-mouse-macOS-arm64.zip
+          ver="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          bash scripts/build-macos-dmg.sh "$ver" dist/fesilent-mouse.app "dist/FesilentMouse-${ver}-macOS-arm64.dmg"
           cd dist
-          shasum -a 256 fesilent-mouse-macOS-arm64.zip > SHA256SUMS
+          shasum -a 256 fesilent-mouse-macOS-arm64.zip FesilentMouse-*-macOS-arm64.dmg > SHA256SUMS
       - name: Upload macOS app and checksum
         uses: actions/upload-artifact@v4
         with:
           name: fesilent-mouse-macOS-arm64
           path: |
             dist/fesilent-mouse-macOS-arm64.zip
+            dist/FesilentMouse-*-macOS-arm64.dmg
             dist/SHA256SUMS
           if-no-files-found: error
           retention-days: 14
@@ -122,3 +169,37 @@ jobs:
         run: cargo test --workspace --locked
       - name: Check Clippy warnings
         run: cargo clippy --workspace --all-targets --keep-going --locked -- -D warnings
+
+  release:
+    name: Draft GitHub release
+    # 只在推送 v* 标签时运行：把两端安装程序放进草稿 Release，由维护者核对后手动发布。
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows, macos]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check tag matches workspace version
+        run: |
+          ver="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          test "v${ver}" = "${GITHUB_REF_NAME}" || { echo "tag ${GITHUB_REF_NAME} != Cargo.toml v${ver}"; exit 1; }
+      - uses: actions/download-artifact@v4
+        with:
+          name: fesilent-mouse-Windows-x64
+          path: assets/windows
+      - uses: actions/download-artifact@v4
+        with:
+          name: fesilent-mouse-macOS-arm64
+          path: assets/macos
+      - name: Create draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p upload
+          cp assets/windows/FesilentMouse-Setup-*.exe upload/
+          cp assets/macos/FesilentMouse-*-macOS-arm64.dmg upload/
+          (cd upload && sha256sum * > SHA256SUMS)
+          gh release create "${GITHUB_REF_NAME}" upload/* --draft --prerelease \
+            --title "Fesilent Mouse ${GITHUB_REF_NAME}" --notes-file .github/release-notes.md

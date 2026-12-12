@@ -30,8 +30,8 @@ use std::os::windows::io::RawSocket;
 
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::NetworkManagement::QoS::{
-    QOS_NON_ADAPTIVE_FLOW, QOS_VERSION, QOSAddSocketToFlow, QOSCloseHandle, QOSCreateHandle,
-    QOSTrafficTypeVoice,
+    QOS_NON_ADAPTIVE_FLOW, QOS_TRAFFIC_TYPE, QOS_VERSION, QOSAddSocketToFlow, QOSCloseHandle,
+    QOSCreateHandle, QOSTrafficTypeBackground, QOSTrafficTypeVoice,
 };
 use windows::Win32::Networking::WinSock::{
     AF_INET, IN_ADDR, IN_ADDR_0, SOCKADDR, SOCKADDR_IN, SOCKET,
@@ -66,6 +66,23 @@ impl Drop for QosFlow {
 /// `raw_socket` 来自 `ms-net` 的 `Endpoint::raw_socket()`；`dest` 为对端地址
 /// （`Conn::remote_addr()`）。仅支持 IPv4 目标。
 pub fn add_socket_to_flow(raw_socket: RawSocket, dest: SocketAddr) -> io::Result<QosFlow> {
+    add_socket_with_type(raw_socket, dest, QOSTrafficTypeVoice)
+}
+
+/// 把文件专用连接的 socket 挂到背景类 flow（DSCP CS1/8），让大文件在网络拥塞时
+/// 让路给键鼠（EF）。同样不需要管理员权限。
+pub fn add_socket_to_background_flow(
+    raw_socket: RawSocket,
+    dest: SocketAddr,
+) -> io::Result<QosFlow> {
+    add_socket_with_type(raw_socket, dest, QOSTrafficTypeBackground)
+}
+
+fn add_socket_with_type(
+    raw_socket: RawSocket,
+    dest: SocketAddr,
+    traffic_type: QOS_TRAFFIC_TYPE,
+) -> io::Result<QosFlow> {
     let SocketAddr::V4(v4) = dest else {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -108,7 +125,7 @@ pub fn add_socket_to_flow(raw_socket: RawSocket, dest: SocketAddr) -> io::Result
             handle,
             socket,
             Some(sockaddr_ptr),
-            QOSTrafficTypeVoice,
+            traffic_type,
             Some(QOS_NON_ADAPTIVE_FLOW),
             &mut flow_id,
         )

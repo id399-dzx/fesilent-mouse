@@ -28,11 +28,72 @@ pub(super) const GREEN: Color32 = Color32::from_rgb(22, 163, 74);
 pub(super) const ERROR: Color32 = Color32::from_rgb(220, 38, 38);
 pub(super) const AMBER: Color32 = Color32::from_rgb(217, 119, 6);
 
+/// 窗口背后是否已铺系统原生毛玻璃（macOS `NSVisualEffectView`）。开启后应用背景
+/// 只画一层半透明浅色薄雾，让材质与桌面色彩透出；关闭时保持原不透明底色。
+static NATIVE_MATERIAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(super) fn set_native_material(enabled: bool) {
+    NATIVE_MATERIAL.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(super) fn native_material() -> bool {
+    NATIVE_MATERIAL.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// 原生材质上的极薄浅雾：只压一点点亮度保证文字对比，桌面色彩基本原样透出。
+const MATERIAL_HAZE: Color32 = rgba(245, 247, 252, 38);
+
+/// 卡片统一圆角。
+pub(super) const CARD_RADIUS: u8 = 18;
+
+/// 卡片玻璃底色：原生材质下为半透白（液态玻璃），否则保持近不透明白卡。
+fn card_fill() -> Color32 {
+    if native_material() {
+        rgba(255, 255, 255, 150)
+    } else {
+        rgba(255, 255, 255, 238)
+    }
+}
+
+/// 顶栏/底栏玻璃底色。
+pub(super) fn bar_fill() -> Color32 {
+    if native_material() {
+        rgba(255, 255, 255, 96)
+    } else {
+        rgba(255, 255, 255, 228)
+    }
+}
+
+/// 空间排列点阵画布底色：原生材质下只轻压一层，让卡片玻璃透出。
+pub(super) fn canvas_fill() -> Color32 {
+    if native_material() {
+        rgba(246, 248, 253, 70)
+    } else {
+        SURFACE_SUBTLE
+    }
+}
+
+/// 竖向两色渐变矩形（顶点色插值，无纹理）。
+fn vertical_gradient(painter: &egui::Painter, rect: egui::Rect, top: Color32, bottom: Color32) {
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(rect.left_top(), top);
+    mesh.colored_vertex(rect.right_top(), top);
+    mesh.colored_vertex(rect.left_bottom(), bottom);
+    mesh.colored_vertex(rect.right_bottom(), bottom);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(1, 2, 3);
+    painter.add(egui::Shape::mesh(mesh));
+}
+
 pub(super) fn install(ctx: &egui::Context) {
     let mut style = (*ctx.style()).clone();
     style.visuals = egui::Visuals::light();
     style.visuals.override_text_color = Some(INK);
-    style.visuals.panel_fill = BACKGROUND;
+    style.visuals.panel_fill = if native_material() {
+        Color32::TRANSPARENT
+    } else {
+        BACKGROUND
+    };
     style.visuals.window_fill = Color32::WHITE;
     style.visuals.faint_bg_color = SURFACE_SUBTLE;
     style.visuals.extreme_bg_color = Color32::WHITE;
@@ -212,12 +273,12 @@ pub(super) fn tag_pill(ui: &mut egui::Ui, label: &str, fg: Color32, bg: Color32)
 
 fn card_frame(margin: egui::Margin) -> egui::Frame {
     egui::Frame::new()
-        .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 238))
+        .fill(card_fill())
         .stroke(Stroke::new(
             1.0_f32,
             Color32::from_rgba_unmultiplied(255, 255, 255, 250),
         ))
-        .corner_radius(18)
+        .corner_radius(CARD_RADIUS)
         .inner_margin(margin)
         .shadow(egui::epaint::Shadow {
             offset: [0, 4],
@@ -227,13 +288,126 @@ fn card_frame(margin: egui::Margin) -> egui::Frame {
         })
 }
 
+/// 卡片之间的统一间距（行内列间距与上下间距一致）。
+pub(super) const CARD_GAP: f32 = 12.0;
+
+/// 并排一行中给本列第一张卡片的「撑高」指令：卡片按 `target` 总高度撑满，
+/// 并把自身自然高度报到 `report`，供下一帧取一行中的最大值。
+#[derive(Clone, Copy)]
+struct FillSlot {
+    target: f32,
+    report: egui::Id,
+}
+
+fn fill_slot_id() -> egui::Id {
+    egui::Id::new("fesilent_card_fill_slot")
+}
+
+/// 显示卡片外框；若本列有撑高指令，由第一张卡片消费（嵌套卡片不受影响）。
+fn show_card_frame(
+    ui: &mut egui::Ui,
+    frame: egui::Frame,
+    content: impl FnOnce(&mut egui::Ui),
+) -> egui::Response {
+    let slot = ui.ctx().data_mut(|data| {
+        let slot = data.get_temp::<FillSlot>(fill_slot_id());
+        data.remove::<FillSlot>(fill_slot_id());
+        slot
+    });
+    let chrome = frame.total_margin().sum().y;
+    frame
+        .show(ui, |ui| {
+            let top = ui.cursor().top();
+            if let Some(slot) = slot {
+                ui.set_min_height((slot.target - chrome).max(0.0));
+            }
+            content(ui);
+            if let Some(slot) = slot {
+                let spacing = ui.spacing().item_spacing.y;
+                let natural = (ui.cursor().top() - top - spacing).max(0.0) + chrome;
+                ui.ctx()
+                    .data_mut(|data| data.insert_temp(slot.report, natural));
+            }
+        })
+        .response
+}
+
+/// 一行并排的卡片：宽度够时按 `weights` 分列、各列卡片等高（取自然高度最大值，
+/// 内容顶部对齐）；任一列窄于 `min_col` 时改为上下堆叠。`column(ui, i)` 绘制第 i 列。
+pub(super) fn bento_row(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    weights: &[f32],
+    min_col: f32,
+    mut column: impl FnMut(&mut egui::Ui, usize),
+) {
+    let n = weights.len();
+    if n == 0 {
+        return;
+    }
+    let width = ui.available_width();
+    let total: f32 = weights.iter().sum();
+    let usable = width - CARD_GAP * (n - 1) as f32;
+    let fits = n > 1
+        && weights
+            .iter()
+            .all(|w| usable * w / total.max(f32::EPSILON) >= min_col);
+    if !fits {
+        for i in 0..n {
+            if i > 0 {
+                ui.add_space(CARD_GAP);
+            }
+            column(ui, i);
+        }
+        return;
+    }
+    let id = ui.make_persistent_id(("bento_row", id_salt));
+    let target = ui
+        .ctx()
+        .data(|data| data.get_temp::<f32>(id))
+        .unwrap_or(0.0);
+    let mut naturals = vec![0.0_f32; n];
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = CARD_GAP;
+        for (i, weight) in weights.iter().enumerate() {
+            let col_w = usable * weight / total;
+            let report = id.with(i);
+            ui.ctx().data_mut(|data| data.remove::<f32>(report));
+            let rect = ui
+                .vertical(|ui| {
+                    ui.set_width(col_w);
+                    if target > 0.0 {
+                        ui.ctx().data_mut(|data| {
+                            data.insert_temp(fill_slot_id(), FillSlot { target, report })
+                        });
+                    }
+                    column(ui, i);
+                    // 本列没有卡片消费撑高指令时丢弃，避免串到后面的卡片。
+                    ui.ctx()
+                        .data_mut(|data| data.remove::<FillSlot>(fill_slot_id()));
+                })
+                .response
+                .rect;
+            naturals[i] = ui
+                .ctx()
+                .data(|data| data.get_temp::<f32>(report))
+                .unwrap_or(rect.height());
+        }
+    });
+    let next = naturals.iter().copied().fold(0.0_f32, f32::max);
+    if (next - target).abs() > 0.5 {
+        ui.ctx().data_mut(|data| data.insert_temp(id, next));
+        ui.ctx().request_repaint();
+    }
+}
+
 pub(super) fn card(
     ui: &mut egui::Ui,
     title: &str,
     subtitle: &str,
     content: impl FnOnce(&mut egui::Ui),
 ) {
-    let resp = card_frame(egui::Margin::same(18)).show(ui, |ui| {
+    let resp = show_card_frame(ui, card_frame(egui::Margin::same(18)), |ui| {
         ui.set_min_width(ui.available_width());
         if !title.is_empty() {
             ui.label(medium_text(title, 16.0));
@@ -249,8 +423,8 @@ pub(super) fn card(
     });
     // 外层微发丝玻璃轮廓，与内层高光白边形成双层玻璃切面感
     ui.painter().rect_stroke(
-        resp.response.rect,
-        18,
+        resp.rect,
+        CARD_RADIUS,
         Stroke::new(0.8_f32, Color32::from_rgba_unmultiplied(195, 203, 224, 155)),
         egui::StrokeKind::Outside,
     );
@@ -258,13 +432,13 @@ pub(super) fn card(
 
 /// 无内边距半透玻璃白卡，供顶部带标题栏+下方点阵画布的主角容器使用。
 pub(super) fn card_flush(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) {
-    let resp = card_frame(egui::Margin::ZERO).show(ui, |ui| {
+    let resp = show_card_frame(ui, card_frame(egui::Margin::ZERO), |ui| {
         ui.set_min_width(ui.available_width());
         content(ui);
     });
     ui.painter().rect_stroke(
-        resp.response.rect,
-        18,
+        resp.rect,
+        CARD_RADIUS,
         Stroke::new(0.8_f32, Color32::from_rgba_unmultiplied(195, 203, 224, 155)),
         egui::StrokeKind::Outside,
     );
@@ -290,7 +464,8 @@ pub(super) fn paint_window_backdrop(ctx: &egui::Context) {
         return;
     }
     let painter = ctx.layer_painter(egui::LayerId::background());
-    painter.rect_filled(screen, 0.0, BACKGROUND);
+    let native = native_material();
+    painter.rect_filled(screen, 0.0, if native { MATERIAL_HAZE } else { BACKGROUND });
 
     let draw_orb = |center: Pos2, max_r: f32, rgb: [u8; 3], peak_alpha: f32| {
         let rings = 10;
@@ -308,26 +483,53 @@ pub(super) fn paint_window_backdrop(ctx: &egui::Context) {
         }
     };
 
+    // 原生材质下光晕减半，只作液态玻璃里的淡彩折射，不遮住透出的桌面。
+    let orb_gain = if native { 0.5 } else { 1.0 };
     let w = screen.width();
     let h = screen.height();
     draw_orb(
         screen.min + Vec2::new(w * 0.16, h * 0.14),
         w.max(h) * 0.44,
         [99, 102, 241],
-        20.0,
+        20.0 * orb_gain,
     );
     draw_orb(
         screen.min + Vec2::new(w * 0.84, h * 0.18),
         w.max(h) * 0.40,
         [56, 189, 248],
-        18.0,
+        18.0 * orb_gain,
     );
     draw_orb(
         screen.min + Vec2::new(w * 0.62, h * 0.86),
         w.max(h) * 0.42,
         [168, 85, 247],
-        13.0,
+        13.0 * orb_gain,
     );
+
+    if native {
+        // 液态玻璃高光：顶部一层柔白镜面光由上向下淡出，底部轻微压暗形成厚度，
+        // 顶缘 1pt 亮边模拟玻璃切面反光。
+        let sheen = egui::Rect::from_min_max(
+            screen.min,
+            Pos2::new(screen.right(), screen.top() + h * 0.38),
+        );
+        vertical_gradient(
+            &painter,
+            sheen,
+            rgba(255, 255, 255, 70),
+            rgba(255, 255, 255, 0),
+        );
+        let base = egui::Rect::from_min_max(
+            Pos2::new(screen.left(), screen.bottom() - h * 0.30),
+            screen.max,
+        );
+        vertical_gradient(&painter, base, rgba(40, 48, 80, 0), rgba(40, 48, 80, 16));
+        painter.hline(
+            screen.x_range(),
+            screen.top() + 0.5,
+            Stroke::new(1.0_f32, rgba(255, 255, 255, 150)),
+        );
+    }
 
     // 细腻建筑感微点阵（间距 26pt），让滑动透镜经过时产生肉眼可见的光学放大与边缘折射弯曲
     let step = 26.0;

@@ -9,17 +9,30 @@ use ms_proto::{MouseMove, Msg};
 
 /// 包括首帧；持续移动也须定期回到会话循环处理停止、权限和心跳。
 const MAX_BATCH: usize = 64;
-type ReadResult = Result<Option<Msg>, NetError>;
+/// 已拆出发送时刻的一条消息（v10 带时间戳的移动还原为普通移动）。
+type Stamped = (Msg, Option<u32>);
+type ReadResult = Result<Option<Stamped>, NetError>;
 
 pub struct ReceivedInput {
     pub message: Msg,
     pub coalesced: u64,
+    /// 最终交给引擎的那一帧移动的发送时刻（对端时钟，v10+），用于单程延迟统计。
+    pub sent_us: Option<u32>,
 }
 
 pub struct InputReceiver {
     stream: MsgRecvStream,
     pending: Option<ReadResult>,
     buttons: u8,
+}
+
+/// v10 带时间戳的移动还原成普通移动，其余消息原样返回。所有收移动的入口
+/// （可靠流、数据报）都必须先经过这里：引擎只认识 [`Msg::MouseMove`]。
+pub fn split_stamp(message: Msg) -> Stamped {
+    match message {
+        Msg::MouseMoveStamped(stamped) => (Msg::MouseMove(stamped.plain()), Some(stamped.sent_us)),
+        other => (other, None),
+    }
 }
 
 /// Pending只表示当前没有完整帧，不能在排空阶段等待网络。
@@ -51,9 +64,9 @@ impl InputReceiver {
     ) -> Result<Option<ReceivedInput>, NetError> {
         let first = match self.pending.take() {
             Some(result) => result?,
-            None => self.stream.recv().await?,
+            None => self.stream.recv().await?.map(split_stamp),
         };
-        let Some(message) = first else {
+        let Some((message, mut sent_us)) = first else {
             return Ok(None);
         };
         let Msg::MouseMove(mut latest) = message else {
@@ -73,6 +86,7 @@ impl InputReceiver {
             return Ok(Some(ReceivedInput {
                 message,
                 coalesced: 0,
+                sent_us: None,
             }));
         };
         let mut coalesced = 0;
@@ -83,12 +97,16 @@ impl InputReceiver {
         {
             // 首帧取得之后，所有await都立即Ready；被select取消时不会遗失局部首帧。
             for _ in 1..MAX_BATCH {
-                match poll_once(self.stream.recv()).await {
+                let polled = poll_once(self.stream.recv())
+                    .await
+                    .map(|result| result.map(|message| message.map(split_stamp)));
+                match polled {
                     Poll::Pending => break,
-                    Poll::Ready(Ok(Some(Msg::MouseMove(next))))
+                    Poll::Ready(Ok(Some((Msg::MouseMove(next), stamp))))
                         if finite(&next) && next.seq == latest.seq.wrapping_add(1) =>
                     {
                         latest = next;
+                        sent_us = stamp;
                         coalesced += 1;
                     }
                     Poll::Ready(boundary) => {
@@ -101,6 +119,7 @@ impl InputReceiver {
         Ok(Some(ReceivedInput {
             message: Msg::MouseMove(latest),
             coalesced,
+            sent_us,
         }))
     }
 }
@@ -148,6 +167,33 @@ mod tests {
         .await
         .unwrap();
         (a, b, InputReceiver::new(stream.unwrap()))
+    }
+
+    fn stamped(seq: u32, sent_us: u32) -> Msg {
+        Msg::MouseMoveStamped(ms_proto::MouseMoveStamped {
+            seq,
+            x: seq as f32,
+            y: 20.0,
+            sent_us,
+        })
+    }
+
+    #[test]
+    fn 带时间戳的移动还原为普通移动_其他消息不变() {
+        assert_eq!(split_stamp(stamped(3, 99)), (motion(3), Some(99)));
+        assert_eq!(split_stamp(motion(3)), (motion(3), None));
+        let ping = Msg::from(Ping { seq: 1, t0: 0 });
+        assert_eq!(split_stamp(ping.clone()), (ping, None));
+    }
+
+    #[tokio::test]
+    async fn 带时间戳的移动同样合并并报告尾帧发送时刻() {
+        let (_a, _b, mut receiver) =
+            buffered(&[stamped(1, 100), stamped(2, 200), stamped(3, 300)]).await;
+        let received = receiver.recv(Some(0), true).await.unwrap().unwrap();
+        assert_eq!(received.message, motion(3));
+        assert_eq!(received.coalesced, 2);
+        assert_eq!(received.sent_us, Some(300));
     }
 
     #[tokio::test]

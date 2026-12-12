@@ -147,6 +147,7 @@ impl ScreenInfo for FakeScreen {
     }
 }
 
+#[derive(Clone)]
 struct FakePlatform(Arc<FakeState>);
 
 impl Platform for FakePlatform {
@@ -197,19 +198,29 @@ struct Session {
     commands: mpsc::UnboundedSender<Msg>,
     task: JoinHandle<Result<(), String>>,
     peer_task: JoinHandle<()>,
+    /// 假对端从可靠流收到的消息编号，按到达顺序。
+    peer_received: Arc<Mutex<Vec<u8>>>,
 }
 
 impl Session {
+    /// 对端为旧版（ALPN v1）：全部输入走可靠流、每轮序号从 1 开始。
     async fn start() -> Self {
+        Self::start_with(false).await
+    }
+
+    /// `datagrams`：对端为新版，协商移动数据报（序号跨轮次连续）。
+    async fn start_with(datagrams: bool) -> Self {
         let own_ep = Endpoint::new(
             "127.0.0.1:0".parse().unwrap(),
             &Identity::generate().unwrap(),
         )
         .unwrap();
-        let peer_ep = Endpoint::new(
-            "127.0.0.1:0".parse().unwrap(),
-            &Identity::generate().unwrap(),
-        )
+        let peer_identity = Identity::generate().unwrap();
+        let peer_ep = if datagrams {
+            Endpoint::new("127.0.0.1:0".parse().unwrap(), &peer_identity)
+        } else {
+            Endpoint::new_legacy_v1("127.0.0.1:0".parse().unwrap(), &peer_identity)
+        }
         .unwrap();
         let (own, peer) = tokio::join!(
             own_ep.connect(peer_ep.local_addr().unwrap()),
@@ -220,6 +231,8 @@ impl Session {
         let (commands, mut messages) = mpsc::unbounded_channel::<Msg>();
         let responding = commands.clone();
         let peer_connection = peer.clone();
+        let peer_received = Arc::new(Mutex::new(Vec::new()));
+        let received_log = peer_received.clone();
         let peer_task = tokio::spawn(async move {
             let mut sender = peer_connection.open_msg_stream().await.unwrap();
             sender
@@ -238,6 +251,7 @@ impl Session {
             // 独立读任务持有 recv future，不因测试命令或心跳定时器取消半帧读取。
             let reader = tokio::spawn(async move {
                 while let Ok(Some(message)) = receiver.recv().await {
+                    received_log.lock().unwrap().push(message.msg_type());
                     if let Msg::Ping(ping) = message {
                         let _ = responding.send(Msg::Pong(Pong {
                             seq: ping.seq,
@@ -262,6 +276,7 @@ impl Session {
         let running = Arc::new(AtomicBool::new(true));
         let task = {
             let conn = own.clone();
+            let ep = own_ep.clone();
             let state = state.clone();
             let status = status.clone();
             let running = running.clone();
@@ -277,8 +292,11 @@ impl Session {
                 let mut config = Config::from_args(&args);
                 config.mac_control = true;
                 config.shortcuts_enabled = false;
+                let files_link = Arc::new(crate::xfer::FileLink::new(conn.clone(), None));
                 run_session(
                     &conn,
+                    &ep,
+                    &files_link,
                     &FakePlatform(state),
                     &args,
                     &Arc::new(Mutex::new(config)),
@@ -301,6 +319,7 @@ impl Session {
             commands,
             task,
             peer_task,
+            peer_received,
         }
     }
 
@@ -491,6 +510,252 @@ async fn 会话_移动洪流保持点击落点且不穿越离开与重入边界(
         2,
         "每次入屏保持显式定位"
     );
+    session.running.store(false, Ordering::Release);
+    session.finish(None).await;
+}
+
+#[tokio::test]
+async fn 会话_新版对端移动走数据报_点击落点正确且迟到旧帧被丢弃() {
+    let session = Session::start_with(true).await;
+    assert!(session.own.motion_datagrams() && session.peer.motion_datagrams());
+    let enter = Msg::EnterScreen(ms_proto::EnterScreen {
+        entry_edge: Edge::Left,
+        ratio: 0.5,
+    });
+    session.commands.send(enter.clone()).unwrap();
+    until(|| session.status.control_state() == ms_core::control::ControlState::Controlled).await;
+    let datagram = |seq: u32, x: f32, y: f32| {
+        session
+            .peer
+            .send_datagram(&Msg::MouseMove(ms_proto::MouseMove { seq, x, y }))
+            .unwrap();
+    };
+    for seq in 1..=40 {
+        datagram(seq, seq as f32, 40.0);
+    }
+    until(|| session.state.pointer.lock().unwrap().last() == Some(&PointerCall::Move(40.0, 40.0)))
+        .await;
+    // 点击经可靠流到达：注入前先移到影子位置。
+    for down in [true, false] {
+        session
+            .commands
+            .send(Msg::MouseButton(ms_proto::MouseButton {
+                btn: 0,
+                down,
+                shadow: (55.0, 41.0),
+            }))
+            .unwrap();
+    }
+    session
+        .commands
+        .send(Msg::LeaveScreen(ms_proto::LeaveScreen {}))
+        .unwrap();
+    session.commands.send(enter).unwrap();
+    // 等第二次入屏定位真正执行（数据报可能先于可靠流上的 EnterScreen 到达而被忽略）。
+    until(|| {
+        session
+            .state
+            .pointer
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|call| matches!(call, PointerCall::Warp(..)))
+            .count()
+            == 2
+    })
+    .await;
+    // 新一轮序号延续（41 起）；随后迟到的上一轮旧帧必须丢弃。
+    datagram(41, 300.0, 300.0);
+    until(|| {
+        session.state.pointer.lock().unwrap().last() == Some(&PointerCall::Move(300.0, 300.0))
+    })
+    .await;
+    datagram(39, 700.0, 40.0);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let calls = session.state.pointer.lock().unwrap().clone();
+    let down = calls
+        .iter()
+        .position(|call| *call == PointerCall::Button(true))
+        .unwrap();
+    assert_eq!(calls[down - 1], PointerCall::Move(55.0, 41.0));
+    assert!(
+        !calls.contains(&PointerCall::Move(700.0, 40.0)),
+        "迟到的上一轮数据报不得把光标拉回"
+    );
+    session.running.store(false, Ordering::Release);
+    session.finish(None).await;
+}
+
+#[tokio::test]
+async fn 会话_v10对端带时间戳的移动经数据报和可靠流都能注入() {
+    let session = Session::start_with(true).await;
+    assert!(session.own.move_stamps() && session.peer.move_stamps());
+    session
+        .commands
+        .send(Msg::EnterScreen(ms_proto::EnterScreen {
+            entry_edge: Edge::Left,
+            ratio: 0.5,
+        }))
+        .unwrap();
+    until(|| session.status.control_state() == ms_core::control::ControlState::Controlled).await;
+    let stamped = |seq: u32, x: f32| {
+        Msg::from(ms_proto::MouseMoveStamped {
+            seq,
+            x,
+            y: 40.0,
+            sent_us: seq * 1_000,
+        })
+    };
+    for seq in 1..=20 {
+        session
+            .peer
+            .send_datagram(&stamped(seq, seq as f32))
+            .unwrap();
+    }
+    until(|| session.state.pointer.lock().unwrap().last() == Some(&PointerCall::Move(20.0, 40.0)))
+        .await;
+    // 可靠流上的带时间戳移动（拖动或兜底路径）同样还原为普通移动。
+    session.commands.send(stamped(21, 300.0)).unwrap();
+    until(|| session.state.pointer.lock().unwrap().last() == Some(&PointerCall::Move(300.0, 40.0)))
+        .await;
+    session.running.store(false, Ordering::Release);
+    session.finish(None).await;
+}
+
+#[tokio::test]
+async fn 会话_v3对端互发机型_本端记录对端机型() {
+    let session = Session::start_with(true).await;
+    assert!(session.own.protocol_version() >= 3, "新版之间至少协商到 v3");
+    assert!(session.own.device_info() && session.peer.device_info());
+    until(|| {
+        session.peer_received.lock().unwrap().contains(
+            &Msg::from(ms_proto::DeviceInfo {
+                form: 0,
+                model: String::new(),
+            })
+            .msg_type(),
+        )
+    })
+    .await;
+    let peer_fp = session.own.peer_fingerprint().expect("双向证书");
+    session
+        .commands
+        .send(Msg::DeviceInfo(ms_proto::DeviceInfo {
+            form: 1,
+            model: "ThinkPad X1 Carbon".into(),
+        }))
+        .unwrap();
+    until(|| session.status.peer_model(peer_fp).is_some()).await;
+    let model = session.status.peer_model(peer_fp).unwrap();
+    assert_eq!(model.name, "ThinkPad X1 Carbon");
+    assert_eq!(model.form, crate::device_model::DeviceForm::Laptop);
+    assert!(
+        session.status.peer_model([0; 32]).is_none(),
+        "机型只对应发来它的设备"
+    );
+    session.running.store(false, Ordering::Release);
+    session.finish(None).await;
+}
+
+#[tokio::test]
+async fn 会话_v1对端不会收到机型消息() {
+    let session = Session::start().await;
+    assert_eq!(session.own.protocol_version(), 1);
+    assert!(!session.own.device_info());
+    // 心跳 Ping 到达说明握手后的消息已开始流动，此时仍不应出现 DeviceInfo。
+    until(|| {
+        session
+            .peer_received
+            .lock()
+            .unwrap()
+            .contains(&Msg::from(Ping { seq: 0, t0: 0 }).msg_type())
+    })
+    .await;
+    let device_info = Msg::from(ms_proto::DeviceInfo {
+        form: 0,
+        model: String::new(),
+    })
+    .msg_type();
+    assert!(!session.peer_received.lock().unwrap().contains(&device_info));
+    let device_name = Msg::from(ms_proto::DeviceName {
+        name: String::new(),
+        yours: false,
+    })
+    .msg_type();
+    assert!(!session.peer_received.lock().unwrap().contains(&device_name));
+    session.running.store(false, Ordering::Release);
+    session.finish(None).await;
+}
+
+#[tokio::test]
+async fn 会话_v4对端互通名称_连接时报名_收到改名交给界面_排队的改名随心跳发出() {
+    let session = Session::start_with(true).await;
+    assert!(session.own.name_sync() && session.peer.name_sync());
+    let name_code = Msg::from(ms_proto::DeviceName {
+        name: String::new(),
+        yours: false,
+    })
+    .msg_type();
+    let count_names = || {
+        session
+            .peer_received
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|code| **code == name_code)
+            .count()
+    };
+    // 连接时报上本机名字。
+    until(|| count_names() >= 1).await;
+    let peer_fp = session.own.peer_fingerprint().expect("双向证书");
+    // 对方报来自己的名字（含控制字符与超长部分会被清洗）。
+    session
+        .commands
+        .send(Msg::DeviceName(ms_proto::DeviceName {
+            name: format!("游戏本\u{7}{}", "x".repeat(80)),
+            yours: false,
+        }))
+        .unwrap();
+    // 对方给本机改名。
+    session
+        .commands
+        .send(Msg::DeviceName(ms_proto::DeviceName {
+            name: "书房 Mac".into(),
+            yours: true,
+        }))
+        .unwrap();
+    let mut reported = None;
+    let mut renamed = None;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while reported.is_none() || renamed.is_none() {
+            if let Some(value) = session.status.take_peer_reported_name() {
+                reported = Some(value);
+            }
+            if let Some(value) = session.status.take_local_rename() {
+                renamed = Some(value);
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("名称同步应在 3 秒内送达界面");
+    let (fp, name) = reported.unwrap();
+    assert_eq!(fp, peer_fp);
+    assert!(name.starts_with("游戏本x"));
+    assert_eq!(name.chars().count(), crate::devices::DEVICE_NAME_MAX);
+    assert_eq!(renamed.as_deref(), Some("书房 Mac"));
+    // 界面排队的改名随下一次心跳发出。
+    session.status.queue_name(ms_proto::DeviceName {
+        name: "客厅电脑".into(),
+        yours: true,
+    });
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while count_names() < 2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("排队的改名应随心跳发出");
     session.running.store(false, Ordering::Release);
     session.finish(None).await;
 }

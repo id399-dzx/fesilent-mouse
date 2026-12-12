@@ -1,8 +1,34 @@
 # 开发手册：拖拽文件穿越屏幕传输（Drag-to-Cross File Transfer）
 
-> 状态：**设计阶段，未实现**（用户 2026-06-20 指定：先建目标、写手册和进度文档，
-> 等次日指示再开工）。任务编号 **T-508**。对应需求 **FR-501**（原生拖放，此前列为 P2 打磨项）。
-> 本文件只描述目标与设计方案，不含代码。实现前请先读 CLAUDE.md / SPEC.md / 本文件。
+> 状态：**一期已实现：macOS → Windows**（2026-12-10，用户确认「先隔离文件流量再做拖拽」）。
+> 任务编号 **T-508**，对应需求 **FR-501**。前置 F-1053：文件走低优先级专用连接，键鼠活跃时限速。
+>
+> **一期实际方案**（与下文早期设计相比的取舍）：
+> - 源端 mac 不读选中项、也不建拖放源：系统拖放共用命名 pasteboard（`NSPasteboardNameDrag`），
+>   本机按下左键记 changeCount，穿越边缘时若已变化且含文件即「拖着这些文件」，随即注入 Esc
+>   取消本机拖放（文件回到原处）。见 `platform-macos/drag.rs`、`app/drag.rs`（纯逻辑状态机）。
+> - 协议：ALPN v6 + DragDrop 0x0E `{files: Vec<Uuid>}`，在对端松开左键后经键鼠可靠流发出，
+>   文件流复用 FileOffer（id 与 DragDrop 一致）。
+> - 目标端 Windows：收到 DragDrop 先登记「解析中」，阻塞线程上 `WindowFromPoint` →
+>   资源管理器（`IShellWindows` → `IShellBrowser` → `IFolderView` → `IPersistFolder2`，多标签取
+>   可见标签）或桌面目录；解析不到落默认接收目录。文件直接写入落点，不写剪贴板。
+> - **2026-12-10 双向补全**（真机回报：物理鼠标接 Windows 时两向都拖不动——一期只覆盖了
+>   「源端是控制端」）：
+>   - 源端是被控端（如鼠标接 Windows、在 Mac 上拖起文件拖回 Windows）：ALPN v7 DragHold/DragPull，
+>     Mac 在对端收回控制、注入左键抬起**之前**先 Esc 取消拖放（否则 Finder 会把文件落在 Mac 屏幕边缘），
+>     暂存文件；Windows 本机松手时解析落点并 DragPull，Mac 再发文件。
+>   - Windows 源端：左键拖动超过 8px 后在四条屏幕边放 2px 近透明 OLE 接收条，`DragEnter` 读 `CF_HDROP`；
+>     穿越后 SendInput Esc 取消资源管理器拖放。见 `platform-windows/drag_source.rs`（手写 IDropTarget vtable）。
+>   - macOS 目标端：CGWindowList 判断光标下窗口，Finder 窗口经 osascript 取目录，无窗口即桌面。
+> - **拖动反馈**（真机回报：Windows→Mac 识别和发送都通了，但到了 Mac 上光标旁什么都没有，
+>   看起来像没拖着东西，于是移回了 Windows）：ALPN v8 DragCarry；拖着文件到另一台时，那台光标
+>   右下方显示跟随的文件卡片（多个文件叠层并标数量），松手或回到源端即收起。见 `ui/drag_badge.rs`。
+> - **体验优化**（真机：能拖了但源端弹回、松手无反馈、跟随不顺、落点不准）：
+>   - 不弹回：Windows 用边缘接收条「接住」（`drag_source.rs` WM_COMPLETE/WM_FINISH），macOS 用 UI 的
+>     接收窗口接住（`ui/drop_catcher.rs`），都让源应用以「已复制」正常结束，原文件不动；超时退回 Esc。
+>   - 落地反馈：图标停在落点、进度环、收缩淡出（`DragBadgeState::Landing`）；落地后在文件管理器里选中。
+>   - 跟随：图标窗口启动时预建，120 Hz 跟随。
+>   - 落点：子文件夹命中（Windows UIA / macOS AX）；桌面按松手处摆放。
 
 ## 1. 目标与用户故事
 

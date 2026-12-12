@@ -93,6 +93,66 @@ pub struct ReleaseAll {}
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Suspend {}
 
+/// 本机机型（ALPN v3 起，握手交换 ScreenInfo 之后各发一次）：供对端界面按真实外观绘制。
+/// `form` 用原始编号而非枚举，未来新增外观时旧版本按「未知」处理而不会解码失败：
+/// 0 未知/仅显示器，1 笔记本，2 一体机，3 小主机，4 塔式主机。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceInfo {
+    pub form: u8,
+    /// 展示用型号名（如「MacBook Pro」），发送端截断到 64 字符。
+    pub model: String,
+}
+
+/// 设备名称同步（ALPN v4 起）。`yours = false`：「我的名字是 name」，连接后及本机改名
+/// 时发送；`yours = true`：「我把你改名为 name」，接收端采用为自己的名字后再以
+/// `yours = false` 回报。name 由发送端截断到 40 字符。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceName {
+    pub name: String,
+    pub yours: bool,
+}
+
+/// 本机操作系统（ALPN v9 起，握手时紧随 DeviceInfo 发送）：两端据此判断同系统/跨系统，
+/// 同系统时不交换 Ctrl/Command，两台 Mac 互连时都可主动发起控制。
+/// `os` 用原始编号：0 未知，[`OS_WINDOWS`]，[`OS_MACOS`]，[`OS_LINUX`]；未知编号按 0 处理。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlatformInfo {
+    pub os: u8,
+}
+
+pub const OS_WINDOWS: u8 = 1;
+pub const OS_MACOS: u8 = 2;
+pub const OS_LINUX: u8 = 3;
+
+/// 跨屏拖放落下（ALPN v6 起，经键鼠可靠流、紧跟左键抬起发送）：源端把拖着的文件
+/// 带过屏幕边缘后在对端松手。`files` 为随后各文件流 FileOffer 的 id；接收端按松手时
+/// 光标下的文件夹（资源管理器/Finder 窗口或桌面）落地，不写回剪贴板。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DragDrop {
+    pub files: Vec<Uuid>,
+}
+
+/// 被控端在拖着文件时被交还控制（ALPN v7 起）：用户在被控端拖起文件、拖回控制端屏幕。
+/// 被控端已取消本机拖放并暂存这批文件，`files` 为预分配的文件 id；控制端在本机松开
+/// 左键时求落点并回 [`DragPull`]，被控端才发送文件。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DragHold {
+    pub files: Vec<Uuid>,
+}
+
+/// 控制端拖着文件进入被控端屏幕（ALPN v8 起）：被控端在光标旁显示文件图标，
+/// 收到 DragDrop 或控制权离开时收起。`files` 为文件数。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DragCarry {
+    pub files: u32,
+}
+
+/// 控制端已在本机松手（ALPN v7 起）：请被控端按 `files` 发送暂存的文件。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DragPull {
+    pub files: Vec<Uuid>,
+}
+
 // ── Stream 1 键鼠（可靠有序）──
 
 /// 键盘事件；冗余携带影子坐标，注入端先校正位置（TECH-REVIEW A-4）。
@@ -124,6 +184,28 @@ pub struct MouseMove {
     pub seq: u32,
     pub x: f32,
     pub y: f32,
+}
+
+/// v10：带发送时刻的鼠标移动，语义与 [`MouseMove`] 完全相同，只多一个时间戳。
+/// `sent_us` 是发送端本会话单调时钟的微秒数（u32 回绕）。两端时钟不同步，
+/// 接收端只能用它估计「相对最小值多出的单程延迟」（排队与抖动），不能直接相减当绝对延迟。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct MouseMoveStamped {
+    pub seq: u32,
+    pub x: f32,
+    pub y: f32,
+    pub sent_us: u32,
+}
+
+impl MouseMoveStamped {
+    /// 去掉时间戳，交给既有的移动处理逻辑。
+    pub fn plain(self) -> MouseMove {
+        MouseMove {
+            seq: self.seq,
+            x: self.x,
+            y: self.y,
+        }
+    }
 }
 
 // ── Stream 2 剪贴板 ──

@@ -42,6 +42,10 @@ use tokio::io::ReadBuf;
 /// 在 Wi-Fi WMM 上落到高优先级接入类别。可按需改（如 CS6=48 落到 WMM 语音类）。
 pub const DSCP_EF: u8 = 46;
 
+/// 文件传输专用连接的 DSCP：CS1（低优先级批量流量，值 8），Wi-Fi WMM 映射到背景类。
+/// 让路由器与无线网卡在拥塞时先送键鼠（EF），大文件让路。
+pub const DSCP_CS1: u8 = 8;
+
 /// 把 6 位 DSCP 值放进 IP_TOS 字节的高 6 位（低 2 位留给 ECN）。
 const fn dscp_to_tos(dscp: u8) -> u32 {
     ((dscp & 0x3f) as u32) << 2

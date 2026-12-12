@@ -27,6 +27,7 @@
 
 - **问题**：原文档写"监测钩子存活"，但未给出可行方法。微软文档确认：回调超时（Win10 1709+ 上限固定 1000ms）后钩子被**静默移除，应用无从得知**（[LowLevelKeyboardProc 文档](https://learn.microsoft.com/en-us/windows/win32/winmsg/lowlevelkeyboardproc)）。"检测存活"本身不可实现。
 - **修正**：改为**主动重装策略**——看门狗线程对比"Raw Input 收到事件的时间戳"与"钩子收到事件的时间戳"，若 Raw Input 持续有事件而钩子超过 2s 无事件，判定钩子已被摘除，执行 Unhook+重装。Raw Input 注册（`RIDEV_INPUTSINK`）不会被系统移除，天然适合做参照源。已写入 DEVELOPMENT.md §3.1。
+- **落地状态**：2026-06 写明对策后**未实现**（T-107 标题含「看门狗」却已标完成），直到 2026-12-11 用户回报「键盘时有时无」才由 F-1054 落地（Raw Input 物理按下与钩子对账，连续漏 2 个即重装 + 捕获线程 TIME_CRITICAL）。教训见 docs/RETRO-2026-12.md R4：对策必须对应到任务号并跟踪到落地。
 
 ### A-4 鼠标移动用"相对位移 + 不可靠 Datagram"会产生位置漂移
 
@@ -92,6 +93,42 @@
 - **问题**：屏幕高 H 的合法光标坐标是 `[0, H-1]`；硬件光标被系统钳在 H-1，但合成事件可携带 y=H 的越界坐标。WindowServer 会移动光标，却**不对越界坐标做「边缘唤出」判定**——自动隐藏的程序坞/全屏菜单栏等永远不出现，且无任何报错。影子光标若钳在 `[0, H]` 闭区间（差一），贴边注入即恒为 y=H → Dock「时好时坏」（偶发成功是穿越途中 H-1 过渡事件驻留凑成）。delta 字段、CGWarpMouseCursorPosition 均与此无关（T-610 两轮盲改方向全错的教训）。
 - **定位方法（可复用）**：三步隔离——① 独立小工具 `CGEventPost` 贴边合成事件做变体矩阵（delta/warp/频率组合）；② listen-only CGEventTap 抓真实注入流对比（注意 macOS 15 下 CGWindowList 的 Dock owner 名是本地化的「程序坞」、bounds 被打码但 layer=20 窗口的 `kCGWindowIsOnscreen` 真实可用作 Dock 可见性判定）；③ 用差异变量做判别实验。y=900 恒失败、y=899 恒成功，一次定位（T-616）。
 - **修正**：`core/layout.rs clamp_to_rect` 上界改 `w-1`/`h-1`（发端根治）；`platform-macos/inject.rs mouse_move_to` 注入前防御性钳回 `[bounds, bounds+size-1]`（对端旧版本也不复发）。
+
+### B-12 Windows 隐藏窗口收不到 WM_PAINT（「画完首帧再显示」永远不显示）
+
+- **问题**：winit `request_redraw` 在 Windows 上依赖 WM_PAINT，而隐藏窗口不会收到 WM_PAINT。拖放图标按「先画首帧、画完再显示」实现，在 Windows 上永远停在隐藏态；macOS 不受影响，所以本机看不出（T-508，2026-12-10 真机回报）。
+- **修正**：浮层一律**先显示再重绘**（穿越浮层早已如此，新代码没复用）。新加的透明浮层先照抄 `ui/crossing_overlay.rs` 的显示顺序。
+
+### B-13 winit 0.30 分层窗口与 WGL 透明检测（F-1044 / F-1045）
+
+- **问题**：WGL 不报告 `supports_transparency()`，按它过滤会把唯一可用的 alpha 配置拦掉；`set_cursor_hittest(false)` 给窗口加了 WS_EX_LAYERED 却不调用 SetLayeredWindowAttributes，分层窗口完全不显示。
+- **修正**：按透明能力排序选配置（有 8 位 alpha 即可，DWM 按 alpha 合成）；浮层配置时补调 SetLayeredWindowAttributes。新浮层统一走 `create_gl_window`。
+
+### B-14 平台回调里持锁调用会同步回调本线程的 API → 重入死锁
+
+- **问题**：Windows 窗口过程持有 `Mutex` 时调用 `SetWindowPos`，后者同步向本线程窗口发消息、重入同一窗口过程再次加锁 → 死锁（drag_source，出包前自查拦下）。OLE `IDropTarget` 回调、钩子回调同理。
+- **修正**：锁内只做决定（产出动作枚举），**释放锁后**再操作窗口；COM 回调里不操作窗口，改投递消息。
+
+### B-15 macOS 拖放会话只在「指针移动进入」时更新落点窗口
+
+- **问题**：把接收窗口移到静止光标下再注入左键抬起，拖放会话仍以旧落点结算，不会调用新窗口的 draggingEntered → 接不住（T-508，日志「接收窗口未接住拖放」）。
+- **修正**：窗口就位后在窗口内注入几次轻微拖动，收到 winit HoveredFile 后再原地抬起；未进入则先 Esc 再抬起，绝不让文件落到下面的窗口/桌面。
+
+### B-16 GLSL 运行期才暴露的错误
+
+- **问题**：负底数 `pow` 结果未定义（部分驱动 NaN，F-1051）；`half` 是保留字（图标着色器编译失败）。静态检查与单测都看不到。
+- **修正**：改动着色器或 GL 窗口后，必须本机跑一次预览冒烟（`FESILENT_UI_PREVIEW=mac` + 相应演示变量）并检查日志无「GL error / 不可用」。
+
+### B-17 NSIS 版本资源只接受纯数字四段
+
+- **问题**：`VIProductVersion "0.2.4-dev.0"` 编译失败。
+- **修正**：安装脚本分别传 `VERSION`（展示用）与 `VERSION_NUM`（去掉后缀的 x.y.z）。
+- **另一个坑**：makensis 默认把工作目录切到 .nsi 所在目录，脚本里的相对路径与命令行传入的相对路径都以它为基准（首次 CI 把图标解析成 `scripts\scripts\..`）。脚本内路径写成相对 `scripts\`，命令行的 EXE / OUTFILE 传绝对路径。本机无 NSIS 时这类错误只能等 CI 暴露——要改安装脚本，先在本机装 makensis 编一次。
+
+### B-18 推送 `.github/workflows` 需令牌带 `workflow` 权限；gh 设备授权需在终端完成轮询
+
+- **问题**：OAuth 令牌只有 `repo` 时推送工作流改动被拒；`gh auth refresh -s workflow` 显示验证码后要在终端按回车才开始轮询，关掉终端或没回车即授权无效，三轮往返才成功。
+- **修正**：改工作流前先 `gh auth status` 确认 scopes；需要授权时在后台运行 `echo | gh auth refresh -h github.com -s workflow` 并把验证码交给用户在浏览器输入，进程自行等待结果。
 
 ---
 

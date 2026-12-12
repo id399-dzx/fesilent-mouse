@@ -9,6 +9,8 @@
 //! 启动注入系统 CJK 字体（mac PingFang / Windows 雅黑），否则中文显示为豆腐块。
 
 use std::num::NonZeroU32;
+
+use glutin::config::GlConfig as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -35,6 +37,10 @@ use crate::diag;
 use crate::status::{ConnStatus, ConnectionPhase};
 use crate::transfers::{self, Dir, Phase};
 
+mod crossing_overlay;
+mod drag_badge;
+#[cfg(target_os = "macos")]
+mod drop_catcher;
 mod views;
 
 /// 独立 UI 预览不读取用户设置、不发起连接，也不申请输入权限。
@@ -45,6 +51,123 @@ fn preview_platform(value: Option<&str>) -> Option<bool> {
         Some("1") => Some(cfg!(target_os = "macos")),
         _ => None,
     }
+}
+
+/// 预览素材采集：设置 FESILENT_UI_CAPTURE_DIR 后，若目录里出现 `request` 文件
+/// （内容为输出文件名），下一帧绘制完成后读回帧缓冲（物理像素、带透明度）存成 PNG，
+/// 然后删除请求文件。仅预览模式调用。
+fn capture_frame_if_requested(gl: Option<&egui_glow::glow::Context>, window: &Window) {
+    use egui_glow::glow::HasContext as _;
+    let Some(dir) = std::env::var_os("FESILENT_UI_CAPTURE_DIR").map(PathBuf::from) else {
+        return;
+    };
+    let request = dir.join("request");
+    let Ok(name) = std::fs::read_to_string(&request) else {
+        return;
+    };
+    let _ = std::fs::remove_file(&request);
+    let Some(gl) = gl else {
+        return;
+    };
+    let size = window.inner_size();
+    let (w, h) = (size.width as usize, size.height as usize);
+    let mut pixels = vec![0u8; w * h * 4];
+    // SAFETY: 主窗口上下文为当前上下文（刚完成 paint）；缓冲区大小正好容纳 w×h RGBA。
+    unsafe {
+        gl.pixel_store_i32(egui_glow::glow::PACK_ALIGNMENT, 1);
+        gl.read_pixels(
+            0,
+            0,
+            w as i32,
+            h as i32,
+            egui_glow::glow::RGBA,
+            egui_glow::glow::UNSIGNED_BYTE,
+            egui_glow::glow::PixelPackData::Slice(Some(&mut pixels)),
+        );
+    }
+    // GL 原点在左下：逐行翻转；帧缓冲是预乘 alpha，转回直通 alpha 写 PNG。
+    let mut rows = Vec::with_capacity(w * h * 4);
+    for y in (0..h).rev() {
+        for px in pixels[y * w * 4..(y + 1) * w * 4].as_chunks::<4>().0 {
+            let a = px[3];
+            let un = |c: u8| -> u8 {
+                if a == 0 {
+                    0
+                } else {
+                    ((u16::from(c) * 255 + u16::from(a) / 2) / u16::from(a)).min(255) as u8
+                }
+            };
+            rows.extend_from_slice(&[un(px[0]), un(px[1]), un(px[2]), a]);
+        }
+    }
+    let path = dir.join(name.trim());
+    let result = std::fs::File::create(&path)
+        .map_err(|e| e.to_string())
+        .and_then(|file| {
+            let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), w as u32, h as u32);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder
+                .write_header()
+                .and_then(|mut writer| writer.write_image_data(&rows))
+                .map_err(|e| e.to_string())
+        });
+    match result {
+        Ok(()) => {
+            tracing::info!(target: "mouseshare::ui", path = %path.display(), w, h, "已采集预览帧")
+        }
+        Err(error) => tracing::warn!(target: "mouseshare::ui", %error, "采集预览帧失败"),
+    }
+}
+
+/// 宣传片场景（虚构）：已配对的书房 Mac、未配对的客厅 iMac、正在使用的会议室电脑。
+fn populate_promo_nearby(status: &ConnStatus) {
+    for (id, name, model, form, os, busy, ip) in [
+        (
+            "01".repeat(16),
+            "书房 Mac",
+            "Mac mini",
+            3,
+            "macos",
+            false,
+            "192.168.1.32",
+        ),
+        (
+            "c3".repeat(16),
+            "客厅 iMac",
+            "iMac",
+            2,
+            "macos",
+            false,
+            "192.168.1.41",
+        ),
+        (
+            "e7".repeat(16),
+            "会议室电脑",
+            "Windows 台式机",
+            4,
+            "windows",
+            true,
+            "192.168.1.57",
+        ),
+    ] {
+        status.upsert_nearby(ms_net::PeerInfo {
+            device_id: id,
+            name: name.into(),
+            proto_ver: 4,
+            addrs: vec![ip.parse().unwrap_or(std::net::IpAddr::from([127, 0, 0, 1]))],
+            port: 53728,
+            model: Some(model.into()),
+            form: Some(form),
+            os: Some(os.into()),
+            busy,
+        });
+    }
+}
+
+/// 宣传片素材场景（仅预览模式下生效）：全部名称、机型与地址为虚构数据。
+fn preview_promo() -> bool {
+    std::env::var("FESILENT_UI_PREVIEW_PROMO").ok().as_deref() == Some("1")
 }
 
 pub(crate) fn ui_preview_enabled() -> bool {
@@ -82,6 +205,27 @@ struct GlutinWindowContext {
     gl_context: glutin::context::PossiblyCurrentContext,
     gl_display: glutin::display::Display,
     gl_surface: glutin::surface::Surface<glutin::surface::WindowSurface>,
+    /// 窗口背后已铺系统原生材质：清屏为全透明。
+    native_material: bool,
+}
+
+/// 在 macOS 窗口内容之下铺系统原生毛玻璃；其他平台或失败时返回 false。
+fn install_native_material(window: &Window) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        use winit::raw_window_handle::RawWindowHandle;
+        if let Ok(handle) = window.window_handle()
+            && let RawWindowHandle::AppKit(appkit) = handle.as_raw()
+        {
+            return ms_platform_macos::window::install_window_material(appkit.ns_view.as_ptr());
+        }
+        false
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = window;
+        false
+    }
 }
 
 impl GlutinWindowContext {
@@ -89,9 +233,8 @@ impl GlutinWindowContext {
     ///
     /// # Safety
     /// 调用 glutin 的 GL 上下文/表面创建 FFI；入参均由本函数构造的合法句柄。
-    // GUI 初始化失败即程序不可用，此处 unwrap/expect 直接 panic 可接受
-    #[allow(clippy::unwrap_used, clippy::expect_used)]
-    unsafe fn new(event_loop: &ActiveEventLoop) -> Self {
+    /// 任一步失败返回错误：调用方改为仅托盘运行，互控照常可用，不再直接崩溃。
+    unsafe fn new(event_loop: &ActiveEventLoop) -> Result<Self, String> {
         let mut win_attrs = Window::default_attributes()
             .with_resizable(true)
             .with_inner_size(winit::dpi::LogicalSize::new(920.0, 700.0))
@@ -99,6 +242,18 @@ impl GlutinWindowContext {
             .with_title("Fesilent Mouse")
             .with_window_icon(load_window_icon())
             .with_visible(false);
+        // macOS：透明窗口 + 透明 GL 表面，内容之下再铺系统原生毛玻璃。
+        let want_material = cfg!(target_os = "macos");
+        if want_material {
+            win_attrs = win_attrs.with_transparent(true);
+        }
+        // 自测用：MS_UI_SIZE="w,h" 指定窗口初始尺寸（检查自适应布局）；发布无此 env 不生效
+        if let Some(p) = std::env::var_os("MS_UI_SIZE").and_then(|s| s.into_string().ok()) {
+            let mut it = p.split(',').filter_map(|x| x.trim().parse::<f64>().ok());
+            if let (Some(w), Some(h)) = (it.next(), it.next()) {
+                win_attrs = win_attrs.with_inner_size(winit::dpi::LogicalSize::new(w, h));
+            }
+        }
         // 自测用：MS_UI_POS="x,y" 指定窗口位置（避开遮挡好截图）；发布无此 env 不生效
         if let Some(p) = std::env::var_os("MS_UI_POS").and_then(|s| s.into_string().ok()) {
             let mut it = p.split(',').filter_map(|x| x.trim().parse::<f64>().ok());
@@ -111,20 +266,35 @@ impl GlutinWindowContext {
             .prefer_hardware_accelerated(None)
             .with_depth_size(0)
             .with_stencil_size(0)
-            .with_transparency(false);
+            .with_alpha_size(if want_material { 8 } else { 0 })
+            .with_transparency(want_material);
 
         let (mut window, gl_config) = glutin_winit::DisplayBuilder::new()
             .with_preference(glutin_winit::ApiPreference::FallbackEgl)
             .with_window_attributes(Some(win_attrs.clone()))
             .build(event_loop, template, |mut it| {
-                it.next().expect("无可用 GL 配置")
+                // glutin 保证候选迭代器非空；无候选时 build 本身已返回错误。
+                #[allow(clippy::expect_used)]
+                let first = it.next().expect("无可用 GL 配置");
+                // 需要原生材质时优先选支持透明的配置；没有则用第一个（保持不透明）。
+                if want_material && first.supports_transparency() != Some(true) {
+                    it.find(|config| config.supports_transparency() == Some(true))
+                        .unwrap_or(first)
+                } else {
+                    first
+                }
             })
-            .expect("创建 GL 配置失败");
+            .map_err(|e| format!("创建 GL 配置失败：{e}"))?;
 
         let gl_display = gl_config.display();
-        let raw = window
-            .as_ref()
-            .map(|w| w.window_handle().expect("取窗口句柄失败").as_raw());
+        let raw = match window.as_ref() {
+            Some(w) => Some(
+                w.window_handle()
+                    .map_err(|e| format!("取窗口句柄失败：{e}"))?
+                    .as_raw(),
+            ),
+            None => None,
+        };
         let ctx_attrs = glutin::context::ContextAttributesBuilder::new().build(raw);
         let fallback_attrs = glutin::context::ContextAttributesBuilder::new()
             .with_context_api(glutin::context::ContextApi::Gles(None))
@@ -134,19 +304,23 @@ impl GlutinWindowContext {
             gl_display
                 .create_context(&gl_config, &ctx_attrs)
                 .or_else(|_| gl_display.create_context(&gl_config, &fallback_attrs))
-                .expect("创建 GL 上下文失败")
+                .map_err(|e| format!("创建 GL 上下文失败：{e}"))?
         };
 
-        let window = window.take().unwrap_or_else(|| {
-            glutin_winit::finalize_window(event_loop, win_attrs.clone(), &gl_config)
-                .expect("finalize_window 失败")
-        });
+        let window = match window.take() {
+            Some(window) => window,
+            None => glutin_winit::finalize_window(event_loop, win_attrs.clone(), &gl_config)
+                .map_err(|e| format!("创建窗口失败：{e}"))?,
+        };
 
         let (w, h): (u32, u32) = window.inner_size().into();
         let surf_attrs =
             glutin::surface::SurfaceAttributesBuilder::<glutin::surface::WindowSurface>::new()
                 .build(
-                    window.window_handle().expect("取窗口句柄失败").as_raw(),
+                    window
+                        .window_handle()
+                        .map_err(|e| format!("取窗口句柄失败：{e}"))?
+                        .as_raw(),
                     NonZeroU32::new(w).unwrap_or(NonZeroU32::MIN),
                     NonZeroU32::new(h).unwrap_or(NonZeroU32::MIN),
                 );
@@ -154,22 +328,29 @@ impl GlutinWindowContext {
         let gl_surface = unsafe {
             gl_display
                 .create_window_surface(&gl_config, &surf_attrs)
-                .expect("创建 GL 表面失败")
+                .map_err(|e| format!("创建 GL 表面失败：{e}"))?
         };
         let gl_context = not_current
             .make_current(&gl_surface)
-            .expect("make_current 失败");
+            .map_err(|e| format!("激活 GL 上下文失败：{e}"))?;
         let _ = gl_surface.set_swap_interval(
             &gl_context,
             glutin::surface::SwapInterval::Wait(NonZeroU32::MIN),
         );
 
-        Self {
+        let native_material = want_material
+            && gl_config.supports_transparency() == Some(true)
+            && install_native_material(&window);
+        if want_material && !native_material {
+            tracing::info!(target: "mouseshare::ui", "原生材质不可用，使用不透明背景");
+        }
+        Ok(Self {
             window,
             gl_context,
             gl_display,
             gl_surface,
-        }
+            native_material,
+        })
     }
 
     fn window(&self) -> &Window {
@@ -186,6 +367,12 @@ impl GlutinWindowContext {
 
     fn swap_buffers(&self) {
         let _ = self.gl_surface.swap_buffers(&self.gl_context);
+    }
+
+    /// 穿越浮层有自己的 GL 上下文；主窗口每次绘制前切回自己的上下文。
+    fn make_current(&self) {
+        use glutin::context::PossiblyCurrentGlContext as _;
+        let _ = self.gl_context.make_current(&self.gl_surface);
     }
 
     fn get_proc_address(&self, addr: &std::ffi::CStr) -> *const std::ffi::c_void {
@@ -247,6 +434,46 @@ impl DaemonHandle {
                     ConnectionPhase::Discovering
                 },
             );
+            if preview_promo() {
+                populate_promo_nearby(&self.status);
+            } else if std::env::var("FESILENT_UI_PREVIEW_DEVICES").ok().as_deref() == Some("1") {
+                // 预览样例：一台已配对、一台未配对、一台旧版本且正在使用。
+                for (id, name, model, form, os, busy) in [
+                    (
+                        "01".repeat(16),
+                        "书房电脑 · 预览",
+                        Some("ThinkPad X1 Carbon"),
+                        Some(1),
+                        Some("windows"),
+                        false,
+                    ),
+                    (
+                        "c3".repeat(16),
+                        "客厅 iMac · 预览",
+                        Some("iMac"),
+                        Some(2),
+                        Some("macos"),
+                        false,
+                    ),
+                    ("e7".repeat(16), "Fesilent Mouse", None, None, None, true),
+                ] {
+                    self.status.upsert_nearby(ms_net::PeerInfo {
+                        device_id: id,
+                        name: name.into(),
+                        proto_ver: 1,
+                        addrs: vec![
+                            "192.168.3.20"
+                                .parse()
+                                .unwrap_or(std::net::IpAddr::from([127, 0, 0, 1])),
+                        ],
+                        port: 53728,
+                        model: model.map(str::to_owned),
+                        form,
+                        os: os.map(str::to_owned),
+                        busy,
+                    });
+                }
+            }
             return;
         }
         let Ok(mut cfg) = self.config.lock().map(|c| c.clone()) else {
@@ -571,8 +798,77 @@ fn load_window_icon() -> Option<winit::window::Icon> {
 }
 
 fn load_tray_icon() -> Option<Icon> {
-    let (rgba, width, height) = load_icon_rgba(include_bytes!("../icons/tray.png"))?;
+    tray_icon_for(TrayActivity::Idle)
+}
+
+/// 菜单栏/托盘图标所表达的连接与控制状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrayActivity {
+    Idle,
+    Connected,
+    Controlling,
+    Controlled,
+}
+
+impl TrayActivity {
+    fn from_status(connected: bool, state: ms_core::control::ControlState) -> Self {
+        use ms_core::control::ControlState;
+        match (connected, state) {
+            (false, _) => Self::Idle,
+            (true, ControlState::Remote) => Self::Controlling,
+            (true, ControlState::Controlled) => Self::Controlled,
+            (true, ControlState::Local) => Self::Connected,
+        }
+    }
+
+    fn tooltip(self) -> &'static str {
+        match self {
+            Self::Idle => "Fesilent Mouse · 未连接",
+            Self::Connected => "Fesilent Mouse · 已连接，键鼠在本机",
+            Self::Controlling => "Fesilent Mouse · 正在控制对端电脑",
+            Self::Controlled => "Fesilent Mouse · 正被对端电脑控制",
+        }
+    }
+
+    /// 键鼠正在跨机使用时图标右下角亮一个小圆点，一眼可见当前输入落在哪台电脑。
+    fn shows_dot(self) -> bool {
+        matches!(self, Self::Controlling | Self::Controlled)
+    }
+}
+
+fn tray_icon_for(activity: TrayActivity) -> Option<Icon> {
+    let (mut rgba, width, height) = load_icon_rgba(include_bytes!("../icons/tray.png"))?;
+    if activity.shows_dot() {
+        draw_activity_dot(&mut rgba, width, height);
+    }
     Icon::from_rgba(rgba, width, height).ok()
+}
+
+/// 在图标右下角画实心圆点，外圈留透明间隙与原图形分开（mac 模板图标只用 alpha）。
+fn draw_activity_dot(rgba: &mut [u8], width: u32, height: u32) {
+    let size = width.min(height) as f32;
+    let radius = size * 0.13;
+    let gap = size * 0.06;
+    let cx = width as f32 - radius - 1.0;
+    let cy = height as f32 - radius - 1.0;
+    for y in 0..height {
+        for x in 0..width {
+            let dx = x as f32 + 0.5 - cx;
+            let dy = y as f32 + 0.5 - cy;
+            let distance = (dx * dx + dy * dy).sqrt();
+            let index = ((y * width + x) * 4) as usize;
+            let Some(pixel) = rgba.get_mut(index..index + 4) else {
+                continue;
+            };
+            if distance <= radius {
+                // 抗锯齿边缘：最外 1px 按覆盖比例过渡。
+                let alpha = ((radius - distance + 0.5).clamp(0.0, 1.0) * 255.0) as u8;
+                pixel.copy_from_slice(&[52, 199, 89, alpha.max(pixel[3].min(alpha))]);
+            } else if distance <= radius + gap {
+                pixel[3] = 0;
+            }
+        }
+    }
 }
 
 /// 构建一份托盘菜单（toggle 文字随 running 变）。
@@ -632,6 +928,15 @@ enum UserEvent {
     LocalAddressesChanged(Vec<String>),
     /// 首次配对需核对短认证串，窗口隐藏时也必须能发现请求。
     PairingRequested,
+    /// 连接或控制方向变化：更新菜单栏/托盘图标与提示。
+    TrayActivity(TrayActivity),
+    /// 光标刚穿过屏幕边界，落点为本机平台坐标：播放穿越提示。
+    Crossing(f64, f64),
+    /// 跨屏拖放图标状态（T-508）。
+    DragBadge(crate::status::DragBadgeState),
+    /// macOS：把本机正在进行的拖放交给接收窗口「接住」（T-508）。
+    #[cfg(target_os = "macos")]
+    CatchDrop,
     QuitReady,
 }
 
@@ -641,6 +946,19 @@ struct App {
     first_run: bool,
     // GUI（resumed 时创建）
     gl_window: Option<GlutinWindowContext>,
+    /// 穿越提示浮层（首次穿越时创建）；创建失败后不再重试。
+    crossing_overlay: Option<crossing_overlay::CrossingOverlay>,
+    crossing_overlay_failed: bool,
+    /// 当前绑定的是浮层的 GL 上下文：只在两个窗口之间切换时才 make_current
+    /// （Windows WGL 上重复 make_current 也会触发驱动同步）。
+    /// 当前 GL 上下文属于哪个浮层（None = 主窗口）。各窗口绘制前据此决定是否切换上下文。
+    current_overlay: Option<OverlayKind>,
+    drag_badge: Option<drag_badge::DragBadge>,
+    drag_badge_failed: bool,
+    #[cfg(target_os = "macos")]
+    drop_catcher: Option<drop_catcher::DropCatcher>,
+    /// 主窗口自己的下一次唤醒时间：浮层定时器把事件循环叫醒时，主窗口未到期就不重绘。
+    main_wake_at: Option<std::time::Instant>,
     gl: Option<Arc<egui_glow::glow::Context>>,
     egui_glow: Option<egui_glow::EguiGlow>,
     tray: Option<TrayIcon>,
@@ -693,7 +1011,29 @@ impl App {
         if let Some(port) = args.port.filter(|port| *port != 0) {
             cfg.port = Some(port);
         }
-        if ui_preview && std::env::var("FESILENT_UI_PREVIEW_DEVICES").ok().as_deref() == Some("1") {
+        if ui_preview && preview_promo() {
+            // 宣传片场景（虚构）：本机为 Windows 笔记本，右侧是书房 Mac，左侧是会议室电脑。
+            crate::device_model::set_local_for_preview(crate::device_model::DeviceModel {
+                form: crate::device_model::DeviceForm::Laptop,
+                name: "Windows 笔记本".into(),
+            });
+            crate::device_model::set_computer_name_for_preview("DESKTOP-PROMO");
+            cfg.device_name = Some("我的笔记本".into());
+            cfg.onboarding_done = true;
+            for (fingerprint, name, side) in [
+                ([1; 32], "书房 Mac", ms_proto::Edge::Right),
+                ([0xe7; 32], "会议室电脑", ms_proto::Edge::Left),
+            ] {
+                let _ = cfg
+                    .devices
+                    .upsert_authenticated(fingerprint, name, None, side);
+            }
+            let _ = cfg
+                .devices
+                .select(&ms_core::topology::DeviceId::from_fingerprint([1; 32]).to_string());
+        } else if ui_preview
+            && std::env::var("FESILENT_UI_PREVIEW_DEVICES").ok().as_deref() == Some("1")
+        {
             for (fingerprint, name, side) in [
                 ([1; 32], "书房电脑 · 预览", ms_proto::Edge::Right),
                 ([2; 32], "笔记本 · 预览", ms_proto::Edge::Left),
@@ -716,6 +1056,21 @@ impl App {
                     handle.running.store(true, Ordering::Release);
                     handle.status.set_connected(true);
                     handle.status.set_rtt_ms(3);
+                    if preview_promo() {
+                        populate_promo_nearby(&handle.status);
+                        handle.status.set_peer_fingerprint([1; 32]);
+                        handle.status.set_peer_model(
+                            [1; 32],
+                            crate::device_model::DeviceModel {
+                                form: crate::device_model::DeviceForm::CompactDesktop,
+                                name: "Mac mini".into(),
+                            },
+                        );
+                        handle.status.set_screens(crate::status::ScreenPair {
+                            local: (1600.0, 1000.0),
+                            peer: (2560.0, 1440.0),
+                        });
+                    }
                 }
                 Some("reconnecting") => {
                     handle.running.store(true, Ordering::Release);
@@ -736,6 +1091,14 @@ impl App {
             args,
             first_run,
             gl_window: None,
+            crossing_overlay: None,
+            crossing_overlay_failed: false,
+            current_overlay: None,
+            drag_badge: None,
+            drag_badge_failed: false,
+            #[cfg(target_os = "macos")]
+            drop_catcher: None,
+            main_wake_at: None,
             gl: None,
             egui_glow: None,
             tray: None,
@@ -765,6 +1128,14 @@ impl App {
             instance_accepting: None,
             ui_preview,
         }
+    }
+
+    /// 本机能否从屏幕边缘主动发起控制：非 Mac 可以；Mac 需用户打开「允许这台 Mac 主动
+    /// 控制对端」，或对端也是 Mac（两台 Mac 互连时没有 Windows 作主控，自动允许）。
+    fn can_initiate_here(&self, cfg: &Config) -> bool {
+        !self.is_mac_ui()
+            || cfg.mac_control
+            || self.handle.status.peer_os() == Some(ms_proto::OS_MACOS)
     }
 
     fn is_mac_ui(&self) -> bool {
@@ -933,6 +1304,7 @@ impl App {
                 }
             }
         }
+        self.apply_name_sync();
         if !self.window_visible || self.window_occluded {
             // 窗口隐藏或被完全遮挡：只同步托盘菜单与后台操作结果，不跑布局、不拷贝帧缓冲。
             self.set_toggle_text(self.handle.is_running());
@@ -942,16 +1314,27 @@ impl App {
         else {
             return;
         };
+        if self.current_overlay.is_some() {
+            gl_window.make_current();
+            self.current_overlay = None;
+        }
         egui_glow.run(gl_window.window(), |ctx| self.draw(ctx));
         if let Some(gl) = &self.gl {
             use egui_glow::glow::HasContext as _;
             // SAFETY: gl 由 resumed 初始化，当前上下文有效
             unsafe {
-                gl.clear_color(0.961, 0.965, 0.973, 1.0);
+                if gl_window.native_material {
+                    gl.clear_color(0.0, 0.0, 0.0, 0.0);
+                } else {
+                    gl.clear_color(0.961, 0.965, 0.973, 1.0);
+                }
                 gl.clear(egui_glow::glow::COLOR_BUFFER_BIT);
             }
         }
         egui_glow.paint(gl_window.window());
+        if self.ui_preview {
+            capture_frame_if_requested(self.gl.as_deref(), gl_window.window());
+        }
         gl_window.swap_buffers();
         if self.hide_requested {
             self.hide_requested = false;
@@ -964,13 +1347,31 @@ impl App {
     }
 }
 
-impl ApplicationHandler<UserEvent> for App {
-    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.egui_glow.is_some() {
-            return;
+/// 托盘菜单（初始「启用互控」；切换时整体重建，见 set_toggle_text）。
+fn build_tray() -> Option<TrayIcon> {
+    let mut tb = TrayIconBuilder::new()
+        .with_menu(Box::new(build_tray_menu(false)))
+        .with_tooltip("Fesilent Mouse");
+    if let Some(ic) = load_tray_icon() {
+        tb = tb.with_icon(ic);
+    }
+    match tb.build() {
+        Ok(t) => {
+            // mac 菜单栏：模板图标，系统按深/浅色模式自动反色（只用 alpha 形状）
+            #[cfg(target_os = "macos")]
+            t.set_icon_as_template(true);
+            Some(t)
         }
-        // SAFETY: 在 resumed（事件循环活跃）中创建 GL 上下文
-        let gl_window = unsafe { GlutinWindowContext::new(event_loop) };
+        Err(e) => {
+            tracing::error!(target: "mouseshare::ui", error = %e, "托盘创建失败");
+            None
+        }
+    }
+}
+
+impl App {
+    /// 用已创建的 GL 窗口初始化 egui；返回是否需要立即显示设置窗口。
+    fn init_gui(&mut self, event_loop: &ActiveEventLoop, gl_window: GlutinWindowContext) -> bool {
         // SAFETY: 用 glutin 的 proc 加载器构造 glow 上下文
         let gl = unsafe {
             egui_glow::glow::Context::from_loader_function(|s| {
@@ -979,10 +1380,20 @@ impl ApplicationHandler<UserEvent> for App {
                     .unwrap_or(std::ptr::null())
             })
         };
+        crossing_overlay::log_gl_renderer(&gl, "主窗口");
         let gl = Arc::new(gl);
         let egui_glow = egui_glow::EguiGlow::new(event_loop, gl.clone(), None, None, true);
         install_cjk_font(&egui_glow.egui_ctx);
-        views::install_theme(&egui_glow.egui_ctx);
+        // 预览素材采集：FESILENT_UI_ZOOM=2 以 2 倍像素渲染同一布局（1x 显示器上取得高清素材）。
+        if self.ui_preview
+            && let Some(zoom) = std::env::var("FESILENT_UI_ZOOM")
+                .ok()
+                .and_then(|v| v.parse::<f32>().ok())
+                .filter(|z| (0.5..=4.0).contains(z))
+        {
+            egui_glow.egui_ctx.set_zoom_factor(zoom);
+        }
+        views::install_theme(&egui_glow.egui_ctx, gl_window.native_material);
 
         // egui 请求重绘 → 经 proxy 转成 UserEvent::Repaint
         let proxy = self.proxy.clone();
@@ -991,26 +1402,6 @@ impl ApplicationHandler<UserEvent> for App {
             .set_request_repaint_callback(move |info| {
                 let _ = proxy.send_event(UserEvent::Repaint(info.delay));
             });
-
-        // 托盘菜单（初始「启用互控」；切换时整体重建，见 set_toggle_text）
-        let mut tb = TrayIconBuilder::new()
-            .with_menu(Box::new(build_tray_menu(false)))
-            .with_tooltip("Fesilent Mouse");
-        if let Some(ic) = load_tray_icon() {
-            tb = tb.with_icon(ic);
-        }
-        let tray = match tb.build() {
-            Ok(t) => {
-                // mac 菜单栏：模板图标，系统按深/浅色模式自动反色（只用 alpha 形状）
-                #[cfg(target_os = "macos")]
-                t.set_icon_as_template(true);
-                Some(t)
-            }
-            Err(e) => {
-                tracing::error!(target: "mouseshare::ui", error = %e, "托盘创建失败");
-                None
-            }
-        };
 
         let show_window = self.ui_preview
             || self.first_run
@@ -1023,8 +1414,162 @@ impl ApplicationHandler<UserEvent> for App {
         self.gl_window = Some(gl_window);
         self.gl = Some(gl);
         self.egui_glow = Some(egui_glow);
-        self.tray = tray;
-        if self.activation_pending {
+        show_window
+    }
+}
+
+impl App {
+    /// 应用守护线程收到的名称同步：对方报来的自己的名字、对方给本机起的新名字。
+    /// 窗口隐藏时也在后台轮询里执行，直接保存设置。
+    fn apply_name_sync(&mut self) {
+        let peer = self.handle.status.take_peer_reported_name();
+        let local = self.handle.status.take_local_rename();
+        if peer.is_none() && local.is_none() {
+            return;
+        }
+        let mut cfg = self
+            .config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let mut changed = false;
+        if let Some((fingerprint, name)) = peer {
+            changed |= cfg.devices.apply_peer_name(fingerprint, &name);
+        }
+        if let Some(name) = local {
+            if cfg.device_name.as_deref() != Some(name.as_str()) {
+                cfg.device_name = Some(name.clone());
+                changed = true;
+                self.connection_notice = Some(format!("对方把本机改名为「{name}」。"));
+            }
+            // 采用后以新名字回报，对方据此确认同步完成。
+            self.handle.status.queue_name(ms_proto::DeviceName {
+                name: cfg.local_display_name(),
+                yours: false,
+            });
+        }
+        if changed {
+            self.store_config(&cfg);
+        }
+    }
+
+    /// 预先创建拖放图标窗口：首次拖到本机时不必当场建 GL 上下文（会卡一下）。
+    fn ensure_drag_badge(&mut self, event_loop: &ActiveEventLoop) {
+        // 主窗口建好之前不建：各窗口 GL 上下文的切换以主窗口为基准。
+        if self.drag_badge.is_none() && !self.drag_badge_failed && self.gl_window.is_some() {
+            // SAFETY: 在事件循环回调（主线程、循环活跃）中创建图标窗口的 GL 上下文。
+            match unsafe { drag_badge::DragBadge::new(event_loop) } {
+                Ok(badge) => {
+                    self.drag_badge = Some(badge);
+                    self.current_overlay = Some(OverlayKind::Badge);
+                }
+                Err(error) => {
+                    tracing::warn!(target: "mouseshare::ui", %error, "拖放图标不可用，本次运行不再尝试");
+                    self.drag_badge_failed = true;
+                    // 失败前可能已切到新窗口的 GL 上下文：让主窗口下次绘制前切回。
+                    self.current_overlay = Some(OverlayKind::Badge);
+                }
+            }
+        }
+    }
+
+    fn show_drag_badge(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        state: crate::status::DragBadgeState,
+    ) {
+        if state == crate::status::DragBadgeState::Hidden && self.drag_badge.is_none() {
+            return;
+        }
+        self.ensure_drag_badge(event_loop);
+        if let Some(badge) = self.drag_badge.as_mut() {
+            badge.set(state);
+        }
+    }
+
+    fn play_crossing(&mut self, event_loop: &ActiveEventLoop, x: f64, y: f64) {
+        let enabled = self
+            .config
+            .lock()
+            .map(|c| c.crossing_effect)
+            .unwrap_or(true);
+        if !enabled || self.crossing_overlay_failed {
+            return;
+        }
+        if self.crossing_overlay.is_none() {
+            // SAFETY: 在事件循环回调（主线程、循环活跃）中创建浮层 GL 上下文。
+            match unsafe { crossing_overlay::CrossingOverlay::new(event_loop) } {
+                Ok(overlay) => {
+                    // 创建时浮层上下文已设为当前。
+                    self.crossing_overlay = Some(overlay);
+                    self.current_overlay = Some(OverlayKind::Crossing);
+                }
+                Err(error) => {
+                    tracing::warn!(target: "mouseshare::ui", %error, "穿越提示浮层不可用，本次运行不再尝试");
+                    self.crossing_overlay_failed = true;
+                    // 失败前可能已切到新窗口的 GL 上下文：让主窗口下次绘制前切回。
+                    self.current_overlay = Some(OverlayKind::Crossing);
+                    return;
+                }
+            }
+        }
+        let reduced = prefers_reduced_motion_now();
+        if let Some(overlay) = self.crossing_overlay.as_mut() {
+            overlay.trigger(x, y, reduced);
+        }
+    }
+}
+
+/// 拥有独立 GL 上下文的浮层窗口。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OverlayKind {
+    Crossing,
+    Badge,
+}
+
+fn prefers_reduced_motion_now() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        ms_platform_macos::window::prefers_reduced_motion()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        ms_platform_windows::window::prefers_reduced_motion()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        false
+    }
+}
+
+impl ApplicationHandler<UserEvent> for App {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.egui_glow.is_some() || self.tray.is_some() {
+            return;
+        }
+        // SAFETY: 在 resumed（事件循环活跃）中创建 GL 上下文
+        let show_window = match unsafe { GlutinWindowContext::new(event_loop) } {
+            Ok(gl_window) => self.init_gui(event_loop, gl_window),
+            Err(error) => {
+                // 显卡驱动/远程桌面等环境下 GL 不可用：保留托盘与互控，不崩溃。
+                tracing::error!(target: "mouseshare::ui", %error, "设置窗口无法创建，继续以托盘运行");
+                false
+            }
+        };
+        self.tray = build_tray();
+        if self.gl_window.is_some() {
+            self.ensure_drag_badge(event_loop);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            match drop_catcher::DropCatcher::new(event_loop) {
+                Ok(catcher) => self.drop_catcher = Some(catcher),
+                Err(error) => {
+                    tracing::warn!(target: "mouseshare::ui", %error, "拖放接收窗口不可用，源端改为取消拖放");
+                }
+            }
+        }
+        if self.activation_pending && self.gl_window.is_some() {
             self.activate_window();
         }
         // args 已用于首启 config，之后不再需要
@@ -1046,7 +1591,44 @@ impl ApplicationHandler<UserEvent> for App {
         }
     }
 
-    fn window_event(&mut self, _event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+    fn window_event(&mut self, _event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        if let Some(overlay) = self.crossing_overlay.as_mut()
+            && overlay.id() == id
+        {
+            match event {
+                WindowEvent::RedrawRequested => {
+                    overlay.draw(self.current_overlay != Some(OverlayKind::Crossing));
+                    self.current_overlay = Some(OverlayKind::Crossing);
+                }
+                WindowEvent::Resized(size) => overlay.resized(size),
+                _ => {}
+            }
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(catcher) = self.drop_catcher.as_mut()
+            && catcher.id() == id
+        {
+            match event {
+                WindowEvent::HoveredFile(_) => catcher.on_hovered(),
+                WindowEvent::DroppedFile(_) => catcher.on_dropped(),
+                _ => {}
+            }
+            return;
+        }
+        if let Some(badge) = self.drag_badge.as_mut()
+            && badge.id() == id
+        {
+            match event {
+                WindowEvent::RedrawRequested => {
+                    badge.draw(self.current_overlay != Some(OverlayKind::Badge));
+                    self.current_overlay = Some(OverlayKind::Badge);
+                }
+                WindowEvent::Resized(size) => badge.resized(size),
+                _ => {}
+            }
+            return;
+        }
         match event {
             // 关窗 = 隐藏到托盘（不退出）
             WindowEvent::CloseRequested => {
@@ -1098,6 +1680,21 @@ impl ApplicationHandler<UserEvent> for App {
                     w.window().request_redraw();
                 }
             }
+            UserEvent::Crossing(x, y) => self.play_crossing(event_loop, x, y),
+            UserEvent::DragBadge(files) => self.show_drag_badge(event_loop, files),
+            #[cfg(target_os = "macos")]
+            UserEvent::CatchDrop => match self.drop_catcher.as_mut() {
+                Some(catcher) => catcher.catch(),
+                None => ms_platform_macos::drag::abort_held_drag(),
+            },
+            UserEvent::TrayActivity(activity) => {
+                if let Some(tray) = &self.tray {
+                    let _ = tray.set_icon(tray_icon_for(activity));
+                    #[cfg(target_os = "macos")]
+                    tray.set_icon_as_template(true);
+                    let _ = tray.set_tooltip(Some(activity.tooltip()));
+                }
+            }
             UserEvent::ShowWindow => {
                 // 直接显示（不依赖刷新循环，隐藏态也能弹出大文件确认）；mac 不抢键盘焦点
                 self.show_window();
@@ -1108,6 +1705,12 @@ impl ApplicationHandler<UserEvent> for App {
                 self.redraw();
             }
             UserEvent::LocalAddressesChanged(addresses) => {
+                // 宣传片场景不露出真实局域网地址。
+                let addresses = if self.ui_preview && preview_promo() {
+                    vec!["192.168.1.20".to_owned()]
+                } else {
+                    addresses
+                };
                 if self.local_ips != addresses {
                     self.local_ips = addresses;
                     self.redraw();
@@ -1133,8 +1736,48 @@ impl ApplicationHandler<UserEvent> for App {
         }
     }
 
+    /// 每轮事件处理完、即将休眠前：穿越浮层到期就请求一帧，并把下一帧时间并入唤醒时间。
+    /// 放在这里而不是 new_events：trigger/draw 都发生在 new_events 之后，且 Windows 上
+    /// 事件循环常因其他消息醒来（WaitCancelled），这里每轮都会检查。
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let now = std::time::Instant::now();
+        let mut wakes = Vec::new();
+        if let Some(badge) = self.drag_badge.as_mut() {
+            badge.tick(now);
+            wakes.extend(badge.next_wake());
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(catcher) = self.drop_catcher.as_mut() {
+            catcher.tick(now);
+            wakes.extend(catcher.next_wake());
+        }
+        if let Some(overlay) = self.crossing_overlay.as_mut() {
+            if overlay.frame_due(now) {
+                overlay.request_frame();
+            }
+            wakes.extend(overlay.next_wake());
+        }
+        if let Some(wake) = wakes.into_iter().min() {
+            let cf = match event_loop.control_flow() {
+                ControlFlow::Poll => ControlFlow::Poll,
+                ControlFlow::Wait => ControlFlow::WaitUntil(wake),
+                ControlFlow::WaitUntil(at) => ControlFlow::WaitUntil(at.min(wake)),
+            };
+            event_loop.set_control_flow(cf);
+        }
+    }
+
     fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: StartCause) {
         let hidden = !self.window_visible || self.window_occluded;
+        let now = std::time::Instant::now();
+        let main_due = self.main_wake_at.is_none_or(|at| now >= at);
+        // 只是穿越浮层的定时器到期：主窗口保持原排期，不重绘也不推迟。
+        if matches!(cause, StartCause::ResumeTimeReached { .. }) && !main_due {
+            if let Some(at) = self.main_wake_at {
+                event_loop.set_control_flow(ControlFlow::WaitUntil(at));
+            }
+            return;
+        }
         if let StartCause::ResumeTimeReached { .. } = cause {
             if hidden {
                 // 隐藏态不请求系统重绘，只做轻量同步（redraw 内部会提前返回）。
@@ -1154,6 +1797,11 @@ impl ApplicationHandler<UserEvent> for App {
             ControlFlow::WaitUntil(t)
         } else {
             ControlFlow::Wait
+        };
+        self.main_wake_at = match cf {
+            ControlFlow::WaitUntil(at) => Some(at),
+            ControlFlow::Poll => Some(now),
+            ControlFlow::Wait => None,
         };
         event_loop.set_control_flow(cf);
     }
@@ -1278,6 +1926,66 @@ pub fn run(
     }
     let mut app = App::new(args, first_run, proxy.clone());
     app.instance_accepting = instance_accepting;
+    {
+        // 守护线程在光标穿越时回调；EventLoopProxy 经互斥锁共享给回调。
+        let crossing_proxy = std::sync::Mutex::new(proxy.clone());
+        app.handle
+            .status
+            .set_crossing_listener(Some(Box::new(move |x, y| {
+                if let Ok(proxy) = crossing_proxy.lock() {
+                    let _ = proxy.send_event(UserEvent::Crossing(x, y));
+                }
+            })));
+        #[cfg(target_os = "macos")]
+        {
+            let catch_proxy = std::sync::Mutex::new(proxy.clone());
+            ms_platform_macos::drag::set_drop_catcher(Some(Box::new(move || {
+                catch_proxy
+                    .lock()
+                    .map(|proxy| proxy.send_event(UserEvent::CatchDrop).is_ok())
+                    .unwrap_or(false)
+            })));
+        }
+        let badge_proxy = std::sync::Mutex::new(proxy.clone());
+        app.handle
+            .status
+            .set_drag_badge_listener(Some(Box::new(move |files| {
+                if let Ok(proxy) = badge_proxy.lock() {
+                    let _ = proxy.send_event(UserEvent::DragBadge(files));
+                }
+            })));
+    }
+    // 演示用：FESILENT_DEMO_DRAG_BADGE=文件数 启动后在光标旁显示拖放图标（单机检查效果）。
+    if let Some(files) = std::env::var("FESILENT_DEMO_DRAG_BADGE")
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+    {
+        let _ = proxy.send_event(UserEvent::DragBadge(crate::status::DragBadgeState::Carry(
+            files,
+        )));
+        // 2.5 秒后演示落地动画。
+        let landing = proxy.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(2500));
+            let _ =
+                landing.send_event(UserEvent::DragBadge(crate::status::DragBadgeState::Landing));
+        });
+    }
+    // 演示用：FESILENT_DEMO_CROSSING="x,y" 每 2.5 秒在该点播放一次穿越提示（单机检查效果）。
+    if let Some((x, y)) = std::env::var("FESILENT_DEMO_CROSSING").ok().and_then(|v| {
+        let mut it = v.split(',').filter_map(|x| x.trim().parse::<f64>().ok());
+        Some((it.next()?, it.next()?))
+    }) {
+        let demo_proxy = proxy.clone();
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(Duration::from_millis(2500));
+                if demo_proxy.send_event(UserEvent::Crossing(x, y)).is_err() {
+                    return;
+                }
+            }
+        });
+    }
     if !app.ui_preview {
         spawn_transfer_watcher(proxy, Arc::clone(&app.handle.status));
     }
@@ -1289,8 +1997,16 @@ pub fn run(
 fn spawn_transfer_watcher(proxy: EventLoopProxy<UserEvent>, status: Arc<ConnStatus>) {
     std::thread::spawn(move || {
         let mut pairing_shown = None;
+        let mut activity_shown = TrayActivity::Idle;
         loop {
             std::thread::sleep(Duration::from_millis(200));
+            let activity = TrayActivity::from_status(status.connected(), status.control_state());
+            if activity != activity_shown {
+                if proxy.send_event(UserEvent::TrayActivity(activity)).is_err() {
+                    return;
+                }
+                activity_shown = activity;
+            }
             let center = crate::transfers::center();
             let pairing_pending = status.pending_pairing();
             if pairing_pending.is_some()
@@ -1317,6 +2033,35 @@ fn spawn_transfer_watcher(proxy: EventLoopProxy<UserEvent>, status: Arc<ConnStat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn 托盘状态_跨机使用时亮点_其余不变() {
+        use ms_core::control::ControlState;
+        assert_eq!(
+            TrayActivity::from_status(false, ControlState::Remote),
+            TrayActivity::Idle
+        );
+        assert_eq!(
+            TrayActivity::from_status(true, ControlState::Controlled),
+            TrayActivity::Controlled
+        );
+        assert!(TrayActivity::Controlling.shows_dot() && TrayActivity::Controlled.shows_dot());
+        assert!(!TrayActivity::Connected.shows_dot() && !TrayActivity::Idle.shows_dot());
+
+        let (plain, width, height) = load_icon_rgba(include_bytes!("../icons/tray.png")).unwrap();
+        let mut dotted = plain.clone();
+        draw_activity_dot(&mut dotted, width, height);
+        assert_eq!(dotted.len(), plain.len());
+        let alpha = |rgba: &[u8], x: u32, y: u32| rgba[((y * width + x) * 4 + 3) as usize];
+        let (cx, cy) = (width - 1 - width * 13 / 100, height - 1 - height * 13 / 100);
+        assert_eq!(alpha(&dotted, cx, cy), 255, "右下角圆点不透明");
+        assert_eq!(
+            alpha(&dotted, 1, 1),
+            alpha(&plain, 1, 1),
+            "其余区域保持原图"
+        );
+    }
 
     #[test]
     fn 预览必须显式选择且启停和解除配对不创建真实后台线程() {

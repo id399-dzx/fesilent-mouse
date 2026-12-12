@@ -47,6 +47,7 @@ pub fn on_transition(
     prev: ControlState,
     now: ControlState,
     conn: &Conn,
+    files_link: &Arc<crate::xfer::FileLink>,
     clip: Option<&mut Box<dyn ClipboardAccess>>,
     state: &SharedClipState,
     file_transfer: bool,
@@ -78,7 +79,7 @@ pub fn on_transition(
             {
                 return; // 这批文件已发过
             }
-            crate::xfer::spawn_send(conn, files);
+            crate::xfer::spawn_send(files_link, files);
             return;
         }
     }
@@ -169,6 +170,18 @@ struct FileBatch {
     generation: u64,
     /// 本批开始/上次写回时的本机序号；本机用户复制新内容后旧批不再写回。
     clipboard_count: Option<u64>,
+    /// 已处理流的最大序号（文本或文件，按对端开流顺序编号）。新旧由开流顺序决定，
+    /// 不由各流任务被调度的先后决定：旧流晚到时不能让更新的内容失效。
+    newest: u64,
+    /// 已处理文本流的最大序号。同一次复制的多个文件并发到达、互不淘汰，
+    /// 文件只与更新的文本比新旧。
+    newest_text: u64,
+}
+
+/// 序号为 `seq` 的流是否比 `newer` 还旧（纯函数，可单测）：文本与 `newest` 比，
+/// 文件与 `newest_text` 比。
+fn is_stale(seq: u64, newer: u64) -> bool {
+    seq < newer
 }
 
 impl FileBatch {
@@ -218,9 +231,13 @@ fn spawn_receiver_with_dir<P: Platform>(
         last_offer: None,
         generation: 0,
         clipboard_count: None,
+        newest: 0,
+        newest_text: 0,
     }));
     Ok(tokio::spawn(async move {
         let mut tasks = tokio::task::JoinSet::new();
+        // 流按对端开流顺序被接受（QUIC 流 ID 递增），在接受时编号，任务里据此判定新旧。
+        let mut next_seq: u64 = 0;
         while running.load(Ordering::Acquire) {
             let mut stream = tokio::select! {
                 _ = wait_until_stopped(&running) => break,
@@ -230,6 +247,8 @@ fn spawn_receiver_with_dir<P: Platform>(
                     Err(_) => break, // 连接关闭
                 },
             };
+            next_seq += 1;
+            let seq = next_seq;
             let clip = clip.clone();
             let state = state.clone();
             let batch = batch.clone();
@@ -238,7 +257,16 @@ fn spawn_receiver_with_dir<P: Platform>(
                 match stream.recv().await {
                     Ok(Some(Msg::ClipboardData(first))) => {
                         // 到达时立刻使旧文件批次失效，不能等文本接收完才清空路径。
-                        let generation = lock_batch(&batch).invalidate();
+                        // 比已处理内容还旧的文本（任务调度晚到）不再写入。
+                        let generation = {
+                            let mut b = lock_batch(&batch);
+                            if is_stale(seq, b.newest) {
+                                return;
+                            }
+                            b.newest = seq;
+                            b.newest_text = seq;
+                            b.invalidate()
+                        };
                         // 诊断（排查「文件传输后文本不同步」）：收到剪贴板流首条
                         tracing::info!(
                             target: "mouseshare::clip",
@@ -255,21 +283,68 @@ fn spawn_receiver_with_dir<P: Platform>(
                         .await;
                     }
                     Ok(Some(Msg::FileOffer(offer))) => {
+                        let offered_at = Instant::now();
+                        let offer_id = offer.id;
+                        // 跨屏拖放（T-508）：落到对端松手处的文件夹，不写回剪贴板、不归批。
+                        if let Some(slot) = crate::xfer::drop_target_for(&offer).await {
+                            let dir = slot
+                                .target
+                                .as_ref()
+                                .map(|t| t.folder.clone())
+                                .or_else(|| receive_dir.clone())
+                                .or_else(ms_net::transfer::default_receive_dir);
+                            let Some(dir) = dir else {
+                                tracing::warn!(target: "mouseshare::clip", "无法定位拖放落点与接收目录，丢弃文件");
+                                return;
+                            };
+                            if let Some(path) = crate::xfer::receive_in_dir(&mut stream, offer, &dir).await {
+                                tracing::info!(target: "mouseshare::clip", file = %path.display(), "拖放文件已落到松手处");
+                                if let Some(target) = slot.target {
+                                    crate::xfer::after_drop(path, target, slot.index);
+                                }
+                            }
+                            return;
+                        }
                         // 归批按 offer 到达时刻判定（须在接收前，落地耗时不影响归批）：
                         // 同一次复制的多个文件由发送端同时开流，offer 几乎同时到达；
                         // 距上一条超过窗口即视为新的复制操作、重开一批（T-807）。
+                        // 比已处理的最新内容还旧的文件照常落地，但不归批、不写回剪贴板
+                        // （代数取不可能匹配的值），避免旧文件让更新的文本失效。
                         let generation = {
                             let mut b = lock_batch(&batch);
-                            if b.last_offer.is_none_or(|t| t.elapsed() > FILE_BATCH_WINDOW) {
-                                b.invalidate();
-                                b.clipboard_count = lock_clip(&clip).change_count().ok();
+                            if is_stale(seq, b.newest_text) {
+                                u64::MAX
+                            } else {
+                                b.newest = b.newest.max(seq);
+                                if b.last_offer.is_none_or(|t| t.elapsed() > FILE_BATCH_WINDOW) {
+                                    b.invalidate();
+                                    b.clipboard_count = lock_clip(&clip).change_count().ok();
+                                }
+                                b.last_offer = Some(Instant::now());
+                                b.generation
                             }
-                            b.last_offer = Some(Instant::now());
-                            b.generation
                         };
                         let path = match receive_dir.as_deref() {
                             Some(dir) => crate::xfer::receive_in_dir(&mut stream, offer, dir).await,
                             None => crate::xfer::receive(&mut stream, offer).await,
+                        };
+                        // 极小文件可能先于 DragDrop 收完：补等片刻，确属拖放则挪到落点。
+                        let path = match path {
+                            Some(path) => match crate::xfer::late_drop_target(offer_id, offered_at).await {
+                                Some(crate::xfer::DropSlot { target: Some(target), index }) => {
+                                    match crate::xfer::relocate(&path, &target.folder).await {
+                                        Ok(moved) => {
+                                            tracing::info!(target: "mouseshare::clip", file = %moved.display(), "拖放文件已落到松手处");
+                                            crate::xfer::after_drop(moved, target, index);
+                                        }
+                                        Err(error) => tracing::warn!(target: "mouseshare::clip", %error, "拖放文件移到落点失败，保留在接收目录"),
+                                    }
+                                    return;
+                                }
+                                Some(_) => return,
+                                None => Some(path),
+                            },
+                            None => None,
                         };
                         if let Some(path) = path {
                             // 累积本批全部已落地路径**整批**写回剪贴板，使一次复制的
@@ -592,6 +667,7 @@ mod tests {
                     ControlState::Local,
                     ControlState::Remote,
                     &a,
+                    &Arc::new(crate::xfer::FileLink::main_only(a.clone())),
                     Some(clip),
                     st,
                     true,
@@ -728,6 +804,7 @@ mod tests {
                 ControlState::Local,
                 ControlState::Remote,
                 &a,
+                &Arc::new(crate::xfer::FileLink::main_only(a.clone())),
                 Some(&mut clip_a),
                 &shared_state(true),
                 true,
@@ -832,6 +909,112 @@ mod tests {
                 Some(text),
                 "旧文件已落地，但不能覆盖更新的剪贴板（remote={remote_text}）"
             );
+        }
+    }
+
+    fn test_target(dir: &std::path::Path) -> ms_platform::DropTarget {
+        ms_platform::DropTarget {
+            folder: dir.to_path_buf(),
+            kind: ms_platform::DropKind::FolderWindow,
+            point: (0.0, 0.0),
+            window: 0,
+        }
+    }
+
+    /// 跨屏拖放（T-508）：登记过落点的文件落到松手处的文件夹，不写剪贴板；
+    /// 落点仍在解析时先等待，DragDrop 晚到时小文件也会被挪到落点。
+    #[test]
+    fn 新旧按开流顺序判定_不按任务调度先后() {
+        assert!(!is_stale(2, 1));
+        assert!(!is_stale(3, 3));
+        // 先开的文件流（1）在后开的文本流（2）之后才被处理：文件为旧，不能让文本失效。
+        assert!(is_stale(1, 2));
+        // 同一次复制的文件（1、2、3）乱序到达：文件只与文本比，彼此不淘汰。
+        let newest_text = 0;
+        assert!(!is_stale(1, newest_text) && !is_stale(2, newest_text));
+    }
+
+    #[tokio::test]
+    async fn 回环_拖放文件落到松手处文件夹且不写剪贴板() {
+        for case in ["ready", "resolving", "late"] {
+            let (a, b) = connect_pair().await;
+            let test_dir = test_directory("drag-drop");
+            let receive_dir = test_dir.join("received");
+            let drop_dir = test_dir.join("drop-here");
+            std::fs::create_dir_all(&drop_dir).unwrap();
+            let store = Arc::new(Mutex::new(ClipStore::default()));
+            let platform = MockPlatform(SharedClip(store.clone()));
+            let running = Arc::new(AtomicBool::new(true));
+            let receiver = spawn_receiver_with_dir(
+                b,
+                &platform,
+                shared_state(true),
+                running.clone(),
+                Some(receive_dir.clone()),
+            )
+            .unwrap();
+            let id = uuid::Uuid::new_v4();
+            match case {
+                "ready" => {
+                    crate::xfer::begin_drop(&[id]);
+                    crate::xfer::finish_drop(&[id], Some(test_target(&drop_dir)));
+                }
+                "resolving" => {
+                    crate::xfer::begin_drop(&[id]);
+                    let ids = [id];
+                    let dir = drop_dir.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        crate::xfer::finish_drop(&ids, Some(test_target(&dir)));
+                    });
+                }
+                _ => {
+                    let ids = [id];
+                    let dir = drop_dir.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(30)).await;
+                        crate::xfer::begin_drop(&ids);
+                        crate::xfer::finish_drop(&ids, Some(test_target(&dir)));
+                    });
+                }
+            }
+            let mut file = a.open_msg_stream().await.unwrap();
+            file.send(&Msg::FileOffer(ms_proto::FileOffer {
+                id,
+                name: "报告.pdf".into(),
+                size: 3,
+            }))
+            .await
+            .unwrap();
+            file.send(&Msg::FileChunk(ms_proto::FileChunk {
+                id,
+                offset: 0,
+                data: vec![1, 2, 3],
+            }))
+            .await
+            .unwrap();
+            file.send(&Msg::FileDone(ms_proto::FileDone { id }))
+                .await
+                .unwrap();
+            file.finish().await.unwrap();
+            let landed = drop_dir.join("报告.pdf");
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while !landed.exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{case}: 文件应落到松手处文件夹"));
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let clip_files = store.lock().unwrap().files.clone();
+            let left_in_receive = receive_dir.join("报告.pdf").exists();
+            running.store(false, Ordering::Release);
+            receiver.abort();
+            let _ = receiver.await;
+            assert_eq!(std::fs::read(&landed).unwrap(), vec![1, 2, 3], "{case}");
+            let _ = std::fs::remove_dir_all(&test_dir);
+            assert!(clip_files.is_empty(), "{case}: 拖放不应写回剪贴板");
+            assert!(!left_in_receive, "{case}: 不应在接收目录留副本");
         }
     }
 
@@ -945,6 +1128,7 @@ mod tests {
                 ControlState::Local,
                 ControlState::Remote,
                 &a,
+                &Arc::new(crate::xfer::FileLink::main_only(a.clone())),
                 Some(&mut clip_a),
                 &shared_state(true),
                 true,

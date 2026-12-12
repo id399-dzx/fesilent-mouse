@@ -8,6 +8,7 @@ pub mod autostart;
 pub mod clipboard_fmt;
 pub mod event_decode;
 pub mod keymap;
+pub mod system_info;
 
 #[cfg(any(target_os = "windows", test))]
 mod inject_state;
@@ -17,6 +18,12 @@ pub mod capture;
 
 #[cfg(target_os = "windows")]
 pub mod clipboard;
+
+#[cfg(target_os = "windows")]
+pub mod drag;
+
+#[cfg(target_os = "windows")]
+pub mod drag_source;
 
 #[cfg(target_os = "windows")]
 pub mod inject;
@@ -92,8 +99,8 @@ pub fn redirect_std_to_null() {
 #[cfg(target_os = "windows")]
 mod imp {
     use ms_platform::{
-        Autostart, ClipboardAccess, InputCapture, InputInject, Platform, Result, ScreenInfo,
-        SecureStore,
+        Autostart, ClipboardAccess, DragBridge, InputCapture, InputInject, Platform, Result,
+        ScreenInfo, SecureStore,
     };
 
     use crate::autostart::WinAutostart;
@@ -103,6 +110,7 @@ mod imp {
     use crate::screen::WinScreenInfo;
     use crate::secure_store::WinSecureStore;
 
+    #[derive(Debug, Clone, Copy)]
     pub struct WinPlatform;
 
     impl WinPlatform {
@@ -138,6 +146,9 @@ mod imp {
         }
         fn secure_store(&self) -> Result<Box<dyn SecureStore>> {
             Ok(Box::new(WinSecureStore::new()?))
+        }
+        fn drag(&self) -> Box<dyn DragBridge> {
+            Box::new(crate::drag::WinDrag)
         }
     }
 }
