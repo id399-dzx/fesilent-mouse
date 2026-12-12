@@ -43,7 +43,8 @@ fn main() -> ExitCode {
     {
         // GUI 子系统下无有效 stdout/stderr：先把标准流重定向到 NUL，避免 println! panic。
         // 调试构建有真实控制台，保留输出不重定向。
-        if !cfg!(debug_assertions) {
+        // 离线预览保留重定向的 stderr，便于在发布构建中核对动画帧统计。
+        if !cfg!(debug_assertions) && !ui::ui_preview_enabled() {
             ms_platform_windows::redirect_std_to_null();
         }
         ms_platform_windows::set_process_dpi_aware();

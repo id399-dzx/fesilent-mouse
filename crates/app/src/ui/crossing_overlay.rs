@@ -24,9 +24,29 @@ const DEPTH: f64 = 260.0;
 const DURATION: f32 = 1.35;
 /// 减弱动态效果时的时长（秒）。
 const REDUCED_DURATION: f32 = 0.7;
-/// 浮层帧间隔（约 60 FPS）。自己定时、不依赖 SwapInterval：Windows 分层窗口上
+/// 默认帧间隔（约 60 FPS）。自己定时、不依赖 SwapInterval：Windows 分层窗口上
 /// 驱动常忽略垂直同步，不限速会变成每秒数百帧的重绘，拖慢 DWM 与光标。
 const FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
+
+#[cfg(target_os = "windows")]
+fn windows_interval(refresh_millihz: Option<u32>, reduced: bool) -> Duration {
+    match refresh_millihz {
+        Some(rate) if !reduced && rate >= 24_000 => {
+            Duration::from_secs_f64(1000.0 / f64::from(rate.min(165_000)))
+        }
+        _ => FRAME_INTERVAL,
+    }
+}
+
+/// 小幅晚醒仍沿原定节拍走；错过半帧以上就重新起算，不连续补画过期帧。
+#[cfg(target_os = "windows")]
+fn windows_next_frame(due: Instant, now: Instant, interval: Duration) -> Instant {
+    if now.saturating_duration_since(due) > interval / 2 {
+        now + interval
+    } else {
+        due + interval
+    }
+}
 
 /// 平台全局坐标系中的矩形：macOS 为逻辑点，Windows 为物理像素（左上原点）。
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -429,6 +449,8 @@ pub(super) struct CrossingOverlay {
     reduced_motion: bool,
     /// 下一帧到期时间；None 表示没有动画在播放。
     next_frame_at: Option<Instant>,
+    #[cfg(target_os = "windows")]
+    frame_interval: Duration,
     /// 已请求重绘、尚未收到 RedrawRequested：期间不再请求，也不让事件循环空转。
     redraw_pending: bool,
     /// 上次请求的窗口尺寸，尺寸不变时不再触发 resize。
@@ -467,6 +489,8 @@ impl CrossingOverlay {
             anchor: (0.0, 0.0),
             reduced_motion: false,
             next_frame_at: None,
+            #[cfg(target_os = "windows")]
+            frame_interval: FRAME_INTERVAL,
             redraw_pending: false,
             requested_size: None,
             stats: FrameStats::default(),
@@ -526,6 +550,15 @@ impl CrossingOverlay {
             }
         }
         self.requested_size = Some((rect.w, rect.h));
+        #[cfg(target_os = "windows")]
+        {
+            // 跨屏定位后只查询一次，避免每帧枚举显示模式。
+            let rate = self
+                .window
+                .current_monitor()
+                .and_then(|monitor| monitor.refresh_rate_millihertz());
+            self.frame_interval = windows_interval(rate, reduced_motion);
+        }
         if self.started.is_some() {
             // 上一次动画被新的穿越打断，先把它的统计写出来。
             self.log_stats("interrupted");
@@ -546,6 +579,7 @@ impl CrossingOverlay {
     }
 
     /// 请求一次重绘（到期时由事件循环调用）。
+    #[cfg(not(target_os = "windows"))]
     pub(super) fn request_frame(&mut self) {
         self.redraw_pending = true;
         self.window.request_redraw();
@@ -612,8 +646,19 @@ impl CrossingOverlay {
             hide_native(&self.window);
             return;
         }
+        #[cfg(target_os = "windows")]
+        {
+            self.next_frame_at = Some(windows_next_frame(
+                self.next_frame_at.unwrap_or(frame_start),
+                frame_start,
+                self.frame_interval,
+            ));
+        }
         if make_current && self.gl_context.make_current(&self.gl_surface).is_err() {
-            self.next_frame_at = Some(frame_start + FRAME_INTERVAL);
+            #[cfg(not(target_os = "windows"))]
+            {
+                self.next_frame_at = Some(frame_start + FRAME_INTERVAL);
+            }
             return;
         }
         let size = self.window.inner_size();
@@ -678,8 +723,10 @@ impl CrossingOverlay {
         self.stats.frames += 1;
         self.stats.draw_total_ms += draw_ms;
         self.stats.draw_max_ms = self.stats.draw_max_ms.max(draw_ms);
-        // 下一帧按本帧开始时间排期，由事件循环在 about_to_wait 里到点请求重绘。
-        self.next_frame_at = Some(frame_start + FRAME_INTERVAL);
+        #[cfg(not(target_os = "windows"))]
+        {
+            self.next_frame_at = Some(frame_start + FRAME_INTERVAL);
+        }
     }
 }
 
@@ -784,7 +831,7 @@ pub(super) unsafe fn create_gl_window(
     let gl_context = not_current
         .make_current(&gl_surface)
         .map_err(|e| format!("激活浮层 GL 上下文失败：{e}"))?;
-    // Windows 由 FRAME_INTERVAL 自己定时，交换缓冲不再等垂直同步，避免阻塞 UI 线程；
+    // Windows 由浮层自己定时，交换缓冲不再等垂直同步，避免阻塞 UI 线程；
     // macOS 保持垂直同步。
     let interval = if cfg!(target_os = "windows") {
         glutin::surface::SwapInterval::DontWait
@@ -918,6 +965,32 @@ mod tests {
                 2.0,
             ),
         ]
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_crossing_refresh_and_fallback() {
+        assert_eq!(windows_interval(None, false), FRAME_INTERVAL);
+        assert_eq!(windows_interval(Some(0), false), FRAME_INTERVAL);
+        assert_eq!(windows_interval(Some(120_000), true), FRAME_INTERVAL);
+        assert_eq!(windows_interval(Some(60_000), false).as_micros(), 16_666);
+        assert_eq!(windows_interval(Some(120_000), false).as_micros(), 8_333);
+        assert_eq!(windows_interval(Some(240_000), false).as_micros(), 6_060);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_crossing_does_not_drift_or_burst() {
+        let interval = windows_interval(Some(120_000), false);
+        let start = Instant::now();
+        let mut due = start;
+        for _ in 0..162 {
+            let now = due + Duration::from_micros(450);
+            due = windows_next_frame(due, now, interval);
+        }
+        assert_eq!(due, start + interval * 162);
+        let late = due + Duration::from_millis(100);
+        assert_eq!(windows_next_frame(due, late, interval), late + interval);
     }
 
     #[test]

@@ -1645,6 +1645,10 @@ impl ApplicationHandler<UserEvent> for App {
         {
             match event {
                 WindowEvent::RedrawRequested => {
+                    #[cfg(target_os = "windows")]
+                    if !overlay.frame_due(std::time::Instant::now()) {
+                        return;
+                    }
                     overlay.draw(self.current_overlay != Some(OverlayKind::Crossing));
                     self.current_overlay = Some(OverlayKind::Crossing);
                 }
@@ -1801,6 +1805,14 @@ impl ApplicationHandler<UserEvent> for App {
         }
         if let Some(overlay) = self.crossing_overlay.as_mut() {
             if overlay.frame_due(now) {
+                // Windows 消息繁忙时 WM_PAINT 可能迟迟不到。到期直接绘制一帧，
+                // 不在重绘队列中等待，也不改变主窗口的休眠策略。
+                #[cfg(target_os = "windows")]
+                {
+                    overlay.draw(self.current_overlay != Some(OverlayKind::Crossing));
+                    self.current_overlay = Some(OverlayKind::Crossing);
+                }
+                #[cfg(not(target_os = "windows"))]
                 overlay.request_frame();
             }
             wakes.extend(overlay.next_wake());
