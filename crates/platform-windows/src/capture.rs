@@ -48,6 +48,10 @@ thread_local! {
     /// 钩子看到的物理按下数 / Raw Input 看到的物理按下数。
     static HOOK_DOWNS: Cell<u64> = const { Cell::new(0) };
     static RAW_DOWNS: Cell<u64> = const { Cell::new(0) };
+    /// 钩子回调收到的按下：全部 / 被当成本程序注入而放过 / 带「注入」标记（F-1063 诊断）。
+    static CALL_DOWNS: Cell<u64> = const { Cell::new(0) };
+    static OWN_DOWNS: Cell<u64> = const { Cell::new(0) };
+    static INJECTED_DOWNS: Cell<u64> = const { Cell::new(0) };
     /// 本轮漏键处理到哪一步（重装一次；仍收不到则只报告一次，F-1063）。
     static WATCH: RefCell<HookWatch> = RefCell::new(HookWatch::default());
 }
@@ -63,13 +67,27 @@ fn foreground_summary() -> (String, String) {
     (format!("{} (pid {})", fg.exe, fg.pid), elevated.to_string())
 }
 
-/// 钩子重装后仍收不到按键：不是被系统摘除，记录前台窗口供定位（F-1063）。
+/// 累计按下计数（诊断用）：物理按下（Raw Input）/ 钩子计入 / 钩子回调全部 / 本程序注入 / 带注入标记。
+/// 两行日志之间的差值说明漏掉的按键去了哪：回调没被调用、被当成自家注入，还是被别的软件改成注入。
+fn down_counters() -> String {
+    format!(
+        "raw={} hook={} calls={} own={} injected={}",
+        RAW_DOWNS.get(),
+        HOOK_DOWNS.get(),
+        CALL_DOWNS.get(),
+        OWN_DOWNS.get(),
+        INJECTED_DOWNS.get()
+    )
+}
+
+/// 钩子重装后仍收不到按键：不是被系统摘除，记录前台窗口与计数供定位（F-1063）。
 fn report_hook_starved() {
     let (foreground, elevated) = foreground_summary();
     tracing::warn!(
         target: "mouseshare::win",
         %foreground, foreground_admin = %elevated, self_admin = ?crate::foreground::self_elevated(),
-        "键盘钩子重装后仍收不到按键（不是被系统摘除）：按键可能正发往管理员权限的前台窗口"
+        counters = %down_counters(),
+        "键盘钩子重装后仍收不到按键（不是被系统摘除）"
     );
 }
 
@@ -90,7 +108,7 @@ fn reinstall_keyboard_hook() {
             Ok(hook) => {
                 KBD_HOOK.set((hook.0 as isize, hmod));
                 let (foreground, elevated) = foreground_summary();
-                tracing::warn!(target: "mouseshare::win", %foreground, foreground_admin = %elevated, "键盘钩子漏掉按键（疑被系统摘除），已重新安装");
+                tracing::warn!(target: "mouseshare::win", %foreground, foreground_admin = %elevated, counters = %down_counters(), "键盘钩子漏掉按键（疑被系统摘除），已重新安装");
             }
             Err(error) => {
                 tracing::error!(target: "mouseshare::win", %error, "键盘钩子重装失败");
@@ -224,6 +242,15 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
     if code == HC_ACTION {
         // SAFETY: 低级键盘钩子 lparam 指向有效 KBDLLHOOKSTRUCT
         let kb = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
+        let physical_down = key_down(wparam.0 as u32) == Some(true);
+        if physical_down {
+            CALL_DOWNS.set(CALL_DOWNS.get() + 1);
+            if is_own_event(kb.dwExtraInfo as u64) {
+                OWN_DOWNS.set(OWN_DOWNS.get() + 1);
+            } else if kb.flags.0 & LLKHF_INJECTED.0 != 0 {
+                INJECTED_DOWNS.set(INJECTED_DOWNS.get() + 1);
+            }
+        }
         if is_own_event(kb.dwExtraInfo as u64) {
             // 自家注入交给本机 OS，不进入 sink/快捷键，也不能被当前 grab 吞掉。
             // SAFETY: 仍在系统钩子回调中，原样透传有效参数给后续钩子。
