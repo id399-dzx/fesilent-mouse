@@ -822,8 +822,12 @@ impl App {
                             ui.allocate_exact_size(Vec2::splat(8.0), egui::Sense::hover());
                         let pulse = if running {
                             let t = ui.ctx().input(|i| i.time);
-                            ui.ctx()
-                                .request_repaint_after(std::time::Duration::from_millis(60));
+                            // Windows：圆点完全滚出裁剪区时不为它唤醒整个设置窗口。
+                            // 仍按绝对时间计算相位，重新可见时立即接续。留出抗锯齿边缘。
+                            if !cfg!(windows) || ui.is_rect_visible(dot.expand(1.0)) {
+                                ui.ctx()
+                                    .request_repaint_after(std::time::Duration::from_millis(60));
+                            }
                             0.55 + 0.45 * ((t * 2.4).sin() as f32 * 0.5 + 0.5)
                         } else {
                             1.0
