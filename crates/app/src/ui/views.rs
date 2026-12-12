@@ -2320,11 +2320,23 @@ impl App {
                     if let Err(error) = autostart.set_enabled(self.autostart_on) {
                         self.autostart_on = !self.autostart_on;
                         self.form_error = Some(format!("无法更改开机启动：{error}"));
+                    } else if self.autostart_on {
+                        AUTOSTART_BLOCKED.store(false, Ordering::Relaxed);
                     }
                 } else {
                     self.autostart_on = false;
                     self.form_error = Some("当前系统未提供开机启动设置。".into());
                 }
+            }
+            if !self.autostart_on && AUTOSTART_BLOCKED.load(Ordering::Relaxed) {
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(
+                        "开机自启被 Windows「启动应用」禁用了（任务管理器或安全软件可能会这样做）。打开上面的开关即可恢复。",
+                    )
+                    .size(12.5)
+                    .color(AMBER),
+                );
             }
         });
     }

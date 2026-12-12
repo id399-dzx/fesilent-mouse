@@ -905,6 +905,27 @@ fn platform_autostart() -> Option<Box<dyn ms_platform::Autostart>> {
     }
 }
 
+/// Windows：开机自启已写入，但被系统「启动应用」禁用（F-1065）。设置页据此提示。
+pub(crate) static AUTOSTART_BLOCKED: AtomicBool = AtomicBool::new(false);
+
+/// Windows：启动时核对开机自启——指向旧位置则改成当前程序，被「启动应用」禁用则记日志并提示。
+/// `launched_at_login`：本次是否由开机自启拉起（自启命令带 `--tray`）。
+#[cfg(target_os = "windows")]
+fn check_windows_autostart(launched_at_login: bool) {
+    let Ok(mut autostart) = ms_platform_windows::autostart::WinAutostart::new() else {
+        tracing::warn!(target: "mouseshare::ui", "开机自启检查失败：取不到程序路径");
+        return;
+    };
+    let check = autostart.check_and_repair();
+    tracing::info!(
+        target: "mouseshare::ui",
+        run = ?check.run, approved = check.approved, repaired = check.repaired,
+        effective = check.effective(), launched_at_login,
+        "开机自启检查"
+    );
+    AUTOSTART_BLOCKED.store(check.run.is_some() && !check.approved, Ordering::Relaxed);
+}
+
 fn autostart_enabled() -> bool {
     platform_autostart()
         .and_then(|mut a| a.is_enabled().ok())
@@ -1875,6 +1896,11 @@ pub fn run(
         }
     };
     let proxy = event_loop.create_proxy();
+
+    #[cfg(target_os = "windows")]
+    if !ui_preview_enabled() {
+        check_windows_autostart(args.tray);
+    }
 
     #[cfg(target_os = "macos")]
     if !ui_preview_enabled() {
