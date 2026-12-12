@@ -11,7 +11,7 @@ use ms_platform::smooth_scroll::{SmoothScroller, take_whole};
 use ms_platform::synthetic::OWN_EVENT_MARKER;
 use ms_platform::{Button, HidKey, InputInject, PlatformError, Result};
 
-use crate::inject_state::PressTracker;
+use crate::inject_state::{PressTracker, ShiftTap};
 use crate::keymap::hid_to_vk;
 
 type CGEventSourceRef = *mut c_void;
@@ -251,6 +251,9 @@ pub struct MacInject {
     /// 普通滚轮平滑滚动（默认开）；线程不可用时回退为一次性行事件。
     smooth: Option<SmoothScroller>,
     smooth_enabled: bool,
+    /// 单按 Shift 切换中英输入法（F-1062）：只在对端是 Windows 时开启。
+    shift_toggle: bool,
+    shift_tap: ShiftTap,
 }
 
 // CGEventSourceRef 为不可变的 CF 对象指针，注入器自身在单线程使用（核心层串行调用），
@@ -278,6 +281,8 @@ impl MacInject {
             scroll: ScrollAccumulator::default(),
             smooth: None,
             smooth_enabled: true,
+            shift_toggle: false,
+            shift_tap: ShiftTap::default(),
         })
     }
 
@@ -465,9 +470,15 @@ impl InputInject for MacInject {
     fn key(&mut self, key: HidKey, down: bool) -> Result<()> {
         let r = match hid_to_vk(key) {
             Some(vk) => {
+                let others_held = self.tracker.holds_other_than(key);
                 // 先更新修饰键状态，使本次及后续事件携带正确 flags（组合键生效）。
                 track_key(&mut self.tracker, &mut self.mod_flags, key, down);
                 self.post_key(vk, down);
+                // Shift 本身照常注入（输入法看到的仍是一次普通 Shift），抬起后再切换输入法。
+                if self.shift_toggle && self.shift_tap.on_key(key.0, down, others_held) {
+                    tracing::info!(target: "mouseshare::mac", "检测到单按 Shift，请求切换中英输入法");
+                    crate::input_source::request_toggle();
+                }
                 Ok(())
             }
             None => {
@@ -499,6 +510,7 @@ impl InputInject for MacInject {
 
     fn mouse_button(&mut self, btn: Button, down: bool) -> Result<()> {
         let pos = self.last_pos;
+        self.shift_tap.cancel(); // Shift+点击是选区操作，不算单按
         // (按下事件, 抬起事件, 拖动事件, CG 按钮, button_number)
         let (down_ev, up_ev, drag_ev, cg_btn, bn): (u32, u32, u32, u32, Option<i64>) = match btn {
             Button::Left => (
@@ -556,7 +568,16 @@ impl InputInject for MacInject {
         }
     }
 
+    fn set_shift_toggles_input_source(&mut self, enabled: bool) {
+        if self.shift_toggle != enabled {
+            tracing::info!(target: "mouseshare::mac", enabled, "单按 Shift 切换中英输入法");
+        }
+        self.shift_toggle = enabled;
+        self.shift_tap.cancel();
+    }
+
     fn scroll(&mut self, dx: f64, dy: f64, precise: bool) -> Result<()> {
+        self.shift_tap.cancel();
         if !precise
             && self.smooth_enabled
             && let Some(smooth) = self.smooth_scroller()
@@ -595,6 +616,7 @@ impl InputInject for MacInject {
     }
 
     fn release_all(&mut self) -> Result<()> {
+        self.shift_tap.cancel();
         self.scroll.reset();
         if let Some(smooth) = &self.smooth {
             smooth.reset();

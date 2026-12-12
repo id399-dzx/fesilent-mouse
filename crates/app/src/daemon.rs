@@ -1941,6 +1941,8 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
                         tracing::info!(target: "mouseshare::app", peer_os = ?os, same_os = (os == Some(LOCAL_OS)), "对端操作系统");
                         peer_os = os;
                         status.set_peer_os(os);
+                        // Windows 键盘控制本机时，单按 Shift 切换中英输入法（Windows 微软拼音习惯，F-1062）。
+                        inject.set_shift_toggles_input_source(os == Some(ms_proto::OS_WINDOWS));
                         // 立即按对端系统重算设置（修饰键映射、发起权），不等下一次心跳。
                         let cur = LiveSettings::from_config(config, peer_os);
                         if cur != live {

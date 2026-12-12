@@ -189,6 +189,9 @@ pub trait InputInject: Send {
     fn scroll(&mut self, dx: f64, dy: f64, precise: bool) -> Result<()>;
     /// 普通滚轮是否平滑滚动（只影响非精密滚动的到达方式，不改变总量）。默认不支持。
     fn set_smooth_scroll(&mut self, _enabled: bool) {}
+    /// 单按 Shift（中间不按别的键、不点鼠标）是否切换本机中英输入法。用于 Windows 键盘控制 Mac，
+    /// 对齐 Windows 微软拼音的习惯；只有需要的平台实现，默认无操作。
+    fn set_shift_toggles_input_source(&mut self, _enabled: bool) {}
     /// 释放所有按下状态。断连/切换/权限回退的安全事务成员（FR-305），
     /// 实现必须幂等且尽力而为（单键失败不中断其余释放）。
     fn release_all(&mut self) -> Result<()>;
