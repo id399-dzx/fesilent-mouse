@@ -143,6 +143,7 @@ pub fn physical_entry_ratio(
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
     use super::*;
 
     fn mon(x: f64, y: f64, w: f64, h: f64, wmm: f64, hmm: f64) -> Monitor {
