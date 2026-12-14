@@ -34,6 +34,9 @@ mod hook_watch;
 #[cfg(any(target_os = "windows", test))]
 mod focus_handoff;
 
+#[cfg(any(target_os = "windows", test))]
+mod edid;
+
 #[cfg(target_os = "windows")]
 pub mod inject;
 

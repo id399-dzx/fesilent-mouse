@@ -55,6 +55,16 @@ pub struct VirtualScreen {
     pub scale: f32,
 }
 
+/// 一块显示器的像素矩形（与 [`VirtualScreen::rect`] 同一坐标系）与物理尺寸（F-1067）。
+/// 毫米为 0 表示读不到，`source` 写来源或读不到的原因（日志用）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct PhysicalMonitor {
+    pub rect: Rect,
+    pub width_mm: f64,
+    pub height_mm: f64,
+    pub source: String,
+}
+
 /// 捕获层产出的原始输入事件。
 /// 鼠标移动为相对位移（Raw Input / tap 的 delta，未加速），
 /// 由 ms-core 的影子光标模型累积为绝对坐标（TECH-REVIEW A-4）。
@@ -307,6 +317,10 @@ pub trait ScreenInfo: Send {
     /// macOS 坐标本身是逻辑点，为 1.0。用于两端光标速度一致的换算。
     fn coordinate_scale(&mut self) -> f32 {
         1.0
+    }
+    /// 各显示器的像素矩形与物理尺寸（F-1067）。默认返回空：该平台不提供时按比例穿屏。
+    fn monitors_physical(&mut self) -> Vec<PhysicalMonitor> {
+        Vec::new()
     }
 }
 
