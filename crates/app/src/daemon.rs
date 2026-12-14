@@ -153,6 +153,8 @@ fn report_crossing_mode(
         status.set_crossing_mode(Some(mode));
         *shown = Some(mode);
     }
+    // 空间排列按比例画与参考线用的几何（方位等设置变化时也经此刷新）。
+    status.set_physical_layout(engine.layout_snapshot().map(|s| (s, conn.align_guide())));
 }
 
 fn make_platform() -> impl Platform + Clone + Send + 'static {
@@ -1611,6 +1613,7 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
     live.apply(&mut engine);
     engine.set_own_physical(own_monitors.clone());
     let mut crossing_shown = None;
+    let (mut guide_sending, mut guide_showing) = (false, false);
     report_crossing_mode(&engine, conn, status, &mut crossing_shown);
     engine.set_collision_priority(collision_priority);
     engine.set_motion_scale(ms_core::engine::cross_scale(own_scale, peer_scale));
@@ -1823,6 +1826,16 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
             _ = control_poll.tick() => {
                 if !running.load(Ordering::Acquire) { break; }
                 capture.check_health().map_err(|e| format!("捕获已停止（TapDisabledLoop/HookLost）：{e}"))?;
+                // 空间排列拖动中的参考线：每 50ms 只发最新一条，对端 v12+ 才发（F-1067 二期）。
+                if let Some(guide) = status.take_align_guide()
+                    && conn.align_guide()
+                {
+                    if guide_sending != guide.on {
+                        tracing::info!(target: "mouseshare::app", on = guide.on, ratio = guide.ratio, "对齐参考线：发给对端");
+                        guide_sending = guide.on;
+                    }
+                    sender.send(&Msg::from(guide), &mut input_stats).await?;
+                }
                 if let Some(locked) = status.take_lock_request() {
                     let out = engine.set_local_lock(locked);
                     apply(out, &mut capture, &mut inject, &mut sender, &mut key_stats, &mut input_stats, status).await?;
@@ -2038,6 +2051,13 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
                             live = cur;
                         }
                     }
+                    Ok(Some(Msg::AlignGuide(guide))) => {
+                        if guide_showing != guide.on {
+                            tracing::info!(target: "mouseshare::app", on = guide.on, edge = ?guide.edge, ratio = guide.ratio, "对齐参考线：对端请求显示");
+                            guide_showing = guide.on;
+                        }
+                        status.notify_align_guide(guide);
+                    }
                     Ok(Some(Msg::DisplayPhysical(info))) => {
                         let monitors = info
                             .monitors
@@ -2128,6 +2148,13 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
     status.set_connected(false);
     status.set_peer_os(None);
     status.set_crossing_mode(None);
+    status.set_physical_layout(None);
+    let _ = status.take_align_guide();
+    status.notify_align_guide(ms_proto::AlignGuide {
+        edge: ms_proto::Edge::Left,
+        ratio: 0.0,
+        on: false,
+    });
     tracing::info!(target: "mouseshare::app", "会话已按安全顺序清理");
     session_result
 }

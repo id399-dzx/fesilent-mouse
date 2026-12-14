@@ -1621,10 +1621,15 @@ impl App {
             Side::Right
         };
         let available_width = ui.available_width();
-        let (height, height_animating) =
-            self.motion
-                .workspace
-                .canvas_height(target_side, available_width, now, reduced_motion);
+        // F-1067 二期：两端尺寸已知且开着物理对齐时，按真实比例画，沿边拖动即对齐。
+        let physical = physical_canvas_info(&self.handle.status, cfg, target_side);
+        let (height, height_animating) = self.motion.workspace.canvas_height(
+            target_side,
+            available_width,
+            physical.is_some(),
+            now,
+            reduced_motion,
+        );
         let (canvas, _) =
             ui.allocate_exact_size(Vec2::new(available_width, height), egui::Sense::hover());
         let painter = ui.painter().with_clip_rect(canvas);
@@ -1647,7 +1652,20 @@ impl App {
                 );
             }
         }
-        let mut rects = workspace::device_rects(canvas, target_side);
+        let align_now = if editable {
+            cfg.physical_align_pos
+        } else {
+            0.5
+        };
+        let layout_for = |side: Side, align: f64| match &physical {
+            Some(p) => {
+                let start =
+                    ms_core::physical::peer_start_mm(p.own.0.into(), p.peer.0.into(), align);
+                workspace::physical_rects(canvas, side, p.own, p.peer, start as f32).rects
+            }
+            None => workspace::device_rects(canvas, side),
+        };
+        let mut rects = layout_for(target_side, align_now);
         let drag_id = ui.id().with("mac_device_drag_origin");
         let interact_rect = self
             .motion
@@ -1681,20 +1699,52 @@ impl App {
         {
             drag_pointer = Some(pointer);
             let snapped = workspace::snapped_side(rects.windows.center(), pointer, target_side);
-            preview_target_mac = Some(workspace::device_rects(canvas, snapped).mac);
+            let candidate = physical
+                .as_ref()
+                .filter(|_| snapped == target_side)
+                .map(|p| p.candidate_align(canvas, target_side, align_now, pointer));
+            preview_target_mac = Some(layout_for(snapped, candidate.unwrap_or(align_now)).mac);
+            match (&physical, candidate) {
+                (Some(p), Some(align)) => self.request_guides(p, cfg, align, None),
+                (Some(_), None) => self.hide_guides(),
+                _ => {}
+            }
         }
         if editable && response.drag_stopped() {
             if let Some(pointer) = response.interact_pointer_pos() {
                 let origin = ui.ctx().data(|data| data.get_temp::<egui::Pos2>(drag_id));
                 if origin.is_some_and(|origin| origin.distance(pointer) > 12.0) {
-                    target_side = workspace::snapped_side(
+                    let snapped = workspace::snapped_side(
                         rects.windows.center(),
                         pointer,
                         Side::from_config(&cfg.side),
                     );
+                    let candidate = physical
+                        .as_ref()
+                        .map(|p| p.candidate_align(canvas, target_side, align_now, pointer))
+                        .unwrap_or(align_now);
+                    let (side, align) = workspace::drag_outcome(target_side, snapped, candidate);
+                    target_side = side;
                     cfg.side = target_side.key().to_owned();
                     *dirty = true;
-                    rects = workspace::device_rects(canvas, target_side);
+                    match (&physical, align) {
+                        (Some(p), Some(align)) => {
+                            cfg.physical_align_pos = align;
+                            tracing::info!(target: "mouseshare::ui", align, "空间排列：已保存对齐位置");
+                            // 松手后两块屏幕上的参考线再保留 3 秒，方便核对。
+                            self.request_guides(
+                                p,
+                                cfg,
+                                align,
+                                Some(std::time::Instant::now() + crate::status::GUIDE_HOLD),
+                            );
+                        }
+                        (Some(_), None) => self.hide_guides(),
+                        _ => {}
+                    }
+                    rects = layout_for(target_side, cfg.physical_align_pos);
+                } else if physical.is_some() {
+                    self.hide_guides();
                 }
             }
             ui.ctx().data_mut(|data| data.remove::<egui::Pos2>(drag_id));
@@ -1711,7 +1761,11 @@ impl App {
             response.clone().on_hover_cursor(cursor);
         }
 
-        let target_crossing = workspace::crossing_segment(rects.windows, target_side);
+        let target_crossing = if physical.is_some() {
+            overlap_segment(rects.windows, rects.mac, target_side)
+        } else {
+            workspace::crossing_segment(rects.windows, target_side)
+        };
         let frame = self.motion.workspace.update(
             canvas,
             target_side,
@@ -1797,6 +1851,26 @@ impl App {
         if editable {
             painter.line_segment(frame.crossing_segment, Stroke::new(4.0_f32, PURPLE));
         }
+        if let Some(p) = &physical {
+            let note = if !editable {
+                // 被控端：对齐由主控端决定，这里只读、变灰。
+                for screen in [frame.windows_rect, frame.mac_rect] {
+                    painter.rect_filled(screen, 13, Color32::from_white_alpha(150));
+                }
+                "对齐由主控设备调节"
+            } else if p.guide_supported {
+                "沿边拖动对端屏幕：两块屏幕边缘的紫线连成直线即对准"
+            } else {
+                "沿边拖动对端屏幕对齐（对端版本较旧，只在本机显示参考线）"
+            };
+            painter.text(
+                canvas.left_bottom() + Vec2::new(16.0, -14.0),
+                egui::Align2::LEFT_BOTTOM,
+                note,
+                FontId::proportional(12.0),
+                MUTED,
+            );
+        }
         if frame.arrow_alpha > 0.01 && !target_side.vertical() {
             let start = if target_side == Side::Left {
                 frame.windows_rect.left_center() - Vec2::new(10.0, 0.0)
@@ -1842,6 +1916,56 @@ impl App {
         if height_animating || frame.animating || local_focus_anim || peer_focus_anim {
             ui.ctx().request_repaint();
         }
+    }
+
+    /// 拖动中 / 松手后：本机边缘显示参考线，对端 v12+ 时把对应位置发过去（F-1067 二期）。
+    fn request_guides(
+        &mut self,
+        p: &PhysicalCanvasInfo,
+        cfg: &Config,
+        align: f64,
+        hold_until: Option<std::time::Instant>,
+    ) {
+        let snap = &p.snapshot;
+        let Some(point) = ms_core::physical::guide_point(&snap.own, &snap.own_rect, p.side) else {
+            return;
+        };
+        self.pending_guide = Some(super::GuideCommand::Show {
+            placement: super::align_guide::GuidePlacement {
+                edge: p.side,
+                x: point.x,
+                y: point.y,
+            },
+            hold_until,
+        });
+        if p.guide_supported
+            && let Some(ratio) = ms_core::physical::physical_entry_ratio(
+                &snap.own,
+                &snap.peer,
+                &snap.own_rect,
+                &snap.peer_rect,
+                point,
+                p.side,
+                cfg.display_offset,
+                align,
+            )
+        {
+            self.handle.status.push_align_guide(ms_proto::AlignGuide {
+                edge: ms_core::layout::opposite(p.side),
+                ratio,
+                on: true,
+            });
+        }
+    }
+
+    /// 收起两块屏幕上的参考线（换边或没拖动）。
+    fn hide_guides(&mut self) {
+        self.pending_guide = Some(super::GuideCommand::Hide);
+        self.handle.status.push_align_guide(ms_proto::AlignGuide {
+            edge: ms_proto::Edge::Left,
+            ratio: 0.0,
+            on: false,
+        });
     }
 
     fn draw_controls(&mut self, ui: &mut egui::Ui, cfg: &mut Config, dirty: &mut bool) {
@@ -2075,46 +2199,6 @@ impl App {
                 &mut cfg.physical_align,
             ) {
                 *dirty = true;
-            }
-            if cfg.physical_align {
-                // 对端在左右时沿竖直方向对齐，在上下时沿水平方向对齐。
-                let vertical = matches!(cfg.side.as_str(), "left" | "right");
-                ui.add_space(6.0);
-                ui.allocate_ui_with_layout(
-                    Vec2::new(ui.available_width(), 22.0),
-                    Layout::left_to_right(Align::Center),
-                    |ui| {
-                        ui.label(medium_text("本机屏幕的对齐位置", 13.0));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            tag_pill(
-                                ui,
-                                &align_label(cfg.physical_align_pos, vertical),
-                                PURPLE,
-                                PURPLE_WASH,
-                            );
-                        });
-                    },
-                );
-                if glass_slider(
-                    ui,
-                    "physical_align_pos",
-                    &mut cfg.physical_align_pos,
-                    0.0..=1.0,
-                    Some(0.05),
-                )
-                .changed()
-                {
-                    *dirty = true;
-                }
-                ui.label(
-                    RichText::new(if vertical {
-                        "穿过去光标偏上就往右拖（靠底边），偏下就往左拖（靠顶边）。"
-                    } else {
-                        "穿过去光标偏左就往右拖（靠右边），偏右就往左拖（靠左边）。"
-                    })
-                    .size(12.0)
-                    .color(MUTED),
-                );
             }
             ui.add_space(4.0);
             ui.label(
@@ -3744,26 +3828,82 @@ mod permission_tests {
     }
 }
 
-/// 对齐位置滑块旁的文字：两端对齐、居中，或离起始边的百分比（F-1067）。
-fn align_label(pos: f64, vertical: bool) -> String {
-    let pos = ms_core::physical::normalize_align(pos);
-    let (start, end) = if vertical {
-        ("顶边", "底边")
+/// 空间排列按真实比例画所需的信息（F-1067 二期）。
+struct PhysicalCanvasInfo {
+    snapshot: ms_core::physical::LayoutSnapshot,
+    guide_supported: bool,
+    /// 本端 / 对端（沿相邻边毫米, 垂直相邻边毫米）。
+    own: (f32, f32),
+    peer: (f32, f32),
+    side: ms_proto::Edge,
+}
+
+impl PhysicalCanvasInfo {
+    /// 拖动中指针 → 候选对齐位置（已夹到允许范围）。
+    fn candidate_align(
+        &self,
+        canvas: egui::Rect,
+        side: Side,
+        align_now: f64,
+        pointer: egui::Pos2,
+    ) -> f64 {
+        let start =
+            ms_core::physical::peer_start_mm(self.own.0.into(), self.peer.0.into(), align_now);
+        let layout = workspace::physical_rects(canvas, side, self.own, self.peer, start as f32);
+        let start = workspace::peer_start_from_pointer(&layout, side, self.peer.0, pointer);
+        ms_core::physical::align_for_peer_start(self.own.0.into(), self.peer.0.into(), start.into())
+    }
+}
+
+fn side_edge(side: Side) -> ms_proto::Edge {
+    match side {
+        Side::Left => ms_proto::Edge::Left,
+        Side::Top => ms_proto::Edge::Top,
+        Side::Right => ms_proto::Edge::Right,
+        Side::Bottom => ms_proto::Edge::Bottom,
+    }
+}
+
+/// 两端尺寸都已知、开关开着时返回按比例画所需信息；否则 None（空间排列保持原样）。
+fn physical_canvas_info(
+    status: &crate::status::ConnStatus,
+    cfg: &Config,
+    side: Side,
+) -> Option<PhysicalCanvasInfo> {
+    use ms_core::physical::edge_extent;
+    if !cfg.physical_align {
+        return None;
+    }
+    let (snapshot, guide_supported) = status.physical_layout()?;
+    let edge = side_edge(side);
+    let own = edge_extent(&snapshot.own, &snapshot.own_rect, edge)?;
+    let peer = edge_extent(
+        &snapshot.peer,
+        &snapshot.peer_rect,
+        ms_core::layout::opposite(edge),
+    )?;
+    Some(PhysicalCanvasInfo {
+        snapshot,
+        guide_supported,
+        own: (own.0 as f32, own.1 as f32),
+        peer: (peer.0 as f32, peer.1 as f32),
+        side: edge,
+    })
+}
+
+/// 两块屏相邻边上真正重叠（可穿越）的那一段；不重叠时取最近点的一小段。
+fn overlap_segment(own: egui::Rect, peer: egui::Rect, side: Side) -> [egui::Pos2; 2] {
+    let (lo, hi) = if side.vertical() {
+        (own.min.x.max(peer.min.x), own.max.x.min(peer.max.x))
     } else {
-        ("左边", "右边")
+        (own.min.y.max(peer.min.y), own.max.y.min(peer.max.y))
     };
-    if pos <= 0.02 {
-        format!("{start}对齐")
-    } else if pos >= 0.98 {
-        format!("{end}对齐")
-    } else if (pos - 0.5).abs() < 0.02 {
-        "居中".to_string()
-    } else {
-        format!(
-            "靠{} {:.0}%",
-            if pos < 0.5 { start } else { end },
-            (pos - 0.5).abs() * 200.0
-        )
+    let (lo, hi) = if hi > lo { (lo, hi) } else { (hi, hi + 2.0) };
+    match side {
+        Side::Left => [egui::pos2(own.min.x, lo), egui::pos2(own.min.x, hi)],
+        Side::Right => [egui::pos2(own.max.x, lo), egui::pos2(own.max.x, hi)],
+        Side::Top => [egui::pos2(lo, own.min.y), egui::pos2(hi, own.min.y)],
+        Side::Bottom => [egui::pos2(lo, own.max.y), egui::pos2(hi, own.max.y)],
     }
 }
 
@@ -3785,16 +3925,6 @@ fn crossing_mode_text(mode: Option<ms_core::physical::CrossingMode>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn 对齐位置文字() {
-        assert_eq!(align_label(0.0, true), "顶边对齐");
-        assert_eq!(align_label(1.0, true), "底边对齐");
-        assert_eq!(align_label(0.5, true), "居中");
-        assert_eq!(align_label(0.75, true), "靠底边 50%");
-        assert_eq!(align_label(0.25, false), "靠左边 50%");
-        assert_eq!(align_label(f64::NAN, true), "居中");
-    }
 
     #[test]
     fn 穿屏换算说明文字() {

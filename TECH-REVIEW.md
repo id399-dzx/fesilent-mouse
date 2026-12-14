@@ -120,6 +120,11 @@
 - **问题**：负底数 `pow` 结果未定义（部分驱动 NaN，F-1051）；`half` 是保留字（图标着色器编译失败）。静态检查与单测都看不到。
 - **修正**：改动着色器或 GL 窗口后，必须本机跑一次预览冒烟（`FESILENT_UI_PREVIEW=mac` + 相应演示变量）并检查日志无「GL error / 不可用」。
 
+### B-19 新浮层在请求处当场绘制会让主窗口报 GL_INVALID_OPERATION
+
+- **问题**（F-1067 二期参考线浮层，2026-12-13 预览冒烟）：在处理显示请求的函数里直接调用浮层 `draw`（其中首次 `show_native`），随后主窗口那一帧 egui 报 `vao.rs bind_vertex_array: GL_INVALID_OPERATION`，6/6 复现；改成请求处只置「待画」标记、在 `about_to_wait` 里统一 `draw` 并紧接着记 `current_overlay` 后，6/6 无报错。拖动图标本来就是这种写法，所以没出过问题。
+- **规则**：新浮层照拖动图标：创建前确认主窗口 GL 已初始化；显示请求只改状态，绘制放在事件循环统一位置，画完立即更新 `current_overlay`。改浮层后必须跑预览冒烟并 grep `GL error`。
+
 ### B-17 NSIS 版本资源只接受纯数字四段
 
 - **问题**：`VIProductVersion "0.2.4-dev.0"` 编译失败。

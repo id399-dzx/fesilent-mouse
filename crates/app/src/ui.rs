@@ -37,6 +37,7 @@ use crate::diag;
 use crate::status::{ConnStatus, ConnectionPhase};
 use crate::transfers::{self, Dir, Phase};
 
+mod align_guide;
 mod crossing_overlay;
 mod drag_badge;
 #[cfg(target_os = "macos")]
@@ -982,6 +983,8 @@ enum UserEvent {
     Crossing(f64, f64),
     /// 跨屏拖放图标状态（T-508）。
     DragBadge(crate::status::DragBadgeState),
+    /// 对端请求显示 / 收起对齐参考线（F-1067 二期）。
+    AlignGuide(ms_proto::AlignGuide),
     /// macOS：把本机正在进行的拖放交给接收窗口「接住」（T-508）。
     #[cfg(target_os = "macos")]
     CatchDrop,
@@ -1003,6 +1006,10 @@ struct App {
     current_overlay: Option<OverlayKind>,
     drag_badge: Option<drag_badge::DragBadge>,
     drag_badge_failed: bool,
+    /// 对齐参考线浮层（懒创建）与待处理的本机显示请求（界面绘制时置位，事件循环里执行）。
+    align_guide: Option<align_guide::AlignGuide>,
+    align_guide_failed: bool,
+    pending_guide: Option<GuideCommand>,
     #[cfg(target_os = "macos")]
     drop_catcher: Option<drop_catcher::DropCatcher>,
     /// 主窗口自己的下一次唤醒时间：浮层定时器把事件循环叫醒时，主窗口未到期就不重绘。
@@ -1106,10 +1113,35 @@ impl App {
                     handle.status.set_rtt_ms(3);
                     handle.status.set_crossing_mode(Some(
                         ms_core::physical::CrossingMode::Physical {
-                            own_inches: 13.6,
-                            peer_inches: 27.0,
+                            own_inches: 14.0,
+                            peer_inches: 37.0,
                         },
                     ));
+                    // 预览：14″ 笔记本（本机）在左、37″ 显示器（对端）在右，供空间排列按比例画。
+                    let mon = |w: f64, h: f64, wmm: f64, hmm: f64| ms_core::physical::Monitor {
+                        rect: ms_platform::Rect {
+                            x: 0.0,
+                            y: 0.0,
+                            w,
+                            h,
+                        },
+                        width_mm: wmm,
+                        height_mm: hmm,
+                    };
+                    let (own, peer) = (
+                        mon(2880.0, 1800.0, 302.0, 189.0),
+                        mon(3840.0, 2160.0, 819.6, 468.9),
+                    );
+                    handle.status.set_physical_layout(Some((
+                        ms_core::physical::LayoutSnapshot {
+                            own: vec![own],
+                            peer: vec![peer],
+                            own_rect: own.rect,
+                            peer_rect: peer.rect,
+                            side: ms_proto::Edge::Right,
+                        },
+                        true,
+                    )));
                     if preview_promo() {
                         populate_promo_nearby(&handle.status);
                         handle.status.set_peer_fingerprint([1; 32]);
@@ -1150,6 +1182,9 @@ impl App {
             current_overlay: None,
             drag_badge: None,
             drag_badge_failed: false,
+            align_guide: None,
+            align_guide_failed: false,
+            pending_guide: None,
             #[cfg(target_os = "macos")]
             drop_catcher: None,
             main_wake_at: None,
@@ -1532,6 +1567,46 @@ impl App {
         }
     }
 
+    /// 显示 / 收起参考线；浮层第一次用到时创建，失败则本次运行不再尝试（F-1067 二期）。
+    fn apply_guide(&mut self, event_loop: &ActiveEventLoop, command: GuideCommand) {
+        match command {
+            GuideCommand::Hide => {
+                if let Some(guide) = self.align_guide.as_mut() {
+                    guide.hide();
+                }
+            }
+            GuideCommand::Show {
+                placement,
+                hold_until,
+            } => {
+                // 与拖动图标相同：主窗口 GL 初始化前不建浮层（否则会抢先占用 GL 上下文，
+                // 预览冒烟实测偶发 GL_INVALID_OPERATION），请求留到下一轮。
+                if self.gl_window.is_none() {
+                    self.pending_guide = Some(command);
+                    return;
+                }
+                if self.align_guide.is_none() && !self.align_guide_failed {
+                    // SAFETY: 在事件循环回调（主线程、循环活跃）中创建浮层 GL 上下文。
+                    match unsafe { align_guide::AlignGuide::new(event_loop) } {
+                        Ok(guide) => {
+                            tracing::info!(target: "mouseshare::ui", "对齐参考线浮层已创建");
+                            self.align_guide = Some(guide);
+                        }
+                        Err(error) => {
+                            tracing::warn!(target: "mouseshare::ui", %error, "对齐参考线浮层不可用，本次运行不再尝试");
+                            self.align_guide_failed = true;
+                        }
+                    }
+                    // 创建会切换当前 GL 上下文：让主窗口下次绘制前切回。
+                    self.current_overlay = Some(OverlayKind::Guide);
+                }
+                if let Some(guide) = self.align_guide.as_mut() {
+                    guide.show(placement, hold_until);
+                }
+            }
+        }
+    }
+
     fn show_drag_badge(
         &mut self,
         event_loop: &ActiveEventLoop,
@@ -1584,6 +1659,33 @@ impl App {
 enum OverlayKind {
     Crossing,
     Badge,
+    Guide,
+}
+
+/// 本机参考线的显示请求（空间排列拖动时由界面发出）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum GuideCommand {
+    Show {
+        placement: align_guide::GuidePlacement,
+        hold_until: Option<std::time::Instant>,
+    },
+    Hide,
+}
+
+/// 对端发来的参考线 → 本机屏幕上的贴边点（入口边 + 比例，语义同 EnterScreen）。
+fn guide_placement_on(
+    rect: &ms_platform::Rect,
+    edge: ms_proto::Edge,
+    ratio: f32,
+) -> align_guide::GuidePlacement {
+    let r = f64::from(ratio.clamp(0.0, 1.0));
+    let (x, y) = match edge {
+        ms_proto::Edge::Left => (rect.x, rect.y + r * rect.h),
+        ms_proto::Edge::Right => (rect.x + rect.w, rect.y + r * rect.h),
+        ms_proto::Edge::Top => (rect.x + r * rect.w, rect.y),
+        ms_proto::Edge::Bottom => (rect.x + r * rect.w, rect.y + rect.h),
+    };
+    align_guide::GuidePlacement { edge, x, y }
 }
 
 fn prefers_reduced_motion_now() -> bool {
@@ -1679,6 +1781,19 @@ impl ApplicationHandler<UserEvent> for App {
             }
             return;
         }
+        if let Some(guide) = self.align_guide.as_mut()
+            && guide.id() == id
+        {
+            match event {
+                WindowEvent::RedrawRequested => {
+                    guide.draw(self.current_overlay != Some(OverlayKind::Guide));
+                    self.current_overlay = Some(OverlayKind::Guide);
+                }
+                WindowEvent::Resized(size) => guide.resized(size),
+                _ => {}
+            }
+            return;
+        }
         if let Some(badge) = self.drag_badge.as_mut()
             && badge.id() == id
         {
@@ -1749,6 +1864,26 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::Crossing(x, y) => self.play_crossing(event_loop, x, y),
             UserEvent::DragBadge(files) => self.show_drag_badge(event_loop, files),
+            UserEvent::AlignGuide(guide) => {
+                let command = if guide.on {
+                    self.handle
+                        .status
+                        .physical_layout()
+                        .map(|(layout, _)| GuideCommand::Show {
+                            placement: guide_placement_on(
+                                &layout.own_rect,
+                                guide.edge,
+                                guide.ratio,
+                            ),
+                            // 接收端 3 秒无更新自动收起（断线兜底）。
+                            hold_until: Some(std::time::Instant::now() + crate::status::GUIDE_HOLD),
+                        })
+                        .unwrap_or(GuideCommand::Hide)
+                } else {
+                    GuideCommand::Hide
+                };
+                self.apply_guide(event_loop, command);
+            }
             #[cfg(target_os = "macos")]
             UserEvent::CatchDrop => match self.drop_catcher.as_mut() {
                 Some(catcher) => catcher.catch(),
@@ -1808,8 +1943,20 @@ impl ApplicationHandler<UserEvent> for App {
     /// 事件循环常因其他消息醒来（WaitCancelled），这里每轮都会检查。
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let now = std::time::Instant::now();
+        if let Some(command) = self.pending_guide.take() {
+            self.apply_guide(event_loop, command);
+        }
+        if let Some(guide) = self.align_guide.as_mut() {
+            guide.tick(now);
+            if guide.needs_draw() {
+                guide.draw(self.current_overlay != Some(OverlayKind::Guide));
+                self.current_overlay = Some(OverlayKind::Guide);
+            }
+        }
         #[cfg(not(target_os = "windows"))]
         let mut wakes = Vec::new();
+        #[cfg(not(target_os = "windows"))]
+        wakes.extend(self.align_guide.as_ref().and_then(|g| g.next_wake()));
         if let Some(badge) = self.drag_badge.as_mut() {
             badge.tick(now);
             #[cfg(not(target_os = "windows"))]
@@ -1838,6 +1985,7 @@ impl ApplicationHandler<UserEvent> for App {
         // Windows 只有两个浮层。直接取最早期限，避免每轮消息处理都分配 Vec。
         #[cfg(target_os = "windows")]
         let wake = [
+            self.align_guide.as_ref().and_then(|g| g.next_wake()),
             self.drag_badge.as_ref().and_then(|b| b.next_wake()),
             self.crossing_overlay.as_ref().and_then(|o| o.next_wake()),
         ]
@@ -2042,6 +2190,14 @@ pub fn run(
                     .unwrap_or(false)
             })));
         }
+        let guide_proxy = std::sync::Mutex::new(proxy.clone());
+        app.handle
+            .status
+            .set_align_guide_listener(Some(Box::new(move |guide| {
+                if let Ok(proxy) = guide_proxy.lock() {
+                    let _ = proxy.send_event(UserEvent::AlignGuide(guide));
+                }
+            })));
         let badge_proxy = std::sync::Mutex::new(proxy.clone());
         app.handle
             .status
@@ -2066,6 +2222,41 @@ pub fn run(
             let _ =
                 landing.send_event(UserEvent::DragBadge(crate::status::DragBadgeState::Landing));
         });
+    }
+    // 演示用：FESILENT_DEMO_ALIGN_GUIDE="x,y" 在该点（贴右边）显示对齐参考线 3 秒（单机检查浮层）。
+    if let Some((x, y)) = std::env::var("FESILENT_DEMO_ALIGN_GUIDE")
+        .ok()
+        .and_then(|v| {
+            let mut it = v.split(',').filter_map(|x| x.trim().parse::<f64>().ok());
+            Some((it.next()?, it.next()?))
+        })
+    {
+        let w = (x * 2.0).max(1.0);
+        app.handle.status.set_physical_layout(Some((
+            ms_core::physical::LayoutSnapshot {
+                own: Vec::new(),
+                peer: Vec::new(),
+                own_rect: ms_platform::Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    w,
+                    h: y * 2.0,
+                },
+                peer_rect: ms_platform::Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    w,
+                    h: y * 2.0,
+                },
+                side: ms_proto::Edge::Right,
+            },
+            true,
+        )));
+        let _ = proxy.send_event(UserEvent::AlignGuide(ms_proto::AlignGuide {
+            edge: ms_proto::Edge::Right,
+            ratio: 0.5,
+            on: true,
+        }));
     }
     // 演示用：FESILENT_DEMO_CROSSING="x,y" 每 2.5 秒在该点播放一次穿越提示（单机检查效果）。
     if let Some((x, y)) = std::env::var("FESILENT_DEMO_CROSSING").ok().and_then(|v| {

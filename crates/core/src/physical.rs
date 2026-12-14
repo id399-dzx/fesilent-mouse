@@ -120,6 +120,17 @@ fn along_vertical(side: Edge) -> bool {
     matches!(side, Edge::Left | Edge::Right)
 }
 
+/// 空间排列按比例画、算参考线所需的两端几何（尺寸已做可信度处理）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct LayoutSnapshot {
+    pub own: Vec<Monitor>,
+    pub peer: Vec<Monitor>,
+    pub own_rect: Rect,
+    pub peer_rect: Rect,
+    /// 对端相对本端的方位。
+    pub side: Edge,
+}
+
 /// 当前穿屏换算方式（界面与日志用）。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum CrossingMode {

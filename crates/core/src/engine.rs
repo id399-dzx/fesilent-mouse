@@ -247,6 +247,17 @@ impl Engine {
         self.physical_align_pos = crate::physical::normalize_align(align);
     }
 
+    /// 两端几何快照（对端尺寸收到前为 None），供空间排列按比例画与算参考线。
+    pub fn layout_snapshot(&self) -> Option<crate::physical::LayoutSnapshot> {
+        Some(crate::physical::LayoutSnapshot {
+            own: self.own_physical.clone(),
+            peer: self.peer_physical.clone()?,
+            own_rect: self.own_rect,
+            peer_rect: self.peer_rect,
+            side: self.layout.peer_position,
+        })
+    }
+
     /// 当前穿屏换算方式与原因。
     pub fn crossing_mode(&self) -> crate::physical::CrossingMode {
         use crate::physical::{CrossingMode, edge_inches};
