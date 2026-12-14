@@ -264,7 +264,7 @@ impl GlutinWindowContext {
         }
 
         // SAFETY: 同本函数约定。
-        unsafe { Self::new_with(event_loop, win_attrs, want_material) }
+        unsafe { Self::new_with(event_loop, win_attrs, want_material, want_material) }
     }
 
     /// 按给定窗口属性创建 GL 窗口（主窗口与托盘面板共用）。
@@ -274,14 +274,15 @@ impl GlutinWindowContext {
     unsafe fn new_with(
         event_loop: &ActiveEventLoop,
         win_attrs: winit::window::WindowAttributes,
+        transparent: bool,
         want_material: bool,
     ) -> Result<Self, String> {
         let template = glutin::config::ConfigTemplateBuilder::new()
             .prefer_hardware_accelerated(None)
             .with_depth_size(0)
             .with_stencil_size(0)
-            .with_alpha_size(if want_material { 8 } else { 0 })
-            .with_transparency(want_material);
+            .with_alpha_size(if transparent { 8 } else { 0 })
+            .with_transparency(transparent);
 
         let (mut window, gl_config) = glutin_winit::DisplayBuilder::new()
             .with_preference(glutin_winit::ApiPreference::FallbackEgl)
@@ -291,7 +292,7 @@ impl GlutinWindowContext {
                 #[allow(clippy::expect_used)]
                 let first = it.next().expect("无可用 GL 配置");
                 // 需要原生材质时优先选支持透明的配置；没有则用第一个（保持不透明）。
-                if want_material && first.supports_transparency() != Some(true) {
+                if transparent && first.supports_transparency() != Some(true) {
                     it.find(|config| config.supports_transparency() == Some(true))
                         .unwrap_or(first)
                 } else {
