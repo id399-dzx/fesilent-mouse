@@ -135,6 +135,16 @@ pub struct MonitorPhysical {
     pub height_mm: f32,
 }
 
+/// 对齐参考线（ALPN v12 起，F-1067 二期）：主控端在空间排列里拖动对端屏幕时发送，
+/// 对端在入口边 `edge` 的 `ratio` 处显示一条参考线（语义同 EnterScreen）；`on=false` 收起。
+/// 接收端 3 秒没收到更新自动收起。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct AlignGuide {
+    pub edge: Edge,
+    pub ratio: f32,
+    pub on: bool,
+}
+
 /// `DisplayPhysical` 最多携带的显示器数，多余由发送端截断。
 pub const MAX_PHYSICAL_MONITORS: usize = 16;
 

@@ -40,6 +40,7 @@ const ALPN_V8: &[u8] = b"mouseshare/8";
 const ALPN_V9: &[u8] = b"mouseshare/9";
 const ALPN_V10: &[u8] = b"mouseshare/10";
 const ALPN_V11: &[u8] = b"mouseshare/11";
+const ALPN_V12: &[u8] = b"mouseshare/12";
 /// 文件专用连接：发送方从低优先级（DSCP CS1）socket 拨向对端监听端口，只承载文件
 /// 流（FileOffer/FileChunk/FileDone，线路格式同主连接），拥塞窗口与键鼠主连接分开。
 const ALPN_FILES: &[u8] = b"mouseshare-files/1";
@@ -47,8 +48,8 @@ const ALPN_FILES: &[u8] = b"mouseshare-files/1";
 const MOTION_DATAGRAM_SEND_BUFFER: usize = 4 * 1024;
 /// 本版本支持的 ALPN，优先级从高到低。
 const SUPPORTED_ALPN: &[&[u8]] = &[
-    ALPN_V11, ALPN_V10, ALPN_V9, ALPN_V8, ALPN_V7, ALPN_V6, ALPN_V5, ALPN_V4, ALPN_V3, ALPN_V2,
-    ALPN_V1,
+    ALPN_V12, ALPN_V11, ALPN_V10, ALPN_V9, ALPN_V8, ALPN_V7, ALPN_V6, ALPN_V5, ALPN_V4, ALPN_V3,
+    ALPN_V2, ALPN_V1,
 ];
 /// 监听端额外接受的 ALPN：v5 端点接受文件专用连接。
 const SERVER_EXTRA_ALPN: &[&[u8]] = &[ALPN_FILES];
@@ -155,16 +156,22 @@ impl Endpoint {
         Self::with_alpn(bind, identity, &[ALPN_V4, ALPN_V3, ALPN_V2, ALPN_V1])
     }
 
+    /// 模拟只支持到 v11 的版本（不显示对齐参考线），仅供兼容性测试。
+    #[doc(hidden)]
+    pub fn new_legacy_v11(bind: SocketAddr, identity: &Identity) -> Result<Self> {
+        Self::with_alpn(bind, identity, &SUPPORTED_ALPN[1..])
+    }
+
     /// 模拟只支持到 v10 的版本（不交换显示器物理尺寸），仅供兼容性测试。
     #[doc(hidden)]
     pub fn new_legacy_v10(bind: SocketAddr, identity: &Identity) -> Result<Self> {
-        Self::with_alpn(bind, identity, &SUPPORTED_ALPN[1..])
+        Self::with_alpn(bind, identity, &SUPPORTED_ALPN[2..])
     }
 
     /// 模拟只支持到 v9 的版本（移动不带时间戳），仅供兼容性测试。
     #[doc(hidden)]
     pub fn new_legacy_v9(bind: SocketAddr, identity: &Identity) -> Result<Self> {
-        Self::with_alpn(bind, identity, &SUPPORTED_ALPN[2..])
+        Self::with_alpn(bind, identity, &SUPPORTED_ALPN[3..])
     }
 
     /// 模拟只支持 v1 的旧版本端点，仅供兼容性测试。
@@ -191,7 +198,7 @@ impl Endpoint {
         let mut server_alpn = alpn.to_vec();
         if alpn.iter().any(|p| {
             [
-                ALPN_V5, ALPN_V6, ALPN_V7, ALPN_V8, ALPN_V9, ALPN_V10, ALPN_V11,
+                ALPN_V5, ALPN_V6, ALPN_V7, ALPN_V8, ALPN_V9, ALPN_V10, ALPN_V11, ALPN_V12,
             ]
             .contains(p)
         }) {
@@ -319,7 +326,7 @@ impl Conn {
         self.conn.remote_address()
     }
 
-    /// 协商到的协议版本（1–11）；未协商 ALPN 视为 1。
+    /// 协商到的协议版本（1–12）；未协商 ALPN 视为 1。
     pub fn protocol_version(&self) -> u8 {
         let protocol = self
             .conn
@@ -327,6 +334,7 @@ impl Conn {
             .and_then(|data| data.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
             .and_then(|data| data.protocol);
         match protocol.as_deref() {
+            Some(p) if p == ALPN_V12 => 12,
             Some(p) if p == ALPN_V11 => 11,
             Some(p) if p == ALPN_V10 => 10,
             Some(p) if p == ALPN_V9 => 9,
@@ -379,6 +387,11 @@ impl Conn {
     /// 对端是否理解带发送时刻的鼠标移动（v10+）。
     pub fn move_stamps(&self) -> bool {
         self.protocol_version() >= 10
+    }
+
+    /// 对端是否显示对齐参考线（v12+，F-1067 二期）。
+    pub fn align_guide(&self) -> bool {
+        self.protocol_version() >= 12
     }
 
     /// 对端是否交换显示器物理尺寸（v11+，F-1067）。

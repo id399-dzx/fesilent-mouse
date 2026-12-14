@@ -96,6 +96,7 @@ messages! {
     0x18 => MouseMove,
     0x19 => MouseMoveStamped,
     0x1A => DisplayPhysical,
+    0x1B => AlignGuide,
     0x20 => ClipboardData,
     0x30 => FileOffer,
     0x31 => FileAccept,

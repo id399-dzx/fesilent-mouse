@@ -215,11 +215,20 @@ fn 全消息样本_roundtrip_且编号锁定() {
             .into(),
             0x1A,
         ),
+        (
+            AlignGuide {
+                edge: Edge::Left,
+                ratio: 0.42,
+                on: true,
+            }
+            .into(),
+            0x1B,
+        ),
     ];
     assert_eq!(
         samples.len(),
-        30,
-        "SPEC §3 共 30 种消息（含 v3 DeviceInfo、v4 DeviceName、v6 DragDrop、v7 DragHold/DragPull、v8 DragCarry、v9 PlatformInfo、v10 MouseMoveStamped、v11 DisplayPhysical），缺一不可"
+        31,
+        "SPEC §3 共 31 种消息（含 v3 DeviceInfo、v4 DeviceName、v6 DragDrop、v7 DragHold/DragPull、v8 DragCarry、v9 PlatformInfo、v10 MouseMoveStamped、v11 DisplayPhysical、v12 AlignGuide），缺一不可"
     );
     for (msg, expect_code) in samples {
         assert_eq!(msg.msg_type(), expect_code, "{msg:?} 编号与 SPEC §3 不符");
