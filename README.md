@@ -1,97 +1,133 @@
 # Fesilent Mouse
 
-在同一局域网中共享 Windows / Mac 的键盘鼠标、剪贴板和文件。Mac 默认接收控制，也可在设置中显式开启主控。
+[![构建](https://github.com/id399-dzx/fesilent-mouse/actions/workflows/build.yml/badge.svg)](https://github.com/id399-dzx/fesilent-mouse/actions/workflows/build.yml)
+[![最新版本](https://img.shields.io/github/v/release/id399-dzx/fesilent-mouse?label=%E6%9C%80%E6%96%B0%E7%89%88%E6%9C%AC)](https://github.com/id399-dzx/fesilent-mouse/releases/latest)
 
-基于 [Yujay-Z/MouseShare](https://github.com/Yujay-Z/MouseShare) 的原生 Rust / egui 工具。本 Fork 保留上游核心与作者历史，重新设计设置界面，并改进连接配置体验。来源和权利边界见 [NOTICE.md](NOTICE.md)，上游原说明见 [docs/UPSTREAM-README.md](docs/UPSTREAM-README.md)。
+一套键盘鼠标，同时用 Windows 和 Mac：鼠标推过屏幕边缘就到另一台电脑，剪贴板和文件跟着走。只在局域网内工作，原生 Rust 编写，不依赖网页界面。
 
-## 0.2.3 的更新
+基于 [Yujay-Z/MouseShare](https://github.com/Yujay-Z/MouseShare) 的 Fork，保留上游核心与作者历史。来源与权利说明见 [NOTICE.md](NOTICE.md)。
 
-- 新增命名布局方案：保存、更新、恢复和删除设备方位、偏移与连接目标；恢复使用最新地址，不重新加入已移除设备。
-- 修复精密滚动在倍率调整及系统整数边界丢失小幅位移的问题，普通滚轮行为保持一致。
-- 完善Mac辅助功能授权恢复提示及稳定签名构建，增加正式分发的签名、公证检查工具。
+## 功能
 
-[下载 v0.2.3 预览版](https://github.com/id399-dzx/fesilent-mouse/releases/tag/v0.2.3)：Windows x64 免安装 EXE 与 Apple Silicon Mac ZIP，附 SHA256SUMS。Windows未签名，公开Mac包为ad-hoc签名、未经Apple公证；正式分发工具就绪不表示本预览包已公证。仍每次一台活动连接，原生跨屏文件拖拽尚未提供。
+**键鼠共享**
+- 鼠标推过屏幕边缘即切换到另一台电脑；在「空间排列」里拖动设备设定上下左右方位与沿边偏移。
+- 支持 Windows ↔ Mac、Windows ↔ Windows、Mac ↔ Mac；跨系统时自动交换 Ctrl / ⌘，同系统时不交换。
+- 键鼠走最高优先级通道，鼠标移动走低延迟数据报；Mac 端滚轮平滑滚动（可关闭）。
+- 光标穿过屏幕边界时有液态提示动画；菜单栏 / 托盘图标用圆点显示当前控制的是哪台。
+- 快捷键：默认 `Ctrl+Alt+空格` 切换 / 返回，`Ctrl+Alt+L` 临时锁定在本机，均可修改。
 
-## 0.2.1 的更新
+**剪贴板与文件**
+- 文本、图片、HTML 跨机复制粘贴；复制文件后到另一台粘贴即传输。
+- 跨屏拖放文件：Mac ↔ Windows 双向，拖动时光标旁显示文件图标，落地后自动选中。
+- 文件走独立的低优先级连接，传大文件时键鼠不卡；支持速率显示、取消、大文件确认与完整性校验。
 
-- 使用新的黑白品牌图标，覆盖 Windows EXE、主窗口、Mac Dock 及菜单栏/托盘。
-- [下载 v0.2.1 预览版](https://github.com/id399-dzx/fesilent-mouse/releases/tag/v0.2.1)：Windows x64 免安装 EXE 与 Apple Silicon Mac ZIP。
+**连接与设备**
+- 局域网自动发现附近设备；也可手动输入 IP（省略端口时补默认的 `53728`）。
+- 首次连接两端核对六位配对码；QUIC + TLS 加密，设备指纹固定。
+- 「我的设备」保存多台电脑的名称、方位与连接方式，每次连接其中一台。
+- 开机自启、单实例（重复打开会唤回已有窗口）、关闭窗口后在托盘继续运行。
 
-## 0.2.2 的更新
+## 开发中（尚未发布）
 
-增加单实例工作台：重复打开会恢复已有窗口，多台电脑在“我的设备”中统一添加、选择和管理。工作台自动显示本机的 `IP:端口` 并可一键复制；手动输入对端IP无需查询端口，省略时默认补为 `53728`，显式有效端口保持不变。
+以下功能在 [`perf/input-send-coalesce-priority`](https://github.com/id399-dzx/fesilent-mouse/tree/perf/input-send-coalesce-priority) 分支，还没有进入正式版本：
 
-[下载 v0.2.2 预览版](https://github.com/id399-dzx/fesilent-mouse/releases/tag/v0.2.2)：Windows x64 免安装 EXE 与 Apple Silicon Mac ZIP，附 SHA256SUMS。
+- **按物理尺寸穿屏**：两台显示器尺寸不同时，光标按真实物理位置过渡，不再偏上偏下。在空间排列里点两台设备之间，弹出对齐卡片，按真实比例拖动对齐，两块屏幕上同时显示参考线。
+- **托盘快捷面板**：左键点托盘 / 菜单栏图标弹出小面板，可调各显示器亮度（外接屏走 DDC/CI，笔记本自带屏也支持），查看蓝牙与罗技接收器外设的电量。界面参考 [PaneDuo](https://github.com/NEXT-GA/PaneDuo)。
+- **单按 Shift 切换输入法**：用 Windows 键盘控制 Mac 时，单按 Shift 切换 Mac 的中英文输入法。
+- 修复：在 Windows 上点过本软件窗口后，键盘到 Mac 上失灵；Windows 开机自启不生效；浅色任务栏上托盘图标看不清。
 
-## 0.2.0 的改进
+## 下载与安装
 
-- 官网同风格的原生设备工作台：雾白与淡紫粉背景、白色圆角面板、黑色胶囊按钮，窄窗口自动重排导航。
-- 控制端可拖动对端屏幕向上下左右吸附，设备各自保留名称、方位与沿边偏移。
-- 可设置快捷键与临时锁定；Mac 主控显式开启，旧配置保持默认接收模式。
-- 会话接通权限、心跳与显示变化检查；文件并发同名避让、取消与完整性校验。
-- 区分搜索、等待接入、配对、连接与重连，显示引擎当前控制目标；首次图形界面配对需核对六位码，可从设备管理重新配对。
-- 手动输入 Mac 的 IPv4 地址时，自动补齐默认端口 `53728`。
-- 地址先校验再应用；运行中应用新地址会重启连接，不再显示“即时生效”却继续使用旧地址。
-- 连接错误显示在界面中，并说明 Mac 端需要留空地址、启用互控。
-- 底部轻量传输入口、真实失败原因、接收目录快捷打开；保留传输速率、取消、大文件确认、剪贴板历史与诊断导出。
-- 轻触、标准、防误触三种切换手感预设，保留高级数值调整及恢复默认。
-- 独立的应用标识、配置、身份与接收目录，避免覆盖原 MouseShare。
-- GitHub Actions 自动构建 Windows x64 和 Apple Silicon macOS，执行格式、Clippy 与工作区测试。
+到 [Releases](https://github.com/id399-dzx/fesilent-mouse/releases/latest) 下载最新版本：
 
-## 下载与运行
+| 系统 | 文件 | 安装 |
+| --- | --- | --- |
+| Windows x64 | `FesilentMouse-Setup-<版本>-x64.exe` | 双击安装，按当前用户安装，不需要管理员权限 |
+| Mac（Apple 芯片） | `FesilentMouse-<版本>-macOS-arm64.dmg` | 打开后把 Fesilent Mouse 拖进「应用程序」 |
 
-构建工件位于 [Actions](https://github.com/id399-dzx/fesilent-mouse/actions/workflows/build.yml) 的成功运行页面中。选择与设备对应的 artifact，解压后运行；GitHub 下载 Actions 工件需要登录。正式发布包若有，见 [Releases](https://github.com/id399-dzx/fesilent-mouse/releases)。
+每个版本附 `SHA256SUMS` 用于核对下载完整性。
 
-- Windows x64：`fesilent-mouse-Windows-x64` 内的 `fesilent-mouse.exe`，免安装运行。
-- Apple Silicon macOS：`fesilent-mouse-macOS-arm64` 内的 zip，解压得到 `fesilent-mouse.app`。
-- 每个包附有 `SHA256SUMS`。当前包未购买 Windows 签名或 Apple 公证；首次运行可能需要用户手动确认。
+安装包暂未做 Windows 签名与 Apple 公证，首次打开会有提示：
+
+- **Windows**：提示「Windows 已保护你的电脑」时，点「更多信息 → 仍要运行」。
+- **Mac**：提示无法验证开发者时，到「系统设置 → 隐私与安全性」点「仍要打开」，再按提示在「辅助功能」里勾选本应用。
 
 ## 首次连接
 
-1. 两台电脑连接同一个局域网，并启动软件。
-2. **Mac 端选择自动发现，地址留空，然后启用互控。**在系统设置的“隐私与安全性 → 辅助功能”中手动授予本应用权限。
-3. Windows 端选择自动发现；若无法发现，改为手动连接并填写 **Mac 的局域网 IPv4**，例如 `192.168.1.20` 或 `192.168.1.20:53728`，再应用并启用互控。不要两端都填写手动地址。
-4. 选择 Mac 相对 Windows 屏幕的位置，然后向对应的屏幕边缘继续推鼠标，达到推挤距离后切换控制。
+1. 两台电脑接入同一个局域网，都打开 Fesilent Mouse。
+2. 在「附近的设备」里选择另一台电脑；找不到时改为手动连接，填对方的局域网 IPv4（如 `192.168.1.20`）。只需在一端填写地址。
+3. 两端会显示六位配对码，核对一致后分别确认。
+4. 在「空间排列」里把另一台电脑拖到它实际所在的方位，然后把鼠标推向那一侧的屏幕边缘。
 
-首次连接时，两端图形界面会显示六位配对码，核对一致后分别确认。需要重新配对时，请在**两台电脑上都先「忘记已配对设备」**，再重新连接；只忘记一端会导致另一端沿用原信任记录、不再显示配对码。
+需要重新配对时，要在**两台电脑上都**先「忘记已配对设备」再连接；只忘记一端，另一端会沿用旧的信任记录，不再显示配对码。
 
-文本、图片和 HTML 可跨机复制粘贴。复制文件后切到另一台电脑粘贴，接收目录默认是 `下载/FesilentMouse`。Mac 默认接收 Windows 控制；在「使用偏好」开启「允许这台 Mac 主动控制对端」后，也可用 Mac 键鼠控制 Windows。默认 Ctrl+Alt+空格切换/返回，Ctrl+Alt+L 临时锁在本机，组合键可修改。
+Mac 默认只接收控制；要用 Mac 的键鼠控制另一台，在「使用偏好」里打开「允许这台 Mac 主动控制对端」。
 
-「我的设备」可保存多台电脑并设置名称、方位和沿边偏移，每次选择一台连接。有其他旧配对的两端需要分别点击「添加新设备」才能接纳新身份；清单记录不等于在线或已授权。
-
-## 设置与数据
+## 设置与数据位置
 
 | 内容 | Windows | macOS |
 | --- | --- | --- |
 | 配置与设备身份 | `%APPDATA%\FesilentMouse\` | `~/Library/Application Support/FesilentMouse/` |
 | 日志 | `%LOCALAPPDATA%\FesilentMouse\logs\` | `~/Library/Logs/FesilentMouse/` |
-| 接收文件 | `~/Downloads/FesilentMouse/` | `~/Downloads/FesilentMouse/` |
+| 接收的文件 | `~/Downloads/FesilentMouse/` | `~/Downloads/FesilentMouse/` |
 
-首次运行不会自动复制原 MouseShare 的设置或私钥。原版和本版不要同时启用互控，以免竞争输入钩子或监听端口。关闭设置窗口会继续在托盘运行；从托盘菜单退出可结束程序。
+卸载后配置与配对信息保留，重装不需要重新配对。遇到问题时附上两台电脑的日志最便于排查。
 
-## 本地构建
+## 从源码构建
 
 需要 Rust stable（edition 2024）及对应平台的 C 工具链。
+
+```bash
+# Apple Silicon Mac：生成 .app
+bash scripts/build-macos-app.sh
+
+# Mac：生成 DMG
+bash scripts/build-macos-dmg.sh
+```
 
 ```powershell
 # Windows：在 Visual Studio 开发者 PowerShell 中执行（需要 C++ Build Tools / Windows SDK）
 .\scripts\build-windows.ps1
 ```
 
-```bash
-# Apple Silicon macOS
-bash scripts/build-macos-app.sh
+提交前的完整校验（格式、Clippy、Windows 平台层交叉检查、全部测试，与 CI 相同）：
 
-# 校验
-cargo fmt --all --check
-cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo test --workspace --locked
+```bash
+bash scripts/verify.sh
 ```
 
-开发时使用 `--log-dir ./logs` 将日志保留在项目内。设置环境变量 `FESILENT_SHOW_WINDOW=1` 可在本次启动直接显示设置窗口。完整设计与验证范围见 [docs/FESILENT-UI.md](docs/FESILENT-UI.md)。
+开发时运行加 `--log-dir ./logs`，日志留在项目目录内。
+
+## 项目结构
+
+| 目录 | 内容 |
+| --- | --- |
+| `crates/core` | 控制状态机、边缘切换、输入映射 |
+| `crates/proto` | 网络消息与编解码 |
+| `crates/net` | QUIC 连接、发现、配对、文件传输 |
+| `crates/platform` | 平台接口定义 |
+| `crates/platform-windows` / `crates/platform-macos` | 键鼠捕获与注入、剪贴板、拖放、亮度、电量等平台实现 |
+| `crates/app` | 应用入口与 egui 界面 |
+
+## 文档
+
+- [REQUIREMENTS.md](REQUIREMENTS.md)：功能需求
+- [SPEC.md](SPEC.md)：工程契约（端口、消息编号、路径、依赖基线）
+- [DEVELOPMENT.md](DEVELOPMENT.md)：架构与平台实现要点
+- [TECH-REVIEW.md](TECH-REVIEW.md)：踩过的坑与对策
+- [TASKS.md](TASKS.md)：任务与进度
+- [CHANGELOG.md](CHANGELOG.md)：更新日志（新版本的说明见 [Releases](https://github.com/id399-dzx/fesilent-mouse/releases)）
+- [docs/WINDOWS-TESTING.md](docs/WINDOWS-TESTING.md)：Windows 测试说明
+- [docs/FESILENT-MAC-PERMISSION-RECOVERY.md](docs/FESILENT-MAC-PERMISSION-RECOVERY.md)：Mac 辅助功能授权异常的恢复办法
+- [docs/UPSTREAM-README.md](docs/UPSTREAM-README.md)：上游原说明
 
 ## 使用范围
 
-仅支持局域网，手动连接目前使用 IPv4。网络继续沿用上游 QUIC/TLS、UDP 53728 和协议，不支持公网远程桌面或屏幕画面传输。本批不提供系统服务，暂不支持 Windows UAC 安全桌面、登录界面和 Mac 锁屏控制；Linux 按用户选择暂缓。
+- 只支持局域网，不支持公网远程控制或屏幕画面传输；手动连接目前只支持 IPv4。
+- 同一时间连接一台电脑。
+- 不能控制 Windows 的 UAC 安全桌面、登录界面和 Mac 锁屏。
+- Mac 只提供 Apple 芯片版本，Windows 只提供 x64 版本；暂不支持 Linux。
 
-自动构建与界面检查不能替代双机实际互控、Mac 授权和输入手感测试；验证记录会明确区分这些结果。
+## 来源与许可
+
+本项目 Fork 自 [Yujay-Z/MouseShare](https://github.com/Yujay-Z/MouseShare)。上游仓库没有附开源许可证，本 Fork 也没有为上游代码追加许可证；再发布或商用前请向相应权利人取得授权。移植的第三方代码（[liquid-glass](https://github.com/bilalgursen/liquid-glass)、[PaneDuo](https://github.com/NEXT-GA/PaneDuo)，均为 MIT）及其许可声明见 [NOTICE.md](NOTICE.md)。

@@ -313,3 +313,4 @@
 | 2026-12-14 | F-1068 二期外设电量 | 移植 PaneDuo 电量读取（Win 设备树/BLE GATT/罗技 HID++，Mac IORegistry）与「设备电量」圆环界面；windows crate 增 WinRT 蓝牙等 feature（非新依赖）；verify.sh 全绿 449 测试，预览无 GL 报错 | 完成，待真机 | 本次提交 |
 | 2026-12-14 | CI 修复 | Windows 作业编译 ms-platform-macos 时 dedupe 未使用报错（mac 电量模块未按平台门控）；改为仅 macOS 或测试时编译；verify.sh 全绿 449 | 完成 | 本次提交 |
 | 2026-12-14 | Windows 包（外设电量） | CI run 49250334266（dd8c3c0）Windows 作业通过；dist/windows-F-1068-battery 两个文件 SHA256 OK，exe 含「设备电量」；macOS 作业未分到机器 15 分钟后被取消（0 步，基础设施问题），已重跑失败作业 | Windows 完成，Mac 作业重跑中 | dd8c3c0 |
+| 2026-12-14 | README 重写 | 用户要求在 GitHub 整理项目，选定只重写 README：改为功能/开发中/下载安装/首次连接/数据位置/构建/结构/文档/范围/来源；NOTICE 补 PaneDuo（MIT）与 lucide（ISC）许可全文 | 完成 | 本次提交 |
