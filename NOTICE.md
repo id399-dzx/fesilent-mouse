@@ -116,3 +116,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
+
+## 演示视频的音频
+
+`docs/media/fesilent-mouse-promo.mp4` 中的背景音乐为 Mixkit 的 House Vibez（Lily J），按 [Mixkit Stock Music Free License](https://mixkit.co/license/#musicFree) 使用，不要求署名；音效 12 段均来自 [Freesound](https://freesound.org)，许可为 CC0。视频画面中的设备名称与 IP 地址为演示数据。

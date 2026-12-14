@@ -314,3 +314,4 @@
 | 2026-12-14 | CI 修复 | Windows 作业编译 ms-platform-macos 时 dedupe 未使用报错（mac 电量模块未按平台门控）；改为仅 macOS 或测试时编译；verify.sh 全绿 449 | 完成 | 本次提交 |
 | 2026-12-14 | Windows 包（外设电量） | CI run 49250334266（dd8c3c0）Windows 作业通过；dist/windows-F-1068-battery 两个文件 SHA256 OK，exe 含「设备电量」；macOS 作业未分到机器 15 分钟后被取消（0 步，基础设施问题），已重跑失败作业 | Windows 完成，Mac 作业重跑中 | dd8c3c0 |
 | 2026-12-14 | README 重写 | 用户要求在 GitHub 整理项目，选定只重写 README：改为功能/开发中/下载安装/首次连接/数据位置/构建/结构/文档/范围/来源；NOTICE 补 PaneDuo（MIT）与 lucide（ISC）许可全文 | 完成 | 本次提交 |
+| 2026-12-14 | README 演示视频 | 用户要求把本地宣传片放上 GitHub：fesilent-promo/out/promo.mp4 压缩为 docs/media/fesilent-mouse-promo.mp4（7.6 MB，42 s，1080p）并生成 800px 动图预览 webp（2.3 MB）嵌入 README；音频许可核对（BGM Mixkit 免费、SFX 12 段 CC0）写入 NOTICE；画面为演示数据 | 完成 | 本次提交 |

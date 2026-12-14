@@ -7,6 +7,10 @@
 
 基于 [Yujay-Z/MouseShare](https://github.com/Yujay-Z/MouseShare) 的 Fork，保留上游核心与作者历史。来源与权利说明见 [NOTICE.md](NOTICE.md)。
 
+[![Fesilent Mouse 演示动画（点击观看带声音的完整视频）](docs/media/fesilent-mouse-promo.webp)](docs/media/fesilent-mouse-promo.mp4)
+
+▶ [观看完整演示视频（42 秒，带声音）](docs/media/fesilent-mouse-promo.mp4)
+
 ## 功能
 
 **键鼠共享**
