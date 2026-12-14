@@ -161,10 +161,20 @@ pub fn physical_entry_ratio(
     let peer_total: f64 = peer_segments.iter().map(|s| s.len_mm).sum();
 
     // 对端起点在本端沿边毫米坐标里的位置：默认居中，非零偏移按离开显示器的密度换算。
+    // 偏移与比例路径同以两端虚拟屏起点为原点（对端顶/左 = 本端顶/左 + offset），而毫米坐标
+    // 从各自第一块贴边显示器量起，所以要补上两端「第一块显示器离虚拟屏起点」的距离。
     let peer_start = if offset_px == 0.0 {
         (own_total - peer_total) / 2.0
     } else {
-        offset_px * mm_per_px
+        let (own_origin, peer_origin) = if vertical {
+            (own_rect.y, peer_rect.y)
+        } else {
+            (own_rect.x, peer_rect.x)
+        };
+        let own_first = own_segments[0];
+        let peer_first = peer_segments[0];
+        (offset_px - (own_first.start_px - own_origin)) * mm_per_px
+            + (peer_first.start_px - peer_origin) * peer_first.len_mm / peer_first.len_px
     };
     let target = (along_mm - peer_start).clamp(0.0, peer_total * MAX_RATIO);
 
@@ -290,6 +300,31 @@ mod tests {
             close(lower.unwrap(), (300.0 * 197.0 / 956.0) / 336.0),
             "{lower:?}"
         );
+    }
+
+    #[test]
+    fn 贴边显示器不从虚拟屏起点开始时偏移仍以虚拟屏为原点() {
+        // 本端 Windows：左块 27″ 1920×1440 在 (0,0)，右块 24″ 1920×1080 在 (1920,360)；
+        // Mac 在右，布局偏移 360 = Mac 顶边与右块顶边对齐（与比例路径的原点一致）。
+        let left = mon(0.0, 0.0, 1920.0, 1440.0, 597.0, 336.0);
+        let right = mon(1920.0, 360.0, 1920.0, 1080.0, 527.0, 296.0);
+        let own_rect = r(0.0, 0.0, 3840.0, 1440.0);
+        let peer = mac();
+        let ratio = |y| {
+            physical_entry_ratio(
+                &[left, right],
+                &[peer],
+                &own_rect,
+                &peer.rect,
+                at(3839.0, y),
+                Edge::Right,
+                360.0,
+            )
+            .unwrap()
+        };
+        assert!(close(ratio(360.0), 0.0), "{}", ratio(360.0));
+        // 右块中点（向下 148mm）→ Mac 自顶向下 148mm。
+        assert!(close(ratio(900.0), 148.0 / 197.0), "{}", ratio(900.0));
     }
 
     #[test]
