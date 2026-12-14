@@ -309,3 +309,4 @@
 | 2026-12-13 | F-1068 一期 | 托盘左键弹出快捷面板 + 显示器亮度（Win DDC/CI + 电源方案、Mac IOAVService DDC + DisplayServices）；后台服务节流写入；Mac 真机只读枚举成功；预览修正焦点误收起、尺寸未同步、延迟重画三处；verify.sh 全绿 435 测试 | 完成 | 本次提交 |
 | 2026-12-13 | Windows 包（F-1068 一期） | CI run 49224185399（1aa3357）全绿；dist/windows-F-1068 SHA256 OK，exe 含面板与亮度日志；Mac 本机已装同版；待两端真机验证 | 完成 | 1aa3357 |
 | 2026-12-13 | F-1068 面板外观 | 用户要求先照搬 PaneDuo 的 UI（选方案 A：egui 复刻，不嵌网页）；按其 system-ui.css 原值重做面板（深浅两套主题、整条滑块、全部显示器、档位、刷新），透明窗口自绘圆角外框；verify.sh 全绿 438 测试，预览无 GL 报错 | 完成 | 本次提交 |
+| 2026-12-14 | Windows 包（面板 PaneDuo 样式） | CI run 49239973469（f0bd03c）全绿；dist/windows-F-1068-ui SHA256 OK，exe 含新面板文字；Mac 本机已装同版；待用户看效果 | 完成 | f0bd03c |
