@@ -1010,6 +1010,8 @@ struct App {
     align_guide: Option<align_guide::AlignGuide>,
     align_guide_failed: bool,
     pending_guide: Option<GuideCommand>,
+    /// 对齐调整卡片是否打开（点击空间排列两设备之间弹出）。
+    align_card_open: bool,
     #[cfg(target_os = "macos")]
     drop_catcher: Option<drop_catcher::DropCatcher>,
     /// 主窗口自己的下一次唤醒时间：浮层定时器把事件循环叫醒时，主窗口未到期就不重绘。
@@ -1185,6 +1187,12 @@ impl App {
             align_guide: None,
             align_guide_failed: false,
             pending_guide: None,
+            // 预览可直接打开对齐卡片检查样式（FESILENT_UI_PREVIEW_ALIGN_CARD=1）。
+            align_card_open: ui_preview
+                && std::env::var("FESILENT_UI_PREVIEW_ALIGN_CARD")
+                    .ok()
+                    .as_deref()
+                    == Some("1"),
             #[cfg(target_os = "macos")]
             drop_catcher: None,
             main_wake_at: None,

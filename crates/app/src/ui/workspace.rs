@@ -206,15 +206,6 @@ pub(super) fn peer_start_from_pointer(
     (pointer_along - own_start) / layout.px_per_mm - peer_along_mm / 2.0
 }
 
-/// 拖动结束：方位没变才更新对齐位置；换了方位只换边，对齐位置保持原值。
-pub(super) fn drag_outcome(previous: Side, snapped: Side, align: f64) -> (Side, Option<f64>) {
-    if snapped == previous {
-        (previous, Some(align))
-    } else {
-        (snapped, None)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -241,15 +232,6 @@ mod tests {
                 assert!((back - start).abs() < 0.01, "{side:?} {start} → {back}");
             }
         }
-    }
-
-    #[test]
-    fn 换边时对齐位置不变() {
-        assert_eq!(
-            drag_outcome(Side::Right, Side::Right, 0.8),
-            (Side::Right, Some(0.8))
-        );
-        assert_eq!(drag_outcome(Side::Right, Side::Top, 0.8), (Side::Top, None));
     }
 
     #[test]

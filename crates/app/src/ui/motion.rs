@@ -62,6 +62,8 @@ pub(in crate::ui) struct MotionState {
     pub(super) peer_focus: AnimatedScalar,
     pub(super) status: StatusMotion,
     pub(super) pairing_modal: ModalMotion,
+    /// 对齐调整卡片（F-1067 二期）：自两台设备中间生长弹出。
+    pub(super) align_modal: ModalMotion,
     pub(super) forget_modal: ModalMotion,
     pub(super) progress: ProgressMotion,
     pub(super) device_list: ListMotion,
@@ -86,6 +88,7 @@ impl MotionState {
             peer_focus: AnimatedScalar::new(STATUS_DURATION),
             status: StatusMotion::new(),
             pairing_modal: ModalMotion::new(),
+            align_modal: ModalMotion::new(),
             forget_modal: ModalMotion::new(),
             progress: ProgressMotion::new(),
             device_list: ListMotion::new(),
@@ -628,17 +631,10 @@ impl WorkspaceMotion {
         &mut self,
         target_side: Side,
         available_width: f32,
-        physical: bool,
         now: f64,
         reduced_motion: bool,
     ) -> (f32, bool) {
-        // 按真实比例画（F-1067 二期）时两块屏大小悬殊，画布加高，小屏才放得下名字。
-        let target_height = match (target_side.vertical(), physical) {
-            (true, true) => 460.0,
-            (true, false) => 360.0,
-            (false, true) => 360.0,
-            (false, false) => 244.0,
-        };
+        let target_height = if target_side.vertical() { 360.0 } else { 244.0 };
         if !self.initialized || reduced_motion {
             self.from_height = target_height;
             self.target_height = target_height;

@@ -557,6 +557,8 @@ impl App {
                     });
             });
 
+        self.draw_align_card(ctx, &mut cfg, &mut dirty);
+
         if dirty
             && self.store_config(&cfg)
             && previous_clipboard != cfg.clipboard
@@ -1621,15 +1623,10 @@ impl App {
             Side::Right
         };
         let available_width = ui.available_width();
-        // F-1067 二期：两端尺寸已知且开着物理对齐时，按真实比例画，沿边拖动即对齐。
-        let physical = physical_canvas_info(&self.handle.status, cfg, target_side);
-        let (height, height_animating) = self.motion.workspace.canvas_height(
-            target_side,
-            available_width,
-            physical.is_some(),
-            now,
-            reduced_motion,
-        );
+        let (height, height_animating) =
+            self.motion
+                .workspace
+                .canvas_height(target_side, available_width, now, reduced_motion);
         let (canvas, _) =
             ui.allocate_exact_size(Vec2::new(available_width, height), egui::Sense::hover());
         let painter = ui.painter().with_clip_rect(canvas);
@@ -1652,20 +1649,7 @@ impl App {
                 );
             }
         }
-        let align_now = if editable {
-            cfg.physical_align_pos
-        } else {
-            0.5
-        };
-        let layout_for = |side: Side, align: f64| match &physical {
-            Some(p) => {
-                let start =
-                    ms_core::physical::peer_start_mm(p.own.0.into(), p.peer.0.into(), align);
-                workspace::physical_rects(canvas, side, p.own, p.peer, start as f32).rects
-            }
-            None => workspace::device_rects(canvas, side),
-        };
-        let mut rects = layout_for(target_side, align_now);
+        let mut rects = workspace::device_rects(canvas, target_side);
         let drag_id = ui.id().with("mac_device_drag_origin");
         let interact_rect = self
             .motion
@@ -1699,52 +1683,20 @@ impl App {
         {
             drag_pointer = Some(pointer);
             let snapped = workspace::snapped_side(rects.windows.center(), pointer, target_side);
-            let candidate = physical
-                .as_ref()
-                .filter(|_| snapped == target_side)
-                .map(|p| p.candidate_align(canvas, target_side, align_now, pointer));
-            preview_target_mac = Some(layout_for(snapped, candidate.unwrap_or(align_now)).mac);
-            match (&physical, candidate) {
-                (Some(p), Some(align)) => self.request_guides(p, cfg, align, None),
-                (Some(_), None) => self.hide_guides(),
-                _ => {}
-            }
+            preview_target_mac = Some(workspace::device_rects(canvas, snapped).mac);
         }
         if editable && response.drag_stopped() {
             if let Some(pointer) = response.interact_pointer_pos() {
                 let origin = ui.ctx().data(|data| data.get_temp::<egui::Pos2>(drag_id));
                 if origin.is_some_and(|origin| origin.distance(pointer) > 12.0) {
-                    let snapped = workspace::snapped_side(
+                    target_side = workspace::snapped_side(
                         rects.windows.center(),
                         pointer,
                         Side::from_config(&cfg.side),
                     );
-                    let candidate = physical
-                        .as_ref()
-                        .map(|p| p.candidate_align(canvas, target_side, align_now, pointer))
-                        .unwrap_or(align_now);
-                    let (side, align) = workspace::drag_outcome(target_side, snapped, candidate);
-                    target_side = side;
                     cfg.side = target_side.key().to_owned();
                     *dirty = true;
-                    match (&physical, align) {
-                        (Some(p), Some(align)) => {
-                            cfg.physical_align_pos = align;
-                            tracing::info!(target: "mouseshare::ui", align, "空间排列：已保存对齐位置");
-                            // 松手后两块屏幕上的参考线再保留 3 秒，方便核对。
-                            self.request_guides(
-                                p,
-                                cfg,
-                                align,
-                                Some(std::time::Instant::now() + crate::status::GUIDE_HOLD),
-                            );
-                        }
-                        (Some(_), None) => self.hide_guides(),
-                        _ => {}
-                    }
-                    rects = layout_for(target_side, cfg.physical_align_pos);
-                } else if physical.is_some() {
-                    self.hide_guides();
+                    rects = workspace::device_rects(canvas, target_side);
                 }
             }
             ui.ctx().data_mut(|data| data.remove::<egui::Pos2>(drag_id));
@@ -1761,11 +1713,7 @@ impl App {
             response.clone().on_hover_cursor(cursor);
         }
 
-        let target_crossing = if physical.is_some() {
-            overlap_segment(rects.windows, rects.mac, target_side)
-        } else {
-            workspace::crossing_segment(rects.windows, target_side)
-        };
+        let target_crossing = workspace::crossing_segment(rects.windows, target_side);
         let frame = self.motion.workspace.update(
             canvas,
             target_side,
@@ -1851,25 +1799,32 @@ impl App {
         if editable {
             painter.line_segment(frame.crossing_segment, Stroke::new(4.0_f32, PURPLE));
         }
-        if let Some(p) = &physical {
-            let note = if !editable {
-                // 被控端：对齐由主控端决定，这里只读、变灰。
-                for screen in [frame.windows_rect, frame.mac_rect] {
-                    painter.rect_filled(screen, 13, Color32::from_white_alpha(150));
-                }
-                "对齐由主控设备调节"
-            } else if p.guide_supported {
-                "沿边拖动对端屏幕：两块屏幕边缘的紫线连成直线即对准"
-            } else {
-                "沿边拖动对端屏幕对齐（对端版本较旧，只在本机显示参考线）"
-            };
+        // 两台设备之间：点击弹出对齐调整卡片（F-1067 二期）。
+        let between = between_point(frame.windows_rect, frame.mac_rect, target_side);
+        let entry = ui.interact(
+            egui::Rect::from_center_size(between, Vec2::new(72.0, 44.0)),
+            ui.id().with("align_card_entry"),
+            egui::Sense::click(),
+        );
+        if entry.hovered() {
+            let tip =
+                egui::Rect::from_center_size(between + Vec2::new(0.0, 30.0), Vec2::new(64.0, 22.0));
+            painter.rect_filled(tip, 11.0, PURPLE);
             painter.text(
-                canvas.left_bottom() + Vec2::new(16.0, -14.0),
-                egui::Align2::LEFT_BOTTOM,
-                note,
-                FontId::proportional(12.0),
-                MUTED,
+                tip.center(),
+                egui::Align2::CENTER_CENTER,
+                "调整对齐",
+                FontId::proportional(11.5),
+                Color32::WHITE,
             );
+        }
+        if entry
+            .clone()
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .clicked()
+        {
+            self.motion.align_modal.set_anchor(between);
+            self.align_card_open = true;
         }
         if frame.arrow_alpha > 0.01 && !target_side.vertical() {
             let start = if target_side == Side::Left {
@@ -1915,6 +1870,302 @@ impl App {
         }
         if height_animating || frame.animating || local_focus_anim || peer_focus_anim {
             ui.ctx().request_repaint();
+        }
+    }
+
+    /// 对齐调整卡片（F-1067 二期）：按真实尺寸画两块屏，主控端沿边拖动对端屏幕调整对齐，
+    /// 两块真实屏幕边缘同步显示参考线；被控端只读并提示到主控设备上调整。
+    fn draw_align_card(&mut self, ctx: &egui::Context, cfg: &mut Config, dirty: &mut bool) {
+        let now = ctx.input(|input| input.time);
+        let reduced_motion = self.motion.prefers_reduced_motion(now);
+        let screen = ctx.screen_rect();
+        let open = self.align_card_open;
+        let frame = self
+            .motion
+            .align_modal
+            .update(open, screen.center(), now, reduced_motion);
+        if !frame.visible {
+            return;
+        }
+        if frame.animating {
+            ctx.request_repaint();
+        }
+        let editable = self.can_initiate_here(cfg);
+        let side = if editable {
+            Side::from_config(&cfg.side)
+        } else {
+            self.handle
+                .status
+                .physical_layout()
+                .map_or(Side::Right, |(layout, _)| edge_side(layout.side))
+        };
+        let physical = physical_canvas_info(&self.handle.status, cfg, side);
+        let mut close = false;
+
+        egui::Area::new(egui::Id::new("align_card_backdrop"))
+            .order(egui::Order::Middle)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let (rect, response) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
+                ui.painter().rect_filled(
+                    rect,
+                    0.0,
+                    Color32::from_rgba_unmultiplied(
+                        24,
+                        21,
+                        34,
+                        (74.0 * frame.backdrop_alpha).round() as u8,
+                    ),
+                );
+                if open && response.clicked() {
+                    close = true;
+                }
+            });
+
+        egui::Area::new(egui::Id::new("align_card"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_CENTER, frame.offset)
+            .show(ctx, |ui| {
+                let glass_idx = ui.painter().add(egui::Shape::Noop);
+                let resp = ui.scope(|ui| {
+                    if frame.content_alpha < 0.999 {
+                        ui.multiply_opacity(frame.content_alpha);
+                    }
+                    egui::Frame::new()
+                        .fill(Color32::TRANSPARENT)
+                        .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 230)))
+                        .corner_radius(22)
+                        .inner_margin(22)
+                        .show(ui, |ui| {
+                            ui.set_width(540.0);
+                            eyebrow(ui, "ALIGN SCREENS");
+                            ui.label(RichText::new("调整两块屏幕的对齐").size(19.0).strong());
+                            ui.add_space(4.0);
+                            match &physical {
+                                None => {
+                                    ui.label(
+                                        RichText::new(align_unavailable_text(cfg, self.handle.status.crossing_mode()))
+                                            .size(12.5)
+                                            .color(MUTED),
+                                    );
+                                }
+                                Some(p) => {
+                                    ui.label(
+                                        RichText::new(if !editable {
+                                            "对齐只能在主控设备上调整，这里显示的是两块屏幕的真实大小。"
+                                        } else if p.guide_supported {
+                                            "沿边拖动对端屏幕；两块真实屏幕边缘的紫线连成一条直线即对准。"
+                                        } else {
+                                            "沿边拖动对端屏幕（对端版本较旧，只在本机显示参考线）。"
+                                        })
+                                        .size(12.5)
+                                        .color(MUTED),
+                                    );
+                                    ui.add_space(12.0);
+                                    self.draw_align_canvas(ui, p, side, editable, cfg, dirty);
+                                }
+                            }
+                            ui.add_space(14.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 10.0;
+                                if editable
+                                    && physical.is_some()
+                                    && secondary_button(ui, "恢复居中").clicked()
+                                    && let Some(p) = &physical
+                                {
+                                    cfg.physical_align_pos = 0.5;
+                                    *dirty = true;
+                                    tracing::info!(target: "mouseshare::ui", "对齐卡片：恢复居中");
+                                    self.request_guides(
+                                        p,
+                                        cfg,
+                                        0.5,
+                                        Some(std::time::Instant::now() + crate::status::GUIDE_HOLD),
+                                    );
+                                }
+                                if primary_button(ui, "完成").clicked() {
+                                    close = true;
+                                }
+                            });
+                        });
+                });
+                let panel_rect = resp.response.rect;
+                if panel_rect.is_finite()
+                    && let Ok(engine) = self.motion.glass.lock()
+                {
+                    let pad = Vec2::new(22.0, 26.0);
+                    let canvas_rect = egui::Rect::from_min_max(panel_rect.min - pad, panel_rect.max + pad);
+                    let params = liquid_glass::LensDrawParams {
+                        center_pt: panel_rect.center() - canvas_rect.min,
+                        half_pt: panel_rect.size() * 0.5,
+                        radius_pt: 22.0,
+                        bevel_pt: 20.0,
+                        refract_pt: 14.0,
+                        mag: 0.0,
+                        disp: 0.14,
+                        blur_c: 1.5,
+                        blur_e: 2.8,
+                        blur_sigma_pt: 9.0,
+                        frost: 0.74,
+                        frost_center: [0.99, 0.995, 1.0],
+                        frost_edge: [0.91, 0.93, 0.97],
+                        surface_rgb: [0.93, 0.94, 0.97],
+                        rim: 0.72,
+                        caustic: 0.07,
+                        inner: 0.06,
+                        top_refl: 0.18,
+                        shadow_opacity: 0.18,
+                        shadow_soft_pt: 18.0,
+                        shadow_off_pt: 9.0,
+                        stretch: Vec2::splat(1.0),
+                        shift_pt: Vec2::ZERO,
+                        light_dir: Vec2::new(0.4, -0.9),
+                        light_mix: 0.4,
+                        press_light: [0.0; 4],
+                        body_x_pt: 0.0,
+                        droplet_pt: [0.0; 3],
+                        near_count: 0,
+                        near_boxes_pt: [[0.0; 4]; 2],
+                        near_shapes_pt: [[0.0; 2]; 2],
+                        alpha: frame.content_alpha,
+                    };
+                    ui.painter().set(glass_idx, engine.make_lens_shape(canvas_rect, params));
+                }
+                if (frame.scale - 1.0).abs() > 1e-3 && panel_rect.is_finite() {
+                    let center = panel_rect.center().to_vec2();
+                    let transform = egui::emath::TSTransform::from_translation(center * (1.0 - frame.scale))
+                        * egui::emath::TSTransform::from_scaling(frame.scale);
+                    ctx.transform_layer_shapes(ui.layer_id(), transform);
+                }
+            });
+        if open && ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+            close = true;
+        }
+        if close {
+            self.align_card_open = false;
+            if editable && physical.is_some() {
+                self.hide_guides();
+            }
+        }
+    }
+
+    /// 卡片里的真实比例画布：主控端可沿边拖动对端屏幕，拖动中显示参考线，松手保存。
+    fn draw_align_canvas(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: &PhysicalCanvasInfo,
+        side: Side,
+        editable: bool,
+        cfg: &mut Config,
+        dirty: &mut bool,
+    ) {
+        let (canvas, _) =
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), 300.0), egui::Sense::hover());
+        let painter = ui.painter().with_clip_rect(canvas);
+        painter.rect_filled(canvas, 16, BACKGROUND);
+        let align_now = if editable {
+            cfg.physical_align_pos
+        } else {
+            0.5
+        };
+        let start = |align: f64| {
+            ms_core::physical::peer_start_mm(p.own.0.into(), p.peer.0.into(), align) as f32
+        };
+        let base = workspace::physical_rects(canvas, side, p.own, p.peer, start(align_now));
+        let drag_id = ui.id().with("align_card_drag");
+        let response = ui.interact(
+            base.rects.mac,
+            drag_id,
+            if editable {
+                egui::Sense::drag()
+            } else {
+                egui::Sense::hover()
+            },
+        );
+        let mut align_shown = align_now;
+        if editable
+            && (response.dragged() || response.drag_stopped())
+            && let Some(pointer) = response.interact_pointer_pos()
+        {
+            let candidate = p.candidate_align(canvas, side, align_now, pointer);
+            align_shown = candidate;
+            if response.drag_stopped() {
+                cfg.physical_align_pos = candidate;
+                *dirty = true;
+                tracing::info!(target: "mouseshare::ui", align = candidate, "对齐卡片：已保存对齐位置");
+                self.request_guides(
+                    p,
+                    cfg,
+                    candidate,
+                    Some(std::time::Instant::now() + crate::status::GUIDE_HOLD),
+                );
+            } else {
+                self.request_guides(p, cfg, candidate, None);
+            }
+        }
+        if editable {
+            response.on_hover_cursor(if align_shown != align_now {
+                egui::CursorIcon::Grabbing
+            } else {
+                egui::CursorIcon::Grab
+            });
+        }
+        let rects =
+            workspace::physical_rects(canvas, side, p.own, p.peer, start(align_shown)).rects;
+        let inches = |(along, across): (f32, f32)| along.hypot(across) / 25.4;
+        for (rect, label, fill, stroke) in [
+            (
+                rects.windows,
+                format!("本机 · {:.1} 英寸", inches(p.own)),
+                Color32::WHITE,
+                BORDER,
+            ),
+            (
+                rects.mac,
+                format!("对端 · {:.1} 英寸", inches(p.peer)),
+                PURPLE_WASH,
+                PURPLE_BORDER,
+            ),
+        ] {
+            painter.rect_filled(rect, 10, fill);
+            painter.rect_stroke(
+                rect,
+                10,
+                Stroke::new(1.5_f32, stroke),
+                egui::StrokeKind::Inside,
+            );
+            painter.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                label,
+                FontId::proportional(12.5),
+                INK,
+            );
+        }
+        painter.line_segment(
+            overlap_segment(rects.windows, rects.mac, side),
+            Stroke::new(4.0_f32, PURPLE),
+        );
+        if !editable {
+            painter.rect_filled(canvas, 16, Color32::from_white_alpha(150));
+            let pill = egui::Rect::from_center_size(
+                canvas.center_bottom() - Vec2::new(0.0, 30.0),
+                Vec2::new(176.0, 30.0),
+            );
+            painter.rect_filled(pill, 15.0, Color32::WHITE);
+            painter.rect_stroke(
+                pill,
+                15.0,
+                Stroke::new(1.0_f32, BORDER),
+                egui::StrokeKind::Inside,
+            );
+            painter.text(
+                pill.center(),
+                egui::Align2::CENTER_CENTER,
+                "请在主控设备上调整",
+                FontId::proportional(13.5),
+                INK,
+            );
         }
     }
 
@@ -3891,6 +4142,38 @@ fn physical_canvas_info(
     })
 }
 
+fn edge_side(edge: ms_proto::Edge) -> Side {
+    match edge {
+        ms_proto::Edge::Left => Side::Left,
+        ms_proto::Edge::Top => Side::Top,
+        ms_proto::Edge::Right => Side::Right,
+        ms_proto::Edge::Bottom => Side::Bottom,
+    }
+}
+
+/// 两台设备之间的点（对齐卡片入口、卡片生长锚点）。
+fn between_point(own: egui::Rect, peer: egui::Rect, side: Side) -> egui::Pos2 {
+    match side {
+        Side::Left => egui::pos2((peer.max.x + own.min.x) / 2.0, own.center().y),
+        Side::Right => egui::pos2((own.max.x + peer.min.x) / 2.0, own.center().y),
+        Side::Top => egui::pos2(own.center().x, (peer.max.y + own.min.y) / 2.0),
+        Side::Bottom => egui::pos2(own.center().x, (own.max.y + peer.min.y) / 2.0),
+    }
+}
+
+/// 对齐卡片在读不到尺寸 / 开关关闭时显示的原因。
+fn align_unavailable_text(cfg: &Config, mode: Option<ms_core::physical::CrossingMode>) -> String {
+    use ms_core::physical::CrossingMode;
+    if !cfg.physical_align {
+        return "已在「使用偏好」中关闭「按显示器真实尺寸对齐光标」，当前按比例对齐。".to_string();
+    }
+    match mode {
+        Some(CrossingMode::Ratio { reason }) => format!("{reason}，当前按比例对齐，暂时无法调整。"),
+        Some(CrossingMode::Physical { .. }) => "正在读取两块屏幕的尺寸，请稍候。".to_string(),
+        None => "连接设备后才能调整对齐。".to_string(),
+    }
+}
+
 /// 两块屏相邻边上真正重叠（可穿越）的那一段；不重叠时取最近点的一小段。
 fn overlap_segment(own: egui::Rect, peer: egui::Rect, side: Side) -> [egui::Pos2; 2] {
     let (lo, hi) = if side.vertical() {
@@ -3925,6 +4208,41 @@ fn crossing_mode_text(mode: Option<ms_core::physical::CrossingMode>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 对齐卡片入口在两设备之间() {
+        let own = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(100.0, 80.0));
+        let peer = egui::Rect::from_min_size(egui::pos2(140.0, 0.0), Vec2::new(100.0, 80.0));
+        assert_eq!(
+            between_point(own, peer, Side::Right),
+            egui::pos2(120.0, 40.0)
+        );
+        assert_eq!(
+            between_point(peer, own, Side::Left),
+            egui::pos2(120.0, 40.0)
+        );
+    }
+
+    #[test]
+    fn 对齐卡片不可用原因() {
+        use ms_core::physical::CrossingMode;
+        let mut cfg = Config::default();
+        assert_eq!(
+            align_unavailable_text(&cfg, None),
+            "连接设备后才能调整对齐。"
+        );
+        assert_eq!(
+            align_unavailable_text(
+                &cfg,
+                Some(CrossingMode::Ratio {
+                    reason: "对端尺寸未知"
+                })
+            ),
+            "对端尺寸未知，当前按比例对齐，暂时无法调整。"
+        );
+        cfg.physical_align = false;
+        assert!(align_unavailable_text(&cfg, None).contains("已在「使用偏好」中关闭"));
+    }
 
     #[test]
     fn 穿屏换算说明文字() {
