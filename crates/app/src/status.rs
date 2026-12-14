@@ -351,6 +351,11 @@ impl ConnStatus {
         *self.crossing_mode.lock().unwrap_or_else(|e| e.into_inner()) = mode;
     }
 
+    /// 当前会话的穿屏换算方式（按物理尺寸或按比例及原因）。
+    pub fn crossing_mode(&self) -> Option<ms_core::physical::CrossingMode> {
+        *self.crossing_mode.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub fn set_drag_badge_listener(&self, listener: Option<DragBadgeListener>) {
         *self
             .drag_badge_listener

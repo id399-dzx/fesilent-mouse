@@ -30,6 +30,16 @@ pub(super) enum Section {
 }
 
 impl Section {
+    /// 预览模式下按 FESILENT_UI_PREVIEW_SECTION 选择首屏（connection/sharing/controls/about）。
+    pub(super) fn from_preview_env() -> Self {
+        match std::env::var("FESILENT_UI_PREVIEW_SECTION").ok().as_deref() {
+            Some("sharing") => Self::Sharing,
+            Some("controls") => Self::Controls,
+            Some("about") => Self::About,
+            _ => Self::Connection,
+        }
+    }
+
     const NAV_ITEMS: [(Self, &'static str); 4] = [
         (Self::Connection, "工作空间"),
         (Self::Sharing, "共享记录"),
@@ -2057,6 +2067,21 @@ impl App {
                     });
                 },
             );
+            ui.add_space(8.0);
+            if setting_toggle_row(
+                ui,
+                "按显示器真实尺寸对齐光标",
+                "两块屏幕大小不同时，光标从同一物理高度穿过；读不到尺寸时自动按比例。",
+                &mut cfg.physical_align,
+            ) {
+                *dirty = true;
+            }
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(crossing_mode_text(self.handle.status.crossing_mode()))
+                    .size(12.5)
+                    .color(MUTED),
+            );
             let side = Side::from_config(&cfg.side);
             ui.add_space(8.0);
             notice(
@@ -3676,5 +3701,44 @@ mod permission_tests {
         ] {
             assert!(!permission_ready_to_retry(true, true, false, phase));
         }
+    }
+}
+
+/// 穿越手感卡片里的「当前换算方式」一行（F-1067）。
+fn crossing_mode_text(mode: Option<ms_core::physical::CrossingMode>) -> String {
+    use ms_core::physical::CrossingMode;
+    match mode {
+        Some(CrossingMode::Physical {
+            own_inches,
+            peer_inches,
+        }) => {
+            format!("当前：按物理尺寸对齐 · 本机 {own_inches:.1} 英寸 · 对端 {peer_inches:.1} 英寸")
+        }
+        Some(CrossingMode::Ratio { reason }) => format!("当前：按比例对齐 · {reason}"),
+        None => "连接设备后显示当前的对齐方式。".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 穿屏换算说明文字() {
+        use ms_core::physical::CrossingMode;
+        assert_eq!(
+            crossing_mode_text(Some(CrossingMode::Physical {
+                own_inches: 13.6,
+                peer_inches: 27.0
+            })),
+            "当前：按物理尺寸对齐 · 本机 13.6 英寸 · 对端 27.0 英寸"
+        );
+        assert_eq!(
+            crossing_mode_text(Some(CrossingMode::Ratio {
+                reason: "对端版本较旧"
+            })),
+            "当前：按比例对齐 · 对端版本较旧"
+        );
+        assert_eq!(crossing_mode_text(None), "连接设备后显示当前的对齐方式。");
     }
 }

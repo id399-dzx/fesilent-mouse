@@ -1104,6 +1104,12 @@ impl App {
                     handle.running.store(true, Ordering::Release);
                     handle.status.set_connected(true);
                     handle.status.set_rtt_ms(3);
+                    handle.status.set_crossing_mode(Some(
+                        ms_core::physical::CrossingMode::Physical {
+                            own_inches: 13.6,
+                            peer_inches: 27.0,
+                        },
+                    ));
                     if preview_promo() {
                         populate_promo_nearby(&handle.status);
                         handle.status.set_peer_fingerprint([1; 32]);
@@ -1161,7 +1167,12 @@ impl App {
             hide_requested: false,
             diag_result: None,
             clip_result: None,
-            section: views::Section::Connection,
+            // 预览可直接打开指定页面检查布局（FESILENT_UI_PREVIEW_SECTION=controls 等）。
+            section: if ui_preview {
+                views::Section::from_preview_env()
+            } else {
+                views::Section::Connection
+            },
             motion: views::MotionState::new(),
             manual_connection,
             connection_notice: None,
