@@ -18,6 +18,15 @@ pub struct Monitor {
     pub height_mm: f64,
 }
 
+/// 对齐位置夹到 [0, 1]，非数值回到居中。
+pub fn normalize_align(align: f64) -> f64 {
+    if align.is_finite() {
+        align.clamp(0.0, 1.0)
+    } else {
+        0.5
+    }
+}
+
 /// 尺寸是否可信：宽高都在 100–2000 mm，且毫米宽高比与像素宽高比相差不超过 15%。
 pub fn plausible_mm(width_px: f64, height_px: f64, width_mm: f64, height_mm: f64) -> bool {
     let in_range = |mm: f64| (MIN_MM..=MAX_MM).contains(&mm);
@@ -126,7 +135,9 @@ fn edge_segments(monitors: &[Monitor], rect: &Rect, side: Edge) -> Option<Vec<Se
 }
 
 /// 对端入口边上的比例（0..1）。`side` 为对端相对本端的方位（同 `layout.peer_position`），
-/// `offset_px` 为布局偏移（对端顶/左相对本端顶/左，本端坐标单位；0 = 居中对齐）。
+/// `offset_px` 为布局偏移（对端顶/左相对本端顶/左，本端坐标单位；非 0 时优先于对齐位置）。
+/// `align` 为对齐位置：0 = 顶/左边对齐，0.5 = 居中，1 = 底/右边对齐（越界或非数值按 0.5）。
+#[allow(clippy::too_many_arguments)] // 换算所需的几何量各不相同，打包成结构体只会多一层转手
 pub fn physical_entry_ratio(
     own: &[Monitor],
     peer: &[Monitor],
@@ -135,6 +146,7 @@ pub fn physical_entry_ratio(
     pos: Point,
     side: Edge,
     offset_px: f64,
+    align: f64,
 ) -> Option<f32> {
     let own_segments = edge_segments(own, own_rect, side)?;
     let peer_segments = edge_segments(peer, peer_rect, crate::layout::opposite(side))?;
@@ -164,7 +176,7 @@ pub fn physical_entry_ratio(
     // 偏移与比例路径同以两端虚拟屏起点为原点（对端顶/左 = 本端顶/左 + offset），而毫米坐标
     // 从各自第一块贴边显示器量起，所以要补上两端「第一块显示器离虚拟屏起点」的距离。
     let peer_start = if offset_px == 0.0 {
-        (own_total - peer_total) / 2.0
+        (own_total - peer_total) * normalize_align(align)
     } else {
         let (own_origin, peer_origin) = if vertical {
             (own_rect.y, peer_rect.y)
@@ -204,6 +216,45 @@ pub fn physical_entry_ratio(
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    /// 既有用例都按默认居中对齐（对齐位置 0.5）。
+    fn physical_entry_ratio(
+        own: &[Monitor],
+        peer: &[Monitor],
+        own_rect: &Rect,
+        peer_rect: &Rect,
+        pos: Point,
+        side: Edge,
+        offset_px: f64,
+    ) -> Option<f32> {
+        super::physical_entry_ratio(own, peer, own_rect, peer_rect, pos, side, offset_px, 0.5)
+    }
+
+    #[test]
+    fn 对齐位置_顶边与底边() {
+        // 本端 197mm 高、对端 336mm 高：顶边对齐时本端顶 = 对端顶；底边对齐时本端底 = 对端底。
+        let (own, peer) = (mac(), big());
+        let at_align = |y, align| {
+            super::physical_entry_ratio(
+                &[own],
+                &[peer],
+                &own.rect,
+                &peer.rect,
+                at(1469.0, y),
+                Edge::Right,
+                0.0,
+                align,
+            )
+            .unwrap()
+        };
+        assert!(close(at_align(0.0, 0.0), 0.0));
+        assert!(close(at_align(478.0, 0.0), 98.5 / 336.0));
+        assert!(close(at_align(0.0, 1.0), 139.0 / 336.0));
+        assert!(at_align(955.999, 1.0) > 0.999);
+        // 越界与非数值按居中处理。
+        assert_eq!(at_align(0.0, f64::NAN), at_align(0.0, 0.5));
+        assert_eq!(at_align(0.0, 7.0), at_align(0.0, 1.0));
+    }
 
     fn mon(x: f64, y: f64, w: f64, h: f64, wmm: f64, hmm: f64) -> Monitor {
         Monitor {

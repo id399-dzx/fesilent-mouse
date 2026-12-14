@@ -115,6 +115,10 @@ fn default_config_ver() -> u32 {
 fn default_side() -> String {
     "right".to_string()
 }
+fn default_align_pos() -> f64 {
+    0.5
+}
+
 fn default_true() -> bool {
     true
 }
@@ -200,6 +204,9 @@ pub struct Config {
     /// 两端都能读到显示器尺寸时，光标按真实物理高度穿屏（F-1067，默认开）。
     #[serde(default = "default_true")]
     pub physical_align: bool,
+    /// 物理对齐时两端沿相邻边的对齐位置：0 顶/左边对齐，0.5 居中（默认），1 底/右边对齐。
+    #[serde(default = "default_align_pos")]
+    pub physical_align_pos: f64,
     /// 作为被控端时，普通滚轮平滑滚动（总量不变，默认开）。
     #[serde(default = "default_true")]
     pub smooth_scroll: bool,
@@ -249,6 +256,7 @@ impl Default for Config {
             scroll_speed: default_scroll_speed(),
             swap_modifiers: true,
             physical_align: true,
+            physical_align_pos: default_align_pos(),
             smooth_scroll: true,
             crossing_effect: true,
             device_name: None,
@@ -428,6 +436,7 @@ mod tests {
             cfg.physical_align,
             "缺失的 physical_align 应默认 true（F-1067）"
         );
+        assert_eq!(cfg.physical_align_pos, 0.5, "缺失的对齐位置应默认居中");
         assert!(
             cfg.smooth_scroll,
             "缺失的 smooth_scroll 应默认 true（旧配置升级后默认平滑）"

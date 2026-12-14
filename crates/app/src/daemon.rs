@@ -42,6 +42,7 @@ struct LiveSettings {
     shortcuts: Option<(Shortcut, Shortcut)>,
     display_offset: f64,
     physical_align: bool,
+    physical_align_pos: f64,
 }
 
 /// 本机操作系统（线路编号 ms_proto::OS_*）。
@@ -76,6 +77,7 @@ impl LiveSettings {
                 .then_some((c.switch_shortcut.binding(), c.lock_shortcut.binding())),
             display_offset: c.display_offset,
             physical_align: c.physical_align,
+            physical_align_pos: ms_core::physical::normalize_align(c.physical_align_pos),
         }
     }
 
@@ -84,6 +86,7 @@ impl LiveSettings {
         engine.set_shortcuts(self.shortcuts);
         engine.set_display_offset(self.display_offset);
         engine.set_physical_align(self.physical_align);
+        engine.set_physical_align_pos(self.physical_align_pos);
         engine.set_layout(Layout {
             peer_position: self.side,
         });

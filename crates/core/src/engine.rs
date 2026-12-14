@@ -109,6 +109,8 @@ pub struct Engine {
     consumed_shortcut_keys: [bool; 256],
     /// 按物理尺寸穿屏（F-1067）：开关与两端显示器尺寸；对端未收到前为 None。
     physical_align: bool,
+    /// 两端沿相邻边的对齐位置（0 顶/左对齐，0.5 居中，1 底/右对齐）。
+    physical_align_pos: f64,
     own_physical: Vec<crate::physical::Monitor>,
     peer_physical: Option<Vec<crate::physical::Monitor>>,
 }
@@ -149,6 +151,7 @@ impl Engine {
             display_offset: 0.0,
             consumed_shortcut_keys: [false; 256],
             physical_align: true,
+            physical_align_pos: 0.5,
             own_physical: Vec::new(),
             peer_physical: None,
         }
@@ -237,6 +240,11 @@ impl Engine {
     /// 是否按物理尺寸换算本端发起的穿屏（设置开关，默认开）。
     pub fn set_physical_align(&mut self, on: bool) {
         self.physical_align = on;
+    }
+
+    /// 两端沿相邻边的对齐位置（设置滑块；越界或非数值按居中）。
+    pub fn set_physical_align_pos(&mut self, align: f64) {
+        self.physical_align_pos = crate::physical::normalize_align(align);
     }
 
     /// 当前穿屏换算方式与原因。
@@ -454,6 +462,7 @@ impl Engine {
                         self.local_pos,
                         self.layout.peer_position,
                         self.display_offset,
+                        self.physical_align_pos,
                     )
                 })
             } else {
@@ -926,6 +935,16 @@ mod tests {
         }]);
         let ratio = cross_at(&mut unknown, 20.0);
         assert!((f64::from(ratio) - 20.0 / 956.0).abs() < 1e-4, "{ratio}");
+    }
+
+    #[test]
+    fn 对齐位置滑块生效() {
+        let mut engine = physical_pair();
+        engine.set_peer_physical(peer_27());
+        engine.set_physical_align_pos(1.0); // 底边对齐：本端顶在对端 139mm 处
+        let ratio = cross_at(&mut engine, 20.0);
+        let expected = (20.0 * 197.0 / 956.0 + 139.0) / 336.0;
+        assert!((f64::from(ratio) - expected).abs() < 1e-4, "{ratio}");
     }
 
     #[test]

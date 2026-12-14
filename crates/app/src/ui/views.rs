@@ -2076,6 +2076,46 @@ impl App {
             ) {
                 *dirty = true;
             }
+            if cfg.physical_align {
+                // 对端在左右时沿竖直方向对齐，在上下时沿水平方向对齐。
+                let vertical = matches!(cfg.side.as_str(), "left" | "right");
+                ui.add_space(6.0);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(ui.available_width(), 22.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.label(medium_text("本机屏幕的对齐位置", 13.0));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            tag_pill(
+                                ui,
+                                &align_label(cfg.physical_align_pos, vertical),
+                                PURPLE,
+                                PURPLE_WASH,
+                            );
+                        });
+                    },
+                );
+                if glass_slider(
+                    ui,
+                    "physical_align_pos",
+                    &mut cfg.physical_align_pos,
+                    0.0..=1.0,
+                    Some(0.05),
+                )
+                .changed()
+                {
+                    *dirty = true;
+                }
+                ui.label(
+                    RichText::new(if vertical {
+                        "穿过去光标偏上就往右拖（靠底边），偏下就往左拖（靠顶边）。"
+                    } else {
+                        "穿过去光标偏左就往右拖（靠右边），偏右就往左拖（靠左边）。"
+                    })
+                    .size(12.0)
+                    .color(MUTED),
+                );
+            }
             ui.add_space(4.0);
             ui.label(
                 RichText::new(crossing_mode_text(self.handle.status.crossing_mode()))
@@ -3704,6 +3744,29 @@ mod permission_tests {
     }
 }
 
+/// 对齐位置滑块旁的文字：两端对齐、居中，或离起始边的百分比（F-1067）。
+fn align_label(pos: f64, vertical: bool) -> String {
+    let pos = ms_core::physical::normalize_align(pos);
+    let (start, end) = if vertical {
+        ("顶边", "底边")
+    } else {
+        ("左边", "右边")
+    };
+    if pos <= 0.02 {
+        format!("{start}对齐")
+    } else if pos >= 0.98 {
+        format!("{end}对齐")
+    } else if (pos - 0.5).abs() < 0.02 {
+        "居中".to_string()
+    } else {
+        format!(
+            "靠{} {:.0}%",
+            if pos < 0.5 { start } else { end },
+            (pos - 0.5).abs() * 200.0
+        )
+    }
+}
+
 /// 穿越手感卡片里的「当前换算方式」一行（F-1067）。
 fn crossing_mode_text(mode: Option<ms_core::physical::CrossingMode>) -> String {
     use ms_core::physical::CrossingMode;
@@ -3722,6 +3785,16 @@ fn crossing_mode_text(mode: Option<ms_core::physical::CrossingMode>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 对齐位置文字() {
+        assert_eq!(align_label(0.0, true), "顶边对齐");
+        assert_eq!(align_label(1.0, true), "底边对齐");
+        assert_eq!(align_label(0.5, true), "居中");
+        assert_eq!(align_label(0.75, true), "靠底边 50%");
+        assert_eq!(align_label(0.25, false), "靠左边 50%");
+        assert_eq!(align_label(f64::NAN, true), "居中");
+    }
 
     #[test]
     fn 穿屏换算说明文字() {
