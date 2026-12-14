@@ -4,6 +4,8 @@
 //! T-004 骨架阶段：Platform 工厂返回通用 stub；
 //! 真实实现自 T-103（捕获）/T-105（注入）起逐能力替换。
 
+// 去重逻辑在任意平台跑单测；IOKit 实现只在 macOS 编译。
+#[cfg(any(target_os = "macos", test))]
 pub mod battery;
 pub mod breaker;
 pub mod brightness;
