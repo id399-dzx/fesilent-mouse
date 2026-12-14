@@ -197,6 +197,9 @@ pub struct Config {
     /// 交换 Ctrl↔Cmd（默认开）。
     #[serde(default = "default_true")]
     pub swap_modifiers: bool,
+    /// 两端都能读到显示器尺寸时，光标按真实物理高度穿屏（F-1067，默认开）。
+    #[serde(default = "default_true")]
+    pub physical_align: bool,
     /// 作为被控端时，普通滚轮平滑滚动（总量不变，默认开）。
     #[serde(default = "default_true")]
     pub smooth_scroll: bool,
@@ -245,6 +248,7 @@ impl Default for Config {
             invert_scroll: false,
             scroll_speed: default_scroll_speed(),
             swap_modifiers: true,
+            physical_align: true,
             smooth_scroll: true,
             crossing_effect: true,
             device_name: None,
@@ -420,6 +424,10 @@ mod tests {
         assert_eq!(cfg.side, "top");
         assert!(cfg.no_takeover);
         assert!(cfg.swap_modifiers, "缺失的 swap_modifiers 应默认 true");
+        assert!(
+            cfg.physical_align,
+            "缺失的 physical_align 应默认 true（F-1067）"
+        );
         assert!(
             cfg.smooth_scroll,
             "缺失的 smooth_scroll 应默认 true（旧配置升级后默认平滑）"

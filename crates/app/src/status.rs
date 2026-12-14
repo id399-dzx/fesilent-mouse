@@ -70,6 +70,8 @@ pub struct ConnStatus {
     drag_badge_listener: Mutex<Option<DragBadgeListener>>,
     /// 当前会话对端的操作系统（ms_proto::OS_*；未知/旧版对端为 None）。
     peer_os: Mutex<Option<u8>>,
+    /// 当前会话的穿屏换算方式（F-1067；未连接为 None）。
+    crossing_mode: Mutex<Option<ms_core::physical::CrossingMode>>,
     /// 名称同步：界面 → 守护（待发给对端）。
     name_outbox: Mutex<Vec<ms_proto::DeviceName>>,
     /// 名称同步：守护 → 界面（对端报来的自己的名字）。
@@ -126,6 +128,7 @@ impl ConnStatus {
             crossing_listener: Mutex::new(None),
             drag_badge_listener: Mutex::new(None),
             peer_os: Mutex::new(None),
+            crossing_mode: Mutex::new(None),
             name_outbox: Mutex::new(Vec::new()),
             peer_reported_name: Mutex::new(None),
             local_rename_request: Mutex::new(None),
@@ -342,6 +345,10 @@ impl ConnStatus {
     /// 当前会话对端的操作系统（ms_proto::OS_*）。
     pub fn peer_os(&self) -> Option<u8> {
         *self.peer_os.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn set_crossing_mode(&self, mode: Option<ms_core::physical::CrossingMode>) {
+        *self.crossing_mode.lock().unwrap_or_else(|e| e.into_inner()) = mode;
     }
 
     pub fn set_drag_badge_listener(&self, listener: Option<DragBadgeListener>) {

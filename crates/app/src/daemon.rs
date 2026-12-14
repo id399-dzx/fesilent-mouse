@@ -41,6 +41,7 @@ struct LiveSettings {
     return_push: f64,
     shortcuts: Option<(Shortcut, Shortcut)>,
     display_offset: f64,
+    physical_align: bool,
 }
 
 /// 本机操作系统（线路编号 ms_proto::OS_*）。
@@ -74,6 +75,7 @@ impl LiveSettings {
                 .shortcuts_enabled
                 .then_some((c.switch_shortcut.binding(), c.lock_shortcut.binding())),
             display_offset: c.display_offset,
+            physical_align: c.physical_align,
         }
     }
 
@@ -81,6 +83,7 @@ impl LiveSettings {
     fn apply(&self, engine: &mut Engine) {
         engine.set_shortcuts(self.shortcuts);
         engine.set_display_offset(self.display_offset);
+        engine.set_physical_align(self.physical_align);
         engine.set_layout(Layout {
             peer_position: self.side,
         });
@@ -94,6 +97,58 @@ impl LiveSettings {
         } else {
             ModifierMode::Position
         });
+    }
+}
+
+/// 读本机各显示器的像素矩形与毫米尺寸并逐块记日志（F-1067）。读不到的显示器毫米为 0。
+fn own_physical_monitors<P: Platform>(platform: &P) -> Vec<ms_core::physical::Monitor> {
+    let monitors = platform
+        .screen_info()
+        .map(|mut screen| screen.monitors_physical())
+        .unwrap_or_default();
+    if monitors.is_empty() {
+        tracing::info!(target: "mouseshare::app", "本机未提供显示器物理尺寸，穿屏按比例换算");
+    }
+    monitors
+        .into_iter()
+        .map(|m| {
+            let plausible =
+                ms_core::physical::plausible_mm(m.rect.w, m.rect.h, m.width_mm, m.height_mm);
+            tracing::info!(
+                target: "mouseshare::app",
+                rect = ?m.rect, width_mm = m.width_mm, height_mm = m.height_mm,
+                source = %m.source, plausible,
+                "本机显示器物理尺寸"
+            );
+            ms_core::physical::Monitor {
+                rect: m.rect,
+                width_mm: m.width_mm,
+                height_mm: m.height_mm,
+            }
+        })
+        .collect()
+}
+
+/// 穿屏换算方式变化时更新界面状态并记一行日志（F-1067）。对端版本不支持时单独标明。
+fn report_crossing_mode(
+    engine: &Engine,
+    conn: &Conn,
+    status: &ConnStatus,
+    shown: &mut Option<ms_core::physical::CrossingMode>,
+) {
+    use ms_core::physical::CrossingMode;
+    let mode = match engine.crossing_mode() {
+        CrossingMode::Ratio {
+            reason: "对端尺寸未知",
+        } if !conn.display_physical() => CrossingMode::Ratio {
+            reason: "对端版本较旧",
+        },
+        mode => mode,
+    };
+    if *shown != Some(mode) {
+        tracing::info!(target: "mouseshare::app", ?mode, "穿屏换算");
+        status.set_crossing_mode(Some(mode));
+        *shown = Some(mode);
     }
 }
 
@@ -1390,6 +1445,8 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
         tracing::warn!(target: "mouseshare::app", %error, "设置输入流优先级失败，继续使用默认优先级");
     }
 
+    // 本机各显示器物理尺寸（F-1067）：日志逐块记下，供穿屏按毫米换算并发给 v11 对端。
+    let own_monitors = own_physical_monitors(platform);
     // 交换屏幕尺寸（FR-203：用对端真实尺寸按比例映射）。先发以解开 accept 互等。
     let screen_message = Msg::from(ms_proto::ScreenInfo {
         virtual_rect: ms_proto::Rect {
@@ -1421,6 +1478,30 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
     // v9：报上本机操作系统（对端据此判断同系统组合）。
     if conn.platform_info() {
         let info = Msg::from(ms_proto::PlatformInfo { os: LOCAL_OS });
+        let Some(sent) = handshake_step(send_bounded(&mut send_stream, &info), running).await?
+        else {
+            return Ok(());
+        };
+        sent?;
+    }
+    // v11：报上本机各显示器的像素矩形与毫米尺寸（F-1067）。
+    if conn.display_physical() {
+        let info = Msg::from(ms_proto::DisplayPhysical {
+            monitors: own_monitors
+                .iter()
+                .take(ms_proto::MAX_PHYSICAL_MONITORS)
+                .map(|m| ms_proto::MonitorPhysical {
+                    rect: ms_proto::Rect {
+                        x: m.rect.x,
+                        y: m.rect.y,
+                        w: m.rect.w,
+                        h: m.rect.h,
+                    },
+                    width_mm: m.width_mm as f32,
+                    height_mm: m.height_mm as f32,
+                })
+                .collect(),
+        });
         let Some(sent) = handshake_step(send_bounded(&mut send_stream, &info), running).await?
         else {
             return Ok(());
@@ -1525,6 +1606,9 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
         EdgeConfig::default(),
     );
     live.apply(&mut engine);
+    engine.set_own_physical(own_monitors.clone());
+    let mut crossing_shown = None;
+    report_crossing_mode(&engine, conn, status, &mut crossing_shown);
     engine.set_collision_priority(collision_priority);
     engine.set_motion_scale(ms_core::engine::cross_scale(own_scale, peer_scale));
     // 两端均为新版（ALPN v2）时，悬停移动走不可靠数据报：Wi-Fi 丢包只丢中间轨迹点，
@@ -1796,6 +1880,7 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
                     cur.apply(&mut engine);
                     inject.set_smooth_scroll(cur.smooth_scroll);
                     live = cur;
+                    report_crossing_mode(&engine, conn, status, &mut crossing_shown);
                     tracing::info!(
                         target: "mouseshare::app",
                         side = ?live.side, no_takeover = live.no_takeover,
@@ -1950,6 +2035,23 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
                             live = cur;
                         }
                     }
+                    Ok(Some(Msg::DisplayPhysical(info))) => {
+                        let monitors = info
+                            .monitors
+                            .iter()
+                            .take(ms_proto::MAX_PHYSICAL_MONITORS)
+                            .map(|m| ms_core::physical::Monitor {
+                                rect: Rect { x: m.rect.x, y: m.rect.y, w: m.rect.w, h: m.rect.h },
+                                width_mm: f64::from(m.width_mm),
+                                height_mm: f64::from(m.height_mm),
+                            })
+                            .collect::<Vec<_>>();
+                        for m in &monitors {
+                            tracing::info!(target: "mouseshare::app", rect = ?m.rect, width_mm = m.width_mm, height_mm = m.height_mm, "对端显示器物理尺寸");
+                        }
+                        engine.set_peer_physical(monitors);
+                        report_crossing_mode(&engine, conn, status, &mut crossing_shown);
+                    }
                     Ok(Some(Msg::DeviceInfo(info))) => {
                         let model = crate::device_model::DeviceModel::from_wire(&info);
                         tracing::info!(target: "mouseshare::app", name = %model.name, form = ?model.form, "对端机型");
@@ -2022,6 +2124,7 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
     }
     status.set_connected(false);
     status.set_peer_os(None);
+    status.set_crossing_mode(None);
     tracing::info!(target: "mouseshare::app", "会话已按安全顺序清理");
     session_result
 }

@@ -48,16 +48,65 @@ fn along_vertical(side: Edge) -> bool {
     matches!(side, Edge::Left | Edge::Right)
 }
 
-/// 贴着 `rect` 的 `side` 边的显示器，按沿边起点排序；有一块尺寸未知或没有任何一块时返回 None。
-fn edge_segments(monitors: &[Monitor], rect: &Rect, side: Edge) -> Option<Vec<Segment>> {
+/// 当前穿屏换算方式（界面与日志用）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum CrossingMode {
+    /// 按毫米换算；英寸为相邻边上第一块显示器的对角线。
+    Physical { own_inches: f32, peer_inches: f32 },
+    /// 按比例换算及原因。
+    Ratio { reason: &'static str },
+}
+
+/// 不可信尺寸置 0（视为未知），其余原样保留。
+pub fn sanitized(monitors: Vec<Monitor>) -> Vec<Monitor> {
+    monitors
+        .into_iter()
+        .map(|m| {
+            if plausible_mm(m.rect.w, m.rect.h, m.width_mm, m.height_mm) {
+                m
+            } else {
+                Monitor {
+                    width_mm: 0.0,
+                    height_mm: 0.0,
+                    ..m
+                }
+            }
+        })
+        .collect()
+}
+
+/// 相邻边上的显示器尺寸都已知时，返回其中第一块的对角线英寸。
+pub fn edge_inches(monitors: &[Monitor], rect: &Rect, side: Edge) -> Option<f32> {
+    edge_segments(monitors, rect, side)?;
+    let first = touching(monitors, rect, side)
+        .into_iter()
+        .min_by(|a, b| along_start(a, side).total_cmp(&along_start(b, side)))?;
+    Some((first.width_mm.hypot(first.height_mm) / 25.4) as f32)
+}
+
+fn along_start(m: &Monitor, side: Edge) -> f64 {
+    if along_vertical(side) {
+        m.rect.y
+    } else {
+        m.rect.x
+    }
+}
+
+/// 贴着 `rect` 的 `side` 边的显示器。
+fn touching<'a>(monitors: &'a [Monitor], rect: &Rect, side: Edge) -> Vec<&'a Monitor> {
     let touches = |m: &Monitor| match side {
         Edge::Left => (m.rect.x - rect.x).abs() <= EDGE_TOLERANCE_PX,
         Edge::Right => (m.rect.x + m.rect.w - (rect.x + rect.w)).abs() <= EDGE_TOLERANCE_PX,
         Edge::Top => (m.rect.y - rect.y).abs() <= EDGE_TOLERANCE_PX,
         Edge::Bottom => (m.rect.y + m.rect.h - (rect.y + rect.h)).abs() <= EDGE_TOLERANCE_PX,
     };
+    monitors.iter().filter(|m| touches(m)).collect()
+}
+
+/// 贴着 `rect` 的 `side` 边的显示器，按沿边起点排序；有一块尺寸未知或没有任何一块时返回 None。
+fn edge_segments(monitors: &[Monitor], rect: &Rect, side: Edge) -> Option<Vec<Segment>> {
     let mut segments = Vec::new();
-    for m in monitors.iter().filter(|m| touches(m)) {
+    for m in touching(monitors, rect, side) {
         let (start_px, len_px, len_mm) = if along_vertical(side) {
             (m.rect.y, m.rect.h, m.height_mm)
         } else {
