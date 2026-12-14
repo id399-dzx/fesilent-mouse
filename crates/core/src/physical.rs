@@ -18,13 +18,76 @@ pub struct Monitor {
     pub height_mm: f64,
 }
 
-/// 对齐位置夹到 [0, 1]，非数值回到居中。
+/// 对齐位置最小 / 最大值：允许两块屏只部分重叠（如笔记本放得比显示器底边还低）。
+pub const ALIGN_MIN: f64 = -0.5;
+pub const ALIGN_MAX: f64 = 1.5;
+
+/// 对齐位置夹到 [ALIGN_MIN, ALIGN_MAX]，非数值回到居中。
 pub fn normalize_align(align: f64) -> f64 {
     if align.is_finite() {
-        align.clamp(0.0, 1.0)
+        align.clamp(ALIGN_MIN, ALIGN_MAX)
     } else {
         0.5
     }
+}
+
+/// 对端起点在本端沿边毫米坐标里的位置（对齐位置 → 毫米）。
+pub fn peer_start_mm(own_len: f64, peer_len: f64, align: f64) -> f64 {
+    (own_len - peer_len) * normalize_align(align)
+}
+
+/// [`peer_start_mm`] 的逆运算：空间排列里拖出的毫米起点 → 对齐位置。两端等长时无从换算，回到居中。
+pub fn align_for_peer_start(own_len: f64, peer_len: f64, peer_start: f64) -> f64 {
+    let span = own_len - peer_len;
+    if span.abs() < 1e-9 || !peer_start.is_finite() {
+        return 0.5;
+    }
+    normalize_align(peer_start / span)
+}
+
+/// 相邻边上显示器的沿边总毫米与第一块的垂直边毫米（空间排列按比例画用）；尺寸不全时 None。
+pub fn edge_extent(monitors: &[Monitor], rect: &Rect, side: Edge) -> Option<(f64, f64)> {
+    let along: f64 = edge_segments(monitors, rect, side)?
+        .iter()
+        .map(|s| s.len_mm)
+        .sum();
+    let first = first_on_edge(monitors, rect, side)?;
+    let across = if along_vertical(side) {
+        first.width_mm
+    } else {
+        first.height_mm
+    };
+    Some((along, across))
+}
+
+/// 参考线所在点：相邻边第一块显示器的沿边中点，坐标贴在虚拟屏该边上；尺寸不全时 None。
+pub fn guide_point(monitors: &[Monitor], rect: &Rect, side: Edge) -> Option<Point> {
+    edge_segments(monitors, rect, side)?;
+    let first = first_on_edge(monitors, rect, side)?;
+    Some(match side {
+        Edge::Left => Point {
+            x: rect.x,
+            y: first.rect.y + first.rect.h / 2.0,
+        },
+        Edge::Right => Point {
+            x: rect.x + rect.w,
+            y: first.rect.y + first.rect.h / 2.0,
+        },
+        Edge::Top => Point {
+            x: first.rect.x + first.rect.w / 2.0,
+            y: rect.y,
+        },
+        Edge::Bottom => Point {
+            x: first.rect.x + first.rect.w / 2.0,
+            y: rect.y + rect.h,
+        },
+    })
+}
+
+fn first_on_edge<'a>(monitors: &'a [Monitor], rect: &Rect, side: Edge) -> Option<&'a Monitor> {
+    touching(monitors, rect, side)
+        .into_iter()
+        .min_by(|a, b| along_start(a, side).total_cmp(&along_start(b, side)))
 }
 
 /// 尺寸是否可信：宽高都在 100–2000 mm，且毫米宽高比与像素宽高比相差不超过 15%。
@@ -87,9 +150,7 @@ pub fn sanitized(monitors: Vec<Monitor>) -> Vec<Monitor> {
 /// 相邻边上的显示器尺寸都已知时，返回其中第一块的对角线英寸。
 pub fn edge_inches(monitors: &[Monitor], rect: &Rect, side: Edge) -> Option<f32> {
     edge_segments(monitors, rect, side)?;
-    let first = touching(monitors, rect, side)
-        .into_iter()
-        .min_by(|a, b| along_start(a, side).total_cmp(&along_start(b, side)))?;
+    let first = first_on_edge(monitors, rect, side)?;
     Some((first.width_mm.hypot(first.height_mm) / 25.4) as f32)
 }
 
@@ -176,7 +237,7 @@ pub fn physical_entry_ratio(
     // 偏移与比例路径同以两端虚拟屏起点为原点（对端顶/左 = 本端顶/左 + offset），而毫米坐标
     // 从各自第一块贴边显示器量起，所以要补上两端「第一块显示器离虚拟屏起点」的距离。
     let peer_start = if offset_px == 0.0 {
-        (own_total - peer_total) * normalize_align(align)
+        peer_start_mm(own_total, peer_total, align)
     } else {
         let (own_origin, peer_origin) = if vertical {
             (own_rect.y, peer_rect.y)
@@ -253,7 +314,67 @@ mod tests {
         assert!(at_align(955.999, 1.0) > 0.999);
         // 越界与非数值按居中处理。
         assert_eq!(at_align(0.0, f64::NAN), at_align(0.0, 0.5));
-        assert_eq!(at_align(0.0, 7.0), at_align(0.0, 1.0));
+        assert_eq!(at_align(0.0, 7.0), at_align(0.0, 1.5));
+    }
+
+    #[test]
+    fn 放宽范围两端仍能进入() {
+        let (own, peer) = (mac(), big());
+        for align in [-0.5, 1.5] {
+            for y in [0.0, 478.0, 955.999] {
+                let ratio = super::physical_entry_ratio(
+                    &[own],
+                    &[peer],
+                    &own.rect,
+                    &peer.rect,
+                    at(1469.0, y),
+                    Edge::Right,
+                    0.0,
+                    align,
+                )
+                .unwrap();
+                assert!((0.0..1.0).contains(&ratio), "align={align} y={y} {ratio}");
+            }
+        }
+    }
+
+    #[test]
+    fn 对齐位置与毫米起点互换() {
+        assert_eq!(peer_start_mm(197.0, 336.0, 0.5), -69.5);
+        assert_eq!(peer_start_mm(197.0, 336.0, 1.0), -139.0);
+        for align in [-0.5, 0.0, 0.3, 1.0, 1.5] {
+            let start = peer_start_mm(197.0, 336.0, align);
+            assert!((align_for_peer_start(197.0, 336.0, start) - align).abs() < 1e-9);
+        }
+        assert_eq!(
+            align_for_peer_start(300.0, 300.0, 12.0),
+            0.5,
+            "等长时无从换算，回到居中"
+        );
+        assert_eq!(align_for_peer_start(197.0, 336.0, -1000.0), 1.5, "越界夹紧");
+    }
+
+    #[test]
+    fn 相邻边尺寸与参考点() {
+        let own = mac();
+        assert_eq!(
+            edge_extent(&[own], &own.rect, Edge::Right),
+            Some((197.0, 303.0))
+        );
+        assert_eq!(
+            guide_point(&[own], &own.rect, Edge::Right),
+            Some(Point {
+                x: 1470.0,
+                y: 478.0
+            })
+        );
+        assert_eq!(
+            guide_point(&[own], &own.rect, Edge::Top),
+            Some(Point { x: 735.0, y: 0.0 })
+        );
+        let unknown = mon(0.0, 0.0, 1470.0, 956.0, 0.0, 0.0);
+        assert_eq!(edge_extent(&[unknown], &unknown.rect, Edge::Right), None);
+        assert_eq!(guide_point(&[unknown], &unknown.rect, Edge::Right), None);
     }
 
     fn mon(x: f64, y: f64, w: f64, h: f64, wmm: f64, hmm: f64) -> Monitor {
