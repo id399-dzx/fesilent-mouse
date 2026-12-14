@@ -4,6 +4,7 @@
 //! ms-platform-windows / ms-platform-macos。坐标与键码约定见 SPEC.md §8：
 //! 左上原点、y 向下、f64 物理像素；键码统一 USB HID Usage ID（page 0x07）。
 
+pub mod brightness;
 pub mod scroll;
 pub mod smooth_scroll;
 pub mod stub;
@@ -346,6 +347,11 @@ pub trait Platform {
     fn screen_info(&self) -> Result<Box<dyn ScreenInfo>>;
     fn autostart(&self) -> Result<Box<dyn Autostart>>;
     fn secure_store(&self) -> Result<Box<dyn SecureStore>>;
+
+    /// 显示器亮度（F-1068）；默认不支持。
+    fn brightness(&self) -> Option<Box<dyn brightness::Brightness>> {
+        None
+    }
 
     /// 跨屏拖放桥（T-508）；默认不支持。
     fn drag(&self) -> Box<dyn DragBridge> {

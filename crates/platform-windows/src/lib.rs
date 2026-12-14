@@ -14,6 +14,9 @@ pub mod system_info;
 mod inject_state;
 
 #[cfg(target_os = "windows")]
+pub mod brightness;
+
+#[cfg(target_os = "windows")]
 pub mod capture;
 
 #[cfg(target_os = "windows")]
@@ -161,6 +164,9 @@ mod imp {
         }
         fn drag(&self) -> Box<dyn DragBridge> {
             Box::new(crate::drag::WinDrag)
+        }
+        fn brightness(&self) -> Option<Box<dyn ms_platform::brightness::Brightness>> {
+            Some(Box::new(crate::brightness::WinBrightness::new()))
         }
     }
 }

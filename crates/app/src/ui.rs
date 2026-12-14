@@ -22,7 +22,7 @@ use glutin::context::NotCurrentGlContext as _;
 use glutin::display::{GetGlDisplay as _, GlDisplay as _};
 use glutin::prelude::GlSurface as _;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
-use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
+use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use winit::application::ApplicationHandler;
 use winit::event::{StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
@@ -263,6 +263,19 @@ impl GlutinWindowContext {
             }
         }
 
+        // SAFETY: 同本函数约定。
+        unsafe { Self::new_with(event_loop, win_attrs, want_material) }
+    }
+
+    /// 按给定窗口属性创建 GL 窗口（主窗口与托盘面板共用）。
+    ///
+    /// # Safety
+    /// 同 [`Self::new`]。
+    unsafe fn new_with(
+        event_loop: &ActiveEventLoop,
+        win_attrs: winit::window::WindowAttributes,
+        want_material: bool,
+    ) -> Result<Self, String> {
         let template = glutin::config::ConfigTemplateBuilder::new()
             .prefer_hardware_accelerated(None)
             .with_depth_size(0)
@@ -917,6 +930,22 @@ fn build_tray_menu(running: bool) -> Menu {
     menu
 }
 
+fn platform_brightness() -> Option<Box<dyn ms_platform::brightness::Brightness>> {
+    use ms_platform::Platform as _;
+    #[cfg(target_os = "macos")]
+    {
+        ms_platform_macos::MacPlatform::new().brightness()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        ms_platform_windows::WinPlatform::new().brightness()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        None
+    }
+}
+
 fn platform_autostart() -> Option<Box<dyn ms_platform::Autostart>> {
     use ms_platform::Platform as _;
     #[cfg(target_os = "macos")]
@@ -985,6 +1014,10 @@ enum UserEvent {
     DragBadge(crate::status::DragBadgeState),
     /// 对端请求显示 / 收起对齐参考线（F-1067 二期）。
     AlignGuide(ms_proto::AlignGuide),
+    /// 左键点了托盘图标（图标的物理像素矩形）：切换快捷面板（F-1068）。
+    TrayClick(egui::Rect),
+    /// 快捷面板需要重画（亮度读写完成或 egui 请求）。
+    PanelRepaint,
     /// macOS：把本机正在进行的拖放交给接收窗口「接住」（T-508）。
     #[cfg(target_os = "macos")]
     CatchDrop,
@@ -1012,6 +1045,10 @@ struct App {
     pending_guide: Option<GuideCommand>,
     /// 对齐调整卡片是否打开（点击空间排列两设备之间弹出）。
     align_card_open: bool,
+    /// 托盘快捷面板与后台亮度服务（第一次打开时创建，F-1068）。
+    panel: Option<views::tray_panel::TrayPanel>,
+    panel_failed: bool,
+    brightness: Option<crate::brightness::BrightnessService>,
     #[cfg(target_os = "macos")]
     drop_catcher: Option<drop_catcher::DropCatcher>,
     /// 主窗口自己的下一次唤醒时间：浮层定时器把事件循环叫醒时，主窗口未到期就不重绘。
@@ -1187,6 +1224,9 @@ impl App {
             align_guide: None,
             align_guide_failed: false,
             pending_guide: None,
+            panel: None,
+            panel_failed: false,
+            brightness: None,
             // 预览可直接打开对齐卡片检查样式（FESILENT_UI_PREVIEW_ALIGN_CARD=1）。
             align_card_open: ui_preview
                 && std::env::var("FESILENT_UI_PREVIEW_ALIGN_CARD")
@@ -1434,7 +1474,8 @@ impl App {
             }
         }
         egui_glow.paint(gl_window.window());
-        if self.ui_preview {
+        // 托盘面板打开时截图请求留给面板（预览检查面板样式）。
+        if self.ui_preview && !self.panel.as_ref().is_some_and(|p| p.is_open()) {
             capture_frame_if_requested(self.gl.as_deref(), gl_window.window());
         }
         gl_window.swap_buffers();
@@ -1453,6 +1494,8 @@ impl App {
 fn build_tray() -> Option<TrayIcon> {
     let mut tb = TrayIconBuilder::new()
         .with_menu(Box::new(build_tray_menu(false)))
+        // 左键弹快捷面板，右键仍是菜单（F-1068）。
+        .with_menu_on_left_click(false)
         .with_tooltip("Fesilent Mouse");
     if let Some(ic) = load_tray_icon() {
         tb = tb.with_icon(ic);
@@ -1556,6 +1599,56 @@ impl App {
     }
 
     /// 预先创建拖放图标窗口：首次拖到本机时不必当场建 GL 上下文（会卡一下）。
+    /// 左键托盘图标：打开 / 收起快捷面板。面板与亮度服务第一次打开时创建（F-1068）。
+    fn toggle_panel(&mut self, event_loop: &ActiveEventLoop, icon: egui::Rect) {
+        if let Some(panel) = self.panel.as_mut()
+            && panel.is_open()
+        {
+            panel.hide();
+            return;
+        }
+        if self.gl_window.is_none() {
+            return;
+        }
+        if self.panel.is_none() && !self.panel_failed {
+            // SAFETY: 在事件循环回调（主线程、循环活跃）中创建面板 GL 上下文。
+            match unsafe { views::tray_panel::TrayPanel::new(event_loop, self.proxy.clone()) } {
+                Ok(panel) => {
+                    tracing::info!(target: "mouseshare::ui", "托盘面板已创建");
+                    self.panel = Some(panel);
+                }
+                Err(error) => {
+                    tracing::warn!(target: "mouseshare::ui", %error, "托盘面板不可用，本次运行不再尝试");
+                    self.panel_failed = true;
+                }
+            }
+            // 创建会切换当前 GL 上下文：让主窗口下次绘制前切回。
+            self.current_overlay = Some(OverlayKind::Panel);
+        }
+        if self.brightness.is_none() {
+            let proxy = std::sync::Mutex::new(self.proxy.clone());
+            let preview = self.ui_preview;
+            self.brightness = Some(crate::brightness::BrightnessService::spawn(
+                move || {
+                    if preview {
+                        Some(crate::brightness::preview_backend())
+                    } else {
+                        platform_brightness()
+                    }
+                },
+                move || {
+                    if let Ok(proxy) = proxy.lock() {
+                        let _ = proxy.send_event(UserEvent::PanelRepaint);
+                    }
+                },
+            ));
+        }
+        if let (Some(panel), Some(service)) = (self.panel.as_mut(), &self.brightness) {
+            service.refresh();
+            panel.show_near(event_loop, icon);
+        }
+    }
+
     fn ensure_drag_badge(&mut self, event_loop: &ActiveEventLoop) {
         // 主窗口建好之前不建：各窗口 GL 上下文的切换以主窗口为基准。
         if self.drag_badge.is_none() && !self.drag_badge_failed && self.gl_window.is_some() {
@@ -1668,6 +1761,7 @@ enum OverlayKind {
     Crossing,
     Badge,
     Guide,
+    Panel,
 }
 
 /// 本机参考线的显示请求（空间排列拖动时由界面发出）。
@@ -1729,6 +1823,18 @@ impl ApplicationHandler<UserEvent> for App {
         if self.gl_window.is_some() {
             self.ensure_drag_badge(event_loop);
         }
+        // 预览：FESILENT_UI_PREVIEW_PANEL=1 启动即打开托盘面板（假装点了主显示器右上角的图标）。
+        if self.ui_preview
+            && std::env::var("FESILENT_UI_PREVIEW_PANEL").ok().as_deref() == Some("1")
+            && let Some(monitor) = event_loop.primary_monitor()
+        {
+            let (p, s) = (monitor.position(), monitor.size());
+            let icon = egui::Rect::from_min_size(
+                egui::pos2((p.x + s.width as i32 - 160) as f32, p.y as f32 + 2.0),
+                egui::vec2(44.0, 44.0),
+            );
+            self.toggle_panel(event_loop, icon);
+        }
         #[cfg(target_os = "macos")]
         {
             match drop_catcher::DropCatcher::new(event_loop) {
@@ -1786,6 +1892,34 @@ impl ApplicationHandler<UserEvent> for App {
                 WindowEvent::HoveredFile(_) => catcher.on_hovered(),
                 WindowEvent::DroppedFile(_) => catcher.on_dropped(),
                 _ => {}
+            }
+            return;
+        }
+        if let Some(panel) = self.panel.as_mut()
+            && panel.id() == id
+        {
+            match event {
+                WindowEvent::RedrawRequested => {
+                    if let Some(service) = &self.brightness {
+                        let close =
+                            panel.draw(self.current_overlay != Some(OverlayKind::Panel), service);
+                        self.current_overlay = Some(OverlayKind::Panel);
+                        if close {
+                            panel.hide();
+                        }
+                    }
+                }
+                WindowEvent::Focused(focused) => panel.on_focus(focused),
+                WindowEvent::CloseRequested => panel.hide(),
+                WindowEvent::Resized(size) => {
+                    panel.resize(size);
+                    panel.request_redraw();
+                }
+                other => {
+                    if panel.on_window_event(&other) {
+                        panel.request_redraw();
+                    }
+                }
             }
             return;
         }
@@ -1860,6 +1994,12 @@ impl ApplicationHandler<UserEvent> for App {
         match event {
             UserEvent::QuitReady => event_loop.exit(),
             UserEvent::Menu(id) => self.on_menu(&id),
+            UserEvent::TrayClick(icon) => self.toggle_panel(event_loop, icon),
+            UserEvent::PanelRepaint => {
+                if let Some(panel) = &self.panel {
+                    panel.request_redraw();
+                }
+            }
             UserEvent::Repaint(delay) => {
                 self.repaint_after = delay;
                 if delay.is_zero()
@@ -2170,6 +2310,24 @@ pub fn run(
     let p_menu = proxy.clone();
     MenuEvent::set_event_handler(Some(move |ev: MenuEvent| {
         let _ = p_menu.send_event(UserEvent::Menu(ev.id.as_ref().to_string()));
+    }));
+    // 左键托盘图标（松开时）→ 快捷面板（F-1068）。
+    let p_tray = std::sync::Mutex::new(proxy.clone());
+    TrayIconEvent::set_event_handler(Some(move |ev: TrayIconEvent| {
+        if let TrayIconEvent::Click {
+            button: MouseButton::Left,
+            button_state: MouseButtonState::Up,
+            rect,
+            ..
+        } = ev
+            && let Ok(proxy) = p_tray.lock()
+        {
+            let icon = egui::Rect::from_min_size(
+                egui::pos2(rect.position.x as f32, rect.position.y as f32),
+                egui::vec2(rect.size.width as f32, rect.size.height as f32),
+            );
+            let _ = proxy.send_event(UserEvent::TrayClick(icon));
+        }
     }));
 
     #[cfg(debug_assertions)]

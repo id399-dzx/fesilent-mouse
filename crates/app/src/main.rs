@@ -9,6 +9,7 @@
     windows_subsystem = "windows"
 )]
 
+mod brightness;
 mod cli;
 mod clip;
 mod cliphist;
