@@ -5,8 +5,14 @@
 //! 真实实现自 T-107（捕获）/T-108（注入）起逐能力替换。
 
 pub mod autostart;
+// 纯逻辑部分在 mac 上跑单测；平台实现只在 Windows 编译。
+#[cfg(any(target_os = "windows", test))]
+pub mod battery;
 pub mod clipboard_fmt;
 pub mod event_decode;
+// 纯逻辑部分在 mac 上跑单测；平台实现只在 Windows 编译。
+#[cfg(any(target_os = "windows", test))]
+pub(crate) mod hidpp;
 pub mod keymap;
 pub mod system_info;
 
@@ -167,6 +173,9 @@ mod imp {
         }
         fn brightness(&self) -> Option<Box<dyn ms_platform::brightness::Brightness>> {
             Some(Box::new(crate::brightness::WinBrightness::new()))
+        }
+        fn batteries(&self) -> Option<Box<dyn ms_platform::battery::Batteries>> {
+            Some(Box::new(crate::battery::WinBatteries::new()))
         }
     }
 }

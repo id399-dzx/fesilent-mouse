@@ -310,3 +310,4 @@
 | 2026-12-13 | Windows 包（F-1068 一期） | CI run 49224185399（1aa3357）全绿；dist/windows-F-1068 SHA256 OK，exe 含面板与亮度日志；Mac 本机已装同版；待两端真机验证 | 完成 | 1aa3357 |
 | 2026-12-13 | F-1068 面板外观 | 用户要求先照搬 PaneDuo 的 UI（选方案 A：egui 复刻，不嵌网页）；按其 system-ui.css 原值重做面板（深浅两套主题、整条滑块、全部显示器、档位、刷新），透明窗口自绘圆角外框；verify.sh 全绿 438 测试，预览无 GL 报错 | 完成 | 本次提交 |
 | 2026-12-14 | Windows 包（面板 PaneDuo 样式） | CI run 49239973469（f0bd03c）全绿；dist/windows-F-1068-ui SHA256 OK，exe 含新面板文字；Mac 本机已装同版；待用户看效果 | 完成 | f0bd03c |
+| 2026-12-14 | F-1068 二期外设电量 | 移植 PaneDuo 电量读取（Win 设备树/BLE GATT/罗技 HID++，Mac IORegistry）与「设备电量」圆环界面；windows crate 增 WinRT 蓝牙等 feature（非新依赖）；verify.sh 全绿 449 测试，预览无 GL 报错 | 完成，待真机 | 本次提交 |

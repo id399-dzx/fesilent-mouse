@@ -931,6 +931,22 @@ fn build_tray_menu(running: bool) -> Menu {
     menu
 }
 
+fn platform_batteries() -> Option<Box<dyn ms_platform::battery::Batteries>> {
+    use ms_platform::Platform as _;
+    #[cfg(target_os = "macos")]
+    {
+        ms_platform_macos::MacPlatform::new().batteries()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        ms_platform_windows::WinPlatform::new().batteries()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        None
+    }
+}
+
 fn platform_brightness() -> Option<Box<dyn ms_platform::brightness::Brightness>> {
     use ms_platform::Platform as _;
     #[cfg(target_os = "macos")]
@@ -1635,6 +1651,13 @@ impl App {
                         Some(crate::brightness::preview_backend())
                     } else {
                         platform_brightness()
+                    }
+                },
+                move || {
+                    if preview {
+                        Some(crate::brightness::preview_batteries())
+                    } else {
+                        platform_batteries()
                     }
                 },
                 move || {

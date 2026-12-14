@@ -4,6 +4,7 @@
 //! T-004 骨架阶段：Platform 工厂返回通用 stub；
 //! 真实实现自 T-103（捕获）/T-105（注入）起逐能力替换。
 
+pub mod battery;
 pub mod breaker;
 pub mod brightness;
 pub mod event_decode;
@@ -105,6 +106,9 @@ mod imp {
         }
         fn brightness(&self) -> Option<Box<dyn ms_platform::brightness::Brightness>> {
             Some(Box::new(crate::brightness::MacBrightness::new()))
+        }
+        fn batteries(&self) -> Option<Box<dyn ms_platform::battery::Batteries>> {
+            Some(Box::new(crate::battery::MacBatteries::new()))
         }
         fn has_input_permission(&self) -> bool {
             crate::permission::is_trusted()

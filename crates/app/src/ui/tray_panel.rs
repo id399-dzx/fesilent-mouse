@@ -3,7 +3,8 @@
 //! 外观照搬 PaneDuo（MIT，github.com/NEXT-GA/PaneDuo）的 Monitor OSD：数值取自其
 //! `src/system-ui.css`（`--sys-*` 主题变量、`.desk-widget` 外框、`.osd-level` 整条滑块、
 //! `.osd-presets` 档位按钮），图标按 lucide（ISC）的 sun / refresh-cw 几何描线；
-//! 「最低 5%」同其 `Math.max(5, percent)`。按用户需求的改动：不支持的显示器在该行下方写原因；
+//! 「最低 5%」同其 `Math.max(5, percent)`。外设电量区照搬其 System info 的「设备电量」
+//! （`system-info.css` 的 `.system-devices` / `.system-battery-ring`、`SystemInfo.tsx` 的图标规则与提示文字）。按用户需求的改动：不支持的显示器在该行下方写原因；
 //! 不搬我们没有的功能（HDR、夜间护眼、灰阶、分辨率、色温等）。
 //!
 //! 独立的无边框置顶透明窗口，有自己的 GL 上下文与 egui 实例。按 TECH-REVIEW B-19：在主窗口
@@ -36,6 +37,16 @@ const PRESET_GAP: f32 = 5.0;
 const REASON_HEIGHT: f32 = 16.0;
 /// 同 PaneDuo：亮度最低 5%，避免把屏幕调黑。
 const MIN_PERCENT: f64 = 5.0;
+/// `.system-devices { border-top:1px; padding-top:5px }`、`.system-device-title` 行高、`ul { margin-top:4px }`。
+const BATTERY_TITLE: f32 = 20.0;
+/// `.system-battery-ring { width:32px; height:32px }`、`ul { gap:7px }`，环宽 3（`::before { inset:3px }`）。
+const RING: f32 = 32.0;
+const RING_GAP: f32 = 7.0;
+/// 空状态提示的小字行。
+const SMALL_LINE: f32 = 16.0;
+/// `--battery-ok`（低电量 ≤20 时换成 `#e66c49`）。
+const BATTERY_OK: Color32 = Color32::from_rgb(0x29, 0xa7, 0x66);
+const BATTERY_LOW: Color32 = Color32::from_rgb(0xe6, 0x6c, 0x49);
 /// 「全部显示器」行与档位按钮的标识。
 const ALL: &str = "*";
 
@@ -97,8 +108,54 @@ fn mix_alpha(color: Color32, percent: f32) -> Color32 {
 
 /// 面板高度：标题栏 + 每行（含原因小字）+ 「全部显示器」+ 档位按钮 + 底边距；读取中 / 为空时一行提示。
 pub(in crate::ui) fn panel_height(state: &PanelState) -> f32 {
+    brightness_height(state) + battery_height(state) + PAD_BOTTOM
+}
+
+/// 每行能放几个电量环。
+fn rings_per_row() -> usize {
+    let inner = WIDTH - PAD_X * 2.0;
+    (((inner + RING_GAP) / (RING + RING_GAP)).floor() as usize).max(1)
+}
+
+/// 电量区高度：区间距 + 分隔线 + 上边距 + 标题行 + 4 + 环（或一行提示）。
+fn battery_height(state: &PanelState) -> f32 {
+    let head = SECTION_GAP + 1.0 + 5.0 + BATTERY_TITLE + 4.0;
+    let n = state.peripherals.len();
+    if n == 0 {
+        return head + SMALL_LINE;
+    }
+    let rows = n.div_ceil(rings_per_row());
+    head + rows as f32 * RING + (rows - 1) as f32 * RING_GAP
+}
+
+/// 电量环颜色（同 PaneDuo：≤20 为低电量）。
+fn ring_color(level: Option<u8>) -> Color32 {
+    if level.is_some_and(|l| l <= 20) {
+        BATTERY_LOW
+    } else {
+        BATTERY_OK
+    }
+}
+
+/// 悬停提示（同 PaneDuo `SystemInfo.tsx` 的 title）：名字 + 换行 + 读数说明。
+fn battery_title(device: &ms_platform::battery::Peripheral) -> String {
+    let details = if device.wired {
+        "USB 有线供电".to_string()
+    } else {
+        match device.percent {
+            None => "设备未报告电量".to_string(),
+            Some(level) if device.estimated => format!("约 {level}%"),
+            Some(level) => format!("{level}%"),
+        }
+    };
+    let stale = if device.stale { "上次读数 · " } else { "" };
+    format!("{}\n{stale}{details}", device.name)
+}
+
+/// 亮度区（含标题栏）的高度。
+fn brightness_height(state: &PanelState) -> f32 {
     if state.displays.is_empty() {
-        return BAR_HEIGHT + LEVEL_HEIGHT + PAD_BOTTOM;
+        return BAR_HEIGHT + LEVEL_HEIGHT;
     }
     let rows = state.displays.len() + 1;
     let reasons = state
@@ -112,7 +169,6 @@ pub(in crate::ui) fn panel_height(state: &PanelState) -> f32 {
         + reasons as f32 * REASON_HEIGHT
         + SECTION_GAP
         + PRESET_HEIGHT
-        + PAD_BOTTOM
 }
 
 /// 拖动 / 点击位置 → 亮度（5–100，取整）。
@@ -382,6 +438,19 @@ fn panel_ui(
     dragging: &mut Option<String>,
     service: &BrightnessService,
 ) {
+    let y = brightness_ui(ui, p, state, values, dragging, service);
+    battery_ui(ui, p, state, service, y);
+}
+
+/// 标题栏 + 亮度区；返回亮度区底边的 y。
+fn brightness_ui(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    state: &PanelState,
+    values: &mut HashMap<String, f64>,
+    dragging: &mut Option<String>,
+    service: &BrightnessService,
+) -> f32 {
     let full = ui.max_rect();
     let painter = ui.painter().clone();
     // .desk-widget：底色、1px 外描边、圆角 16、顶部内高光。
@@ -441,7 +510,7 @@ fn panel_ui(
             FontId::proportional(12.0),
             p.secondary,
         );
-        return;
+        return y + LEVEL_HEIGHT;
     }
 
     let supported: Vec<&str> = state
@@ -623,6 +692,234 @@ fn panel_ui(
             release(service, &supported, ALL, preset);
         }
     }
+    y + PRESET_HEIGHT
+}
+
+/// lucide 图标按设备类别描线（24 网格，描边 2；同 PaneDuo `batteryIcon`）。
+fn paint_device_icon(
+    painter: &egui::Painter,
+    center: Pos2,
+    size: f32,
+    color: Color32,
+    kind: ms_platform::battery::PeripheralKind,
+) {
+    use ms_platform::battery::PeripheralKind as K;
+    let s = size / 24.0;
+    let stroke = Stroke::new(2.0_f32 * s, color);
+    let at = |x: f32, y: f32| center + Vec2::new((x - 12.0) * s, (y - 12.0) * s);
+    let rect = |x: f32, y: f32, w: f32, h: f32| Rect::from_min_max(at(x, y), at(x + w, y + h));
+    let radius = |r: f32| egui::CornerRadius::same((r * s).round() as u8);
+    let dot = |x: f32, y: f32| painter.circle_filled(at(x, y), s, color);
+    match kind {
+        K::Mouse => {
+            // rect x5 y2 w14 h20 rx7；滚轮 12,6 → 12,10
+            painter.rect_stroke(
+                rect(5.0, 2.0, 14.0, 20.0),
+                radius(7.0),
+                stroke,
+                egui::StrokeKind::Middle,
+            );
+            painter.line_segment([at(12.0, 6.0), at(12.0, 10.0)], stroke);
+        }
+        K::Keyboard => {
+            // rect x2 y4 w20 h16 rx2；按键点与空格键
+            painter.rect_stroke(
+                rect(2.0, 4.0, 20.0, 16.0),
+                radius(2.0),
+                stroke,
+                egui::StrokeKind::Middle,
+            );
+            for (x, y) in [
+                (6.0, 8.0),
+                (10.0, 8.0),
+                (14.0, 8.0),
+                (18.0, 8.0),
+                (8.0, 12.0),
+                (12.0, 12.0),
+                (16.0, 12.0),
+            ] {
+                dot(x, y);
+            }
+            painter.line_segment([at(7.0, 16.0), at(17.0, 16.0)], stroke);
+        }
+        K::Headphones => {
+            // 头梁：圆心 (12,12) 半径 9 的上半圆，两侧到 y=14；左右耳罩
+            let mut band: Vec<Pos2> = (0..=16)
+                .map(|i| {
+                    let a = (180.0 + 180.0 * i as f32 / 16.0_f32).to_radians();
+                    at(12.0 + 9.0 * a.cos(), 12.0 + 9.0 * a.sin())
+                })
+                .collect();
+            band.insert(0, at(3.0, 19.0));
+            band.push(at(21.0, 19.0));
+            painter.add(egui::Shape::line(band, stroke));
+            painter.rect_stroke(
+                rect(2.0, 14.0, 6.0, 7.0),
+                radius(2.0),
+                stroke,
+                egui::StrokeKind::Middle,
+            );
+            painter.rect_stroke(
+                rect(16.0, 14.0, 6.0, 7.0),
+                radius(2.0),
+                stroke,
+                egui::StrokeKind::Middle,
+            );
+        }
+        K::Gamepad => {
+            // 手柄轮廓（近似 lucide gamepad-2）+ 十字键 + 两个按键
+            let body = vec![
+                at(6.7, 5.0),
+                at(17.3, 5.0),
+                at(20.3, 6.6),
+                at(21.3, 8.6),
+                at(22.0, 16.0),
+                at(21.1, 18.1),
+                at(19.0, 19.0),
+                at(17.0, 18.0),
+                at(15.6, 16.6),
+                at(14.2, 16.0),
+                at(9.8, 16.0),
+                at(8.4, 16.6),
+                at(7.0, 18.0),
+                at(5.0, 19.0),
+                at(2.9, 18.1),
+                at(2.0, 16.0),
+                at(2.7, 8.6),
+                at(3.7, 6.6),
+            ];
+            painter.add(egui::Shape::closed_line(body, stroke));
+            painter.line_segment([at(6.0, 11.0), at(10.0, 11.0)], stroke);
+            painter.line_segment([at(8.0, 9.0), at(8.0, 13.0)], stroke);
+            dot(15.0, 12.0);
+            dot(18.0, 10.0);
+        }
+        K::Other => {
+            // battery：rect x2 y6 w16 h12 rx2；正极 22,11 → 22,13
+            painter.rect_stroke(
+                rect(2.0, 6.0, 16.0, 12.0),
+                radius(2.0),
+                stroke,
+                egui::StrokeKind::Middle,
+            );
+            painter.line_segment([at(22.0, 11.0), at(22.0, 13.0)], stroke);
+        }
+    }
+}
+
+/// 外设电量区（PaneDuo `.system-devices`）：分隔线、标题 + 刷新、电量环（悬停看名字与读数）。
+fn battery_ui(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    state: &PanelState,
+    service: &BrightnessService,
+    top: f32,
+) {
+    let full = ui.max_rect();
+    let painter = ui.painter().clone();
+    let (left, right) = (full.min.x + PAD_X, full.max.x - PAD_X);
+    let mut y = top + SECTION_GAP;
+    painter.line_segment(
+        [Pos2::new(left, y + 0.5), Pos2::new(right, y + 0.5)],
+        Stroke::new(1.0_f32, p.border),
+    );
+    y += 1.0 + 5.0;
+    // .system-device-title：12px 600；右侧 .icon-button 23×20，refresh-cw 12px
+    painter.text(
+        Pos2::new(left, y + BATTERY_TITLE / 2.0),
+        egui::Align2::LEFT_CENTER,
+        "设备电量",
+        FontId::new(12.0, egui::FontFamily::Proportional),
+        p.text,
+    );
+    let button = Rect::from_center_size(
+        Pos2::new(right - 11.5, y + BATTERY_TITLE / 2.0),
+        Vec2::new(23.0, 20.0),
+    );
+    let response = ui.interact(
+        button,
+        ui.id().with("battery-refresh"),
+        egui::Sense::click(),
+    );
+    let icon_color = if state.batteries_loading {
+        mix_alpha(p.text, 35.0)
+    } else {
+        p.text
+    };
+    if response.hovered() && !state.batteries_loading {
+        painter.rect_filled(button, 4.0, p.input);
+    }
+    paint_refresh(&painter, button.center(), 12.0, icon_color);
+    if response.clicked() && !state.batteries_loading {
+        service.refresh();
+    }
+    response.on_hover_text("刷新设备电量");
+    y += BATTERY_TITLE + 4.0;
+
+    if state.peripherals.is_empty() {
+        let text = if state.batteries_loading {
+            "正在读取设备电量…"
+        } else if state.batteries_read {
+            "暂无设备报告电量"
+        } else {
+            "设备电量暂不可用"
+        };
+        painter.text(
+            Pos2::new(left, y + SMALL_LINE / 2.0),
+            egui::Align2::LEFT_CENTER,
+            text,
+            FontId::proportional(11.0),
+            p.secondary,
+        );
+        return;
+    }
+    let per_row = rings_per_row();
+    for (index, device) in state.peripherals.iter().enumerate() {
+        let (row, col) = (index / per_row, index % per_row);
+        let rect = Rect::from_min_size(
+            Pos2::new(
+                left + col as f32 * (RING + RING_GAP),
+                y + row as f32 * (RING + RING_GAP),
+            ),
+            Vec2::splat(RING),
+        );
+        let level = device.percent;
+        // [data-stale=true] { opacity:.72 }
+        let fade = |c: Color32| if device.stale { mix_alpha(c, 72.0) } else { c };
+        let center = rect.center();
+        let ring_radius = RING / 2.0 - 1.5;
+        // conic-gradient：先画整圈底色（--sys-border），再按电量从 12 点钟方向顺时针画绿色
+        painter.circle_stroke(center, ring_radius, Stroke::new(3.0_f32, fade(p.border)));
+        if let Some(level) = level.filter(|l| *l > 0) {
+            let sweep = 360.0 * f32::from(level) / 100.0;
+            let steps = ((sweep / 6.0).ceil() as usize).max(2);
+            let points: Vec<Pos2> = (0..=steps)
+                .map(|i| {
+                    let a = (-90.0 + sweep * i as f32 / steps as f32).to_radians();
+                    center + Vec2::new(a.cos(), a.sin()) * ring_radius
+                })
+                .collect();
+            painter.add(egui::Shape::line(
+                points,
+                Stroke::new(3.0_f32, fade(ring_color(Some(level)))),
+            ));
+        }
+        // 图标 15px；[data-unknown=true] 用次要文字色
+        let icon_color = if level.is_none() { p.secondary } else { p.text };
+        paint_device_icon(
+            &painter,
+            center,
+            15.0,
+            fade(icon_color),
+            ms_platform::battery::kind_of(&device.name),
+        );
+        ui.interact(
+            rect,
+            ui.id().with(("battery", &device.id)),
+            egui::Sense::hover(),
+        )
+        .on_hover_text(battery_title(device));
+    }
 }
 
 /// 拖动：单块显示器，或「全部显示器」时逐块发。
@@ -664,16 +961,70 @@ mod tests {
     #[test]
     fn 面板高度按行数与原因行计算() {
         let empty = PanelState::default();
-        assert_eq!(panel_height(&empty), 47.0 + 36.0 + 14.0);
+        let battery = battery_height(&empty);
+        assert_eq!(panel_height(&empty), 47.0 + 36.0 + battery + 14.0);
         let state = PanelState {
             displays: vec![display("a", false), display("b", false), display("c", true)],
-            loading: false,
+            ..PanelState::default()
         };
         // 4 行（含全部显示器）、3 个行间距、1 行原因、区间距、档位、底边距。
         assert_eq!(
             panel_height(&state),
-            47.0 + 4.0 * 36.0 + 3.0 * 6.0 + 16.0 + 8.0 + 29.0 + 14.0
+            47.0 + 4.0 * 36.0 + 3.0 * 6.0 + 16.0 + 8.0 + 29.0 + battery + 14.0
         );
+    }
+
+    fn peripheral(name: &str, percent: Option<u8>) -> ms_platform::battery::Peripheral {
+        ms_platform::battery::Peripheral {
+            id: name.into(),
+            name: name.into(),
+            percent,
+            estimated: false,
+            wired: false,
+            stale: false,
+        }
+    }
+
+    #[test]
+    fn 电量区高度_每行7个环_空时一行提示() {
+        // 区间距 8 + 分隔线 1 + 上边距 5 + 标题行 20 + 4，再加内容。
+        let head = 8.0 + 1.0 + 5.0 + 20.0 + 4.0;
+        let mut state = PanelState::default();
+        assert_eq!(battery_height(&state), head + 16.0, "没有设备时一行提示");
+        state.peripherals = (0..7)
+            .map(|i| peripheral(&i.to_string(), Some(50)))
+            .collect();
+        assert_eq!(battery_height(&state), head + 32.0);
+        state.peripherals.push(peripheral("8", Some(50)));
+        assert_eq!(battery_height(&state), head + 32.0 * 2.0 + 7.0);
+        // 总高度 = 亮度区 + 电量区 + 底边距
+        assert_eq!(
+            panel_height(&state),
+            47.0 + 36.0 + battery_height(&state) + 14.0
+        );
+    }
+
+    #[test]
+    fn 电量提示文字同paneduo() {
+        let mut p = peripheral("MX Master 3S", Some(82));
+        assert_eq!(battery_title(&p), "MX Master 3S\n82%");
+        p.estimated = true;
+        assert_eq!(battery_title(&p), "MX Master 3S\n约 82%");
+        p.stale = true;
+        assert_eq!(battery_title(&p), "MX Master 3S\n上次读数 · 约 82%");
+        let mut wired = peripheral("G316", None);
+        wired.wired = true;
+        assert_eq!(battery_title(&wired), "G316\nUSB 有线供电");
+        assert_eq!(
+            battery_title(&peripheral("耳机", None)),
+            "耳机\n设备未报告电量"
+        );
+    }
+
+    #[test]
+    fn 电量低于等于20为橙色() {
+        assert_eq!(ring_color(Some(20)), Color32::from_rgb(0xe6, 0x6c, 0x49));
+        assert_eq!(ring_color(Some(21)), Color32::from_rgb(0x29, 0xa7, 0x66));
     }
 
     #[test]

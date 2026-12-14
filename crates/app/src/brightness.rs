@@ -99,12 +99,45 @@ pub fn preview_backend() -> Box<dyn ms_platform::brightness::Brightness> {
     Box::new(Preview)
 }
 
+/// 预览用外设电量（不碰硬件）：覆盖正常、低电量、电压估算、有线、上次读数几种情况。
+pub fn preview_batteries() -> Box<dyn ms_platform::battery::Batteries> {
+    struct Preview;
+    impl ms_platform::battery::Batteries for Preview {
+        fn read(&mut self) -> Vec<ms_platform::battery::Peripheral> {
+            let p = |name: &str, percent: Option<u8>, estimated, wired, stale| {
+                ms_platform::battery::Peripheral {
+                    id: name.into(),
+                    name: name.into(),
+                    percent,
+                    estimated,
+                    wired,
+                    stale,
+                }
+            };
+            vec![
+                p("AirPods Pro", Some(64), false, false, false),
+                p("G316", None, false, true, false),
+                p("MX Keys Keyboard", Some(15), false, false, false),
+                p("MX Master 3S Mouse", Some(82), true, false, false),
+                p("Xbox Wireless Controller", Some(40), false, false, true),
+            ]
+        }
+    }
+    Box::new(Preview)
+}
+
 /// 面板看到的亮度状态。
 #[derive(Debug, Clone, Default)]
 pub struct PanelState {
     pub displays: Vec<ms_platform::brightness::DisplayBrightness>,
     /// 正在读取（打开面板后的第一次枚举）。
     pub loading: bool,
+    /// 外设电量（F-1068 二期）；刷新期间保留上次读数。
+    pub peripherals: Vec<ms_platform::battery::Peripheral>,
+    /// 正在读取外设电量。
+    pub batteries_loading: bool,
+    /// 已至少读过一次外设电量。
+    pub batteries_read: bool,
 }
 
 enum Command {
@@ -116,30 +149,51 @@ enum Command {
 /// 后台亮度服务：独占平台亮度接口，界面只发命令、读快照，不等硬件。
 pub struct BrightnessService {
     tx: std::sync::mpsc::Sender<Command>,
+    /// 外设电量线程（读取慢，与亮度分开，不挡拖动）。
+    battery_tx: std::sync::mpsc::Sender<()>,
     state: std::sync::Arc<std::sync::Mutex<PanelState>>,
 }
 
 impl BrightnessService {
-    /// 启动后台线程。`make` 在线程内创建平台接口（None = 平台不支持）；`changed` 在状态变化后调用（请求重画）。
+    /// 启动后台线程。`make` / `make_batteries` 在各自线程内创建平台接口（None = 平台不支持）；
+    /// `changed` 在状态变化后调用（请求重画）。
     pub fn spawn(
         make: impl FnOnce() -> Option<Box<dyn ms_platform::brightness::Brightness>> + Send + 'static,
-        changed: impl Fn() + Send + 'static,
+        make_batteries: impl FnOnce() -> Option<Box<dyn ms_platform::battery::Batteries>>
+        + Send
+        + 'static,
+        changed: impl Fn() + Send + Sync + 'static,
     ) -> Self {
         let (tx, rx) = std::sync::mpsc::channel::<Command>();
+        let (battery_tx, battery_rx) = std::sync::mpsc::channel::<()>();
         let state = std::sync::Arc::new(std::sync::Mutex::new(PanelState::default()));
+        let changed = std::sync::Arc::new(changed);
         let shared = std::sync::Arc::clone(&state);
+        let notify = std::sync::Arc::clone(&changed);
         std::thread::Builder::new()
             .name("ms-brightness".into())
-            .spawn(move || worker(make(), &rx, &shared, &changed))
+            .spawn(move || worker(make(), &rx, &shared, &*notify))
             .ok();
-        Self { tx, state }
+        let shared = std::sync::Arc::clone(&state);
+        std::thread::Builder::new()
+            .name("ms-battery".into())
+            .spawn(move || battery_worker(make_batteries(), &battery_rx, &shared, &*changed))
+            .ok();
+        Self {
+            tx,
+            battery_tx,
+            state,
+        }
     }
 
+    /// 重新读亮度与外设电量。
     pub fn refresh(&self) {
         if let Ok(mut state) = self.state.lock() {
             state.loading = true;
+            state.batteries_loading = true;
         }
         let _ = self.tx.send(Command::Refresh);
+        let _ = self.battery_tx.send(());
     }
 
     /// 拖动中：节流写入。
@@ -160,6 +214,35 @@ impl BrightnessService {
 
     pub fn snapshot(&self) -> PanelState {
         self.state.lock().map(|s| s.clone()).unwrap_or_default()
+    }
+}
+
+/// 外设电量线程：每次刷新读一遍（连续多次刷新只读一次）。
+fn battery_worker(
+    mut device: Option<Box<dyn ms_platform::battery::Batteries>>,
+    rx: &std::sync::mpsc::Receiver<()>,
+    state: &std::sync::Mutex<PanelState>,
+    changed: &dyn Fn(),
+) {
+    if device.is_none() {
+        tracing::info!(target: "mouseshare::ui", "电量：本平台未提供外设电量接口");
+    }
+    while rx.recv().is_ok() {
+        while rx.try_recv().is_ok() {}
+        let started = Instant::now();
+        let peripherals = device.as_mut().map(|d| d.read()).unwrap_or_default();
+        tracing::info!(
+            target: "mouseshare::ui",
+            count = peripherals.len(),
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "电量：已刷新"
+        );
+        if let Ok(mut s) = state.lock() {
+            s.peripherals = peripherals;
+            s.batteries_loading = false;
+            s.batteries_read = true;
+        }
+        changed();
     }
 }
 
@@ -318,7 +401,7 @@ mod tests {
     fn 服务刷新得到列表_拖动节流_松手必写最终值() {
         let fake = Fake::default();
         let writes = fake.writes.clone();
-        let service = BrightnessService::spawn(move || Some(Box::new(fake)), || {});
+        let service = BrightnessService::spawn(move || Some(Box::new(fake)), || None, || {});
         service.refresh();
         wait(|| service.snapshot().displays.len() == 1);
         assert_eq!(service.snapshot().displays[0].percent, Some(70));
@@ -336,12 +419,47 @@ mod tests {
         );
     }
 
+    struct FakeBatteries(Arc<Mutex<u32>>);
+
+    impl ms_platform::battery::Batteries for FakeBatteries {
+        fn read(&mut self) -> Vec<ms_platform::battery::Peripheral> {
+            *self.0.lock().unwrap() += 1;
+            vec![ms_platform::battery::Peripheral {
+                id: "m".into(),
+                name: "MX Master 3S".into(),
+                percent: Some(82),
+                estimated: false,
+                wired: false,
+                stale: false,
+            }]
+        }
+    }
+
+    #[test]
+    fn 刷新同时读外设电量_不阻塞亮度() {
+        let reads = Arc::new(Mutex::new(0));
+        let counter = reads.clone();
+        let service = BrightnessService::spawn(
+            || Some(Box::new(Fake::default())),
+            move || Some(Box::new(FakeBatteries(counter))),
+            || {},
+        );
+        service.refresh();
+        wait(|| !service.snapshot().peripherals.is_empty());
+        let state = service.snapshot();
+        assert_eq!(state.peripherals[0].name, "MX Master 3S");
+        assert!(!state.batteries_loading);
+        service.refresh();
+        wait(|| *reads.lock().unwrap() == 2);
+    }
+
     #[test]
     fn 平台不支持时列表为空且不崩() {
-        let service = BrightnessService::spawn(|| None, || {});
+        let service = BrightnessService::spawn(|| None, || None, || {});
         service.refresh();
-        wait(|| !service.snapshot().loading);
+        wait(|| !service.snapshot().loading && !service.snapshot().batteries_loading);
         assert!(service.snapshot().displays.is_empty());
+        assert!(service.snapshot().peripherals.is_empty());
     }
 
     #[test]
