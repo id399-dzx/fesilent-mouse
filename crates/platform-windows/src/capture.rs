@@ -535,7 +535,19 @@ impl InputCapture for WinCapture {
         if grab {
             // 进入 grab：要求钩子下一帧重建位移基准，避免从本地旧位置跳变
             self.grab_reset.store(true, Ordering::Release);
-            // 记录此刻按键会发往哪个程序（F-1063：管理员权限的前台窗口会让钩子收不到按键）。
+            // F-1063：本程序窗口在前台时钩子收不到按键，先把前台交还给他人窗口或桌面。
+            match crate::foreground::yield_foreground_if_own() {
+                crate::foreground::Handoff::NotOwn => {}
+                crate::foreground::Handoff::Done(to) => tracing::info!(
+                    target: "mouseshare::win", %to,
+                    "前台是本程序窗口，已把前台交给其他窗口（避免键盘收不到，F-1063）"
+                ),
+                crate::foreground::Handoff::Failed(reason) => tracing::warn!(
+                    target: "mouseshare::win", %reason,
+                    "前台是本程序窗口，交还前台失败：键盘可能无法转发（F-1063）"
+                ),
+            }
+            // 记录此刻按键会发往哪个程序（F-1063 诊断）。
             let (foreground, elevated) = foreground_summary();
             tracing::info!(target: "mouseshare::win", %foreground, foreground_admin = %elevated, "开始转发键鼠，当前前台窗口");
         }

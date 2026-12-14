@@ -31,6 +31,9 @@ pub mod foreground;
 #[cfg(any(target_os = "windows", test))]
 mod hook_watch;
 
+#[cfg(any(target_os = "windows", test))]
+mod focus_handoff;
+
 #[cfg(target_os = "windows")]
 pub mod inject;
 

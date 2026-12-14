@@ -293,3 +293,4 @@
 | 2026-12-12 | F-1066 CI 修正 | CI run 48916553822 的 Windows clippy 失败：ui.rs 中 Windows 专用代码 tick % 10 == 0 触发 manual_is_multiple_of（本机无 Windows 交叉工具链，app 层 Windows 代码只能在 CI 编译）；改为 is_multiple_of | 完成 | 本次提交 |
 | 2026-12-12 | Windows 包（F-1063/F-1065/F-1066） | CI run 48917286614（8bcb20a）四个作业成功；fetch-ci-windows.sh 取到 dist/windows-F-1066，SHA256 两个文件 OK，exe 内含自启检查、托盘配色与键盘诊断日志字符串；待用户安装 | 完成 | 8bcb20a |
 | 2026-12-12 | F-1063 触发条件 | 用户发现：点过 Windows 上本软件窗口后移到 Mac 键盘失效，点其他窗口回来即可用；与 T-613 同源。代码中无其他键盘钩子或全局热键。待 F-1066 包的诊断计数确认机制 | 完成 | 本次提交 |
+| 2026-12-13 | F-1063 修复 | 用户让按优先级推进；开始转发时若前台为本程序窗口则交还前台给他人窗口或桌面，focus_handoff 判定单测；verify.sh 全绿（395 测试）；待 CI 出包与真机验证 | 完成 | 本次提交 |

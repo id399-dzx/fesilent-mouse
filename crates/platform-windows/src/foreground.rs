@@ -1,14 +1,23 @@
 //! 前台窗口与进程权限诊断（F-1063）：钩子收不到按键时记录「按键正发往哪个程序、
 //! 它是不是管理员权限」，用来区分 UIPI 隔离与其他原因。只读查询，失败时如实标注。
 
+use windows::Win32::Foundation::HWND;
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
+use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::System::Threading::{
     GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
-use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GW_HWNDNEXT, GWL_EXSTYLE, GetForegroundWindow, GetShellWindow, GetWindow, GetWindowLongPtrW,
+    GetWindowTextLengthW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, SetForegroundWindow,
+    WS_EX_TOOLWINDOW,
+};
 use windows::core::PWSTR;
+
+use crate::focus_handoff::{WindowTraits, is_handoff_candidate};
 
 /// 前台窗口所属进程的诊断信息。
 #[derive(Debug)]
@@ -101,4 +110,93 @@ fn token_elevated(process: HANDLE) -> Option<bool> {
         let _ = CloseHandle(token);
     }
     result.ok().map(|()| elevation.TokenIsElevated != 0)
+}
+
+fn window_pid(hwnd: HWND) -> u32 {
+    let mut pid = 0u32;
+    // SAFETY: 只读查询；无效窗口返回 0 且不写 pid。
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    pid
+}
+
+fn window_traits(hwnd: HWND, own_pid: u32) -> WindowTraits {
+    let mut cloaked = 0u32;
+    // SAFETY: 只读查询窗口属性；DWMWA_CLOAKED 输出为 4 字节，缓冲区大小如实传入。
+    unsafe {
+        let cloaked_ok = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            (&raw mut cloaked).cast(),
+            std::mem::size_of::<u32>() as u32,
+        )
+        .is_ok();
+        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        WindowTraits {
+            visible: IsWindowVisible(hwnd).as_bool(),
+            minimized: IsIconic(hwnd).as_bool(),
+            own_process: window_pid(hwnd) == own_pid,
+            tool_window: ex_style & WS_EX_TOOLWINDOW.0 != 0,
+            cloaked: cloaked_ok && cloaked != 0,
+            has_title: GetWindowTextLengthW(hwnd) > 0,
+        }
+    }
+}
+
+/// 前台交还的结果（写日志用）。
+#[derive(Debug)]
+pub enum Handoff {
+    /// 前台不是本程序窗口，无需处理。
+    NotOwn,
+    /// 已交给他人窗口或桌面（附接手程序名）。
+    Done(String),
+    /// 交还失败（附原因）。
+    Failed(String),
+}
+
+/// 前台若是本程序窗口，交给 Z 序中下一个可见的他人窗口，没有就交给桌面（F-1063）。
+/// 本程序此刻是前台进程，系统允许它设置前台窗口。
+pub fn yield_foreground_if_own() -> Handoff {
+    // SAFETY: 只读查询当前进程 ID 与前台窗口。
+    let (own_pid, foreground) = unsafe { (GetCurrentProcessId(), GetForegroundWindow()) };
+    if foreground.is_invalid() || window_pid(foreground) != own_pid {
+        return Handoff::NotOwn;
+    }
+    let mut target = HWND::default();
+    // SAFETY: 沿 Z 序只读遍历顶层窗口；GetWindow 到末尾返回错误即停止。最多看 256 个防异常循环。
+    unsafe {
+        let mut next = GetWindow(foreground, GW_HWNDNEXT);
+        for _ in 0..256 {
+            let Ok(hwnd) = next else { break };
+            if hwnd.is_invalid() {
+                break;
+            }
+            if is_handoff_candidate(window_traits(hwnd, own_pid)) {
+                target = hwnd;
+                break;
+            }
+            next = GetWindow(hwnd, GW_HWNDNEXT);
+        }
+        if target.is_invalid() {
+            target = GetShellWindow();
+        }
+        if target.is_invalid() {
+            return Handoff::Failed("找不到可接手的窗口（连桌面也没有）".into());
+        }
+        let _ = SetForegroundWindow(target);
+        if GetForegroundWindow() == target {
+            let pid = window_pid(target);
+            let exe = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+                .map(|process| {
+                    let name = image_name(process);
+                    let _ = CloseHandle(process);
+                    name
+                })
+                .unwrap_or_else(|_| "?".into());
+            Handoff::Done(format!("{exe} (pid {pid})"))
+        } else {
+            Handoff::Failed("系统未接受前台切换".into())
+        }
+    }
 }
