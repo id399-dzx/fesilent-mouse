@@ -70,6 +70,12 @@ pub struct ConnStatus {
     drag_badge_listener: Mutex<Option<DragBadgeListener>>,
     /// 快捷键呼出/收起顶部状态胶囊的回调。
     capsule_listener: Mutex<Option<CapsuleListener>>,
+    /// 边缘推挤蓄力回调（Phase 3：本机贴边推挤时实时汇报落点与 0..1 蓄力比）。
+    tension_listener: Mutex<Option<TensionListener>>,
+    /// 全屏/按应用自动锁定时记录原因文案（None = 非自动锁定）。
+    auto_lock_reason: Mutex<Option<String>>,
+    /// 文件中转架直传队列：界面 → 守护进程（经既有 QUIC 文件流发送）。
+    shelf_send_outbox: Mutex<Vec<std::path::PathBuf>>,
     /// 当前会话对端的操作系统（ms_proto::OS_*；未知/旧版对端为 None）。
     peer_os: Mutex<Option<u8>>,
     /// 名称同步：界面 → 守护（待发给对端）。
@@ -98,6 +104,9 @@ pub type DragBadgeListener = Box<dyn Fn(DragBadgeState) + Send + Sync>;
 
 /// 快捷胶囊切换回调（守护线程 → UI 事件循环）。
 pub type CapsuleListener = Box<dyn Fn() + Send + Sync>;
+
+/// 边缘推挤蓄力回调（守护线程 → UI 事件循环）：`(x, y, tension)`，`tension == 0.0` 表示松手收起。
+pub type TensionListener = Box<dyn Fn(f64, f64, f32) + Send + Sync>;
 
 /// 本机与对端屏幕尺寸。
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -131,6 +140,9 @@ impl ConnStatus {
             crossing_listener: Mutex::new(None),
             drag_badge_listener: Mutex::new(None),
             capsule_listener: Mutex::new(None),
+            tension_listener: Mutex::new(None),
+            auto_lock_reason: Mutex::new(None),
+            shelf_send_outbox: Mutex::new(Vec::new()),
             peer_os: Mutex::new(None),
             name_outbox: Mutex::new(Vec::new()),
             peer_reported_name: Mutex::new(None),
@@ -357,6 +369,57 @@ impl ConnStatus {
         {
             listener();
         }
+    }
+
+    pub fn set_tension_listener(&self, listener: Option<TensionListener>) {
+        *self
+            .tension_listener
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = listener;
+    }
+
+    pub fn notify_edge_tension(&self, x: f64, y: f64, tension: f32) {
+        if let Some(listener) = self
+            .tension_listener
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            listener(x, y, tension);
+        }
+    }
+
+    pub fn set_auto_lock_reason(&self, reason: Option<String>) {
+        *self
+            .auto_lock_reason
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = reason;
+    }
+
+    pub fn auto_lock_reason(&self) -> Option<String> {
+        self.auto_lock_reason
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn queue_shelf_send(&self, paths: Vec<std::path::PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        self.shelf_send_outbox
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extend(paths);
+    }
+
+    pub fn take_shelf_send(&self) -> Vec<std::path::PathBuf> {
+        std::mem::take(
+            &mut *self
+                .shelf_send_outbox
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        )
     }
 
     pub fn set_peer_os(&self, os: Option<u8>) {

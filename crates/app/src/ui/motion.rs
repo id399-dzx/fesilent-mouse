@@ -56,6 +56,7 @@ pub(in crate::ui) struct MotionState {
     pub(super) preset_pill: SlidingPill,
     /// Phase 2：顶部状态胶囊形态、剪贴板点击行为、保留周期与筛选胶囊。
     pub(super) capsule_mode_pill: SlidingPill,
+    pub(super) theme_mode_pill: SlidingPill,
     pub(super) clip_click_pill: SlidingPill,
     pub(super) clip_retention_pill: SlidingPill,
     pub(super) clip_filter_pill: SlidingPill,
@@ -85,6 +86,7 @@ impl MotionState {
             discovery_pill: SlidingPill::new(),
             preset_pill: SlidingPill::new(),
             capsule_mode_pill: SlidingPill::new(),
+            theme_mode_pill: SlidingPill::new(),
             clip_click_pill: SlidingPill::new(),
             clip_retention_pill: SlidingPill::new(),
             clip_filter_pill: SlidingPill::new(),

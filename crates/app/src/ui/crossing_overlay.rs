@@ -163,6 +163,7 @@ uniform float uEdgeD;
 uniform float uTime;
 uniform float uS;
 uniform float uReduced;
+uniform float uTension;
 out vec4 outColor;
 
 float gauss(float x, float w) { return exp(-(x * x) / (w * w)); }
@@ -185,7 +186,26 @@ void main() {
     vec3 rgb = vec3(0.0);
     float a = 0.0;
 
-    if (uReduced > 0.5) {
+    if (uTension > 0.001) {
+        // Phase 3：边缘推挤蓄力液态光弧（随推挤比例 0..1 向屏内优雅拱起并点亮镜面折射边）。
+        float tq = clamp(uTension, 0.0, 1.0);
+        float anchorDepth = max(dot(uAnchor, n) - uEdgeD, 0.0);
+        vec2 edgeP = uAnchor - n * anchorDepth;
+        float along = dot(p - edgeP, tg);
+        float span = (36.0 + 58.0 * tq) * uS;
+        float bulge = (4.0 + 24.0 * tq * tq) * uS * gauss(along, span);
+        float d = depth - bulge;
+        float inside = (1.0 - smoothstep(-1.5 * uS, 1.5 * uS, d)) * step(-0.5 * uS, depth);
+        float rim = gauss(d, 2.0 * uS) * gauss(along, span * 1.12);
+        float outerShadow = gauss(d - 2.6 * uS, 3.2 * uS)
+            * gauss(along, span * 1.05) * 0.24 * tq;
+        vec3 arcTint = mix(tintA, tintB, clamp(tq * 0.85, 0.0, 1.0));
+        vec3 specCol = mix(arcTint, vec3(1.0), 0.55 + 0.35 * tq);
+        float bodyA = inside * (0.18 + 0.24 * tq) * gauss(along, span * 1.2);
+        float rimA = rim * (0.42 + 0.56 * tq);
+        rgb = arcTint * bodyA + specCol * rimA;
+        a = bodyA + rimA + outerShadow;
+    } else if (uReduced > 0.5) {
         // 减弱动态效果：只在光标处淡入淡出一个光圈。
         float th = smoothstep(0.0, 0.15, t) * (1.0 - smoothstep(0.45, 0.7, t));
         float hd = length(p - uCursor) - 22.0 * uS;
@@ -281,6 +301,7 @@ struct Pipeline {
     u_time: Option<glow::UniformLocation>,
     u_s: Option<glow::UniformLocation>,
     u_reduced: Option<glow::UniformLocation>,
+    u_tension: Option<glow::UniformLocation>,
 }
 
 fn compile(gl: &glow::Context, kind: u32, source: &str) -> Result<glow::Shader, String> {
@@ -316,6 +337,7 @@ fn build_pipeline(gl: &glow::Context) -> Result<Pipeline, String> {
         u_time: u("uTime"),
         u_s: u("uS"),
         u_reduced: u("uReduced"),
+        u_tension: u("uTension"),
     })
 }
 
@@ -427,6 +449,9 @@ pub(super) struct CrossingOverlay {
     /// 落点（平台坐标）。
     anchor: (f64, f64),
     reduced_motion: bool,
+    /// Phase 3 边缘推挤蓄力目标值与平滑当前值（0.0 = 无蓄力）。
+    tension_target: f32,
+    tension_cur: f32,
     /// 下一帧到期时间；None 表示没有动画在播放。
     next_frame_at: Option<Instant>,
     /// 已请求重绘、尚未收到 RedrawRequested：期间不再请求，也不让事件循环空转。
@@ -466,6 +491,8 @@ impl CrossingOverlay {
             placement: None,
             anchor: (0.0, 0.0),
             reduced_motion: false,
+            tension_target: 0.0,
+            tension_cur: 0.0,
             next_frame_at: None,
             redraw_pending: false,
             requested_size: None,
@@ -534,10 +561,82 @@ impl CrossingOverlay {
         self.placement = Some(placement);
         self.anchor = (x, y);
         self.reduced_motion = reduced_motion;
+        self.tension_target = 0.0;
+        self.tension_cur = 0.0;
         self.started = Some(now);
         self.stats = FrameStats::default();
         self.next_frame_at = Some(now);
         show_native(&self.window);
+    }
+
+    /// 更新边缘推挤蓄力光弧（Phase 3）；`tension <= 0.01` 时弹性回缩隐藏。
+    pub(super) fn set_tension(&mut self, x: f64, y: f64, tension: f32, reduced_motion: bool) {
+        if self.started.is_some() {
+            // 突破动画播放中时不打断，蓄力自然交棒给突破动画。
+            return;
+        }
+        let target = tension.clamp(0.0, 1.0);
+        self.reduced_motion = reduced_motion;
+        if target <= 0.01 {
+            self.tension_target = 0.0;
+            if self.tension_cur > 0.01 {
+                self.next_frame_at = Some(Instant::now());
+            }
+            return;
+        }
+        let monitors: Vec<(Area, f64)> = self
+            .window
+            .available_monitors()
+            .map(|m| {
+                let sf = m.scale_factor();
+                let pos = m.position();
+                let size = m.size();
+                let unit = if PHYSICAL_COORDS { 1.0 } else { sf };
+                (
+                    Area {
+                        x: f64::from(pos.x) / unit,
+                        y: f64::from(pos.y) / unit,
+                        w: f64::from(size.width) / unit,
+                        h: f64::from(size.height) / unit,
+                    },
+                    sf,
+                )
+            })
+            .collect();
+        let Some(placement) = place_overlay(x, y, &monitors, ALONG, DEPTH, PHYSICAL_COORDS) else {
+            return;
+        };
+        let rect = placement.window;
+        let resize = self.requested_size != Some((rect.w, rect.h));
+        let need_move = self.placement.map(|p| p.window) != Some(rect);
+        if need_move {
+            if PHYSICAL_COORDS {
+                self.window
+                    .set_outer_position(winit::dpi::PhysicalPosition::new(rect.x, rect.y));
+                if resize {
+                    let _ = self
+                        .window
+                        .request_inner_size(winit::dpi::PhysicalSize::new(rect.w, rect.h));
+                }
+            } else {
+                self.window
+                    .set_outer_position(winit::dpi::LogicalPosition::new(rect.x, rect.y));
+                if resize {
+                    let _ = self
+                        .window
+                        .request_inner_size(winit::dpi::LogicalSize::new(rect.w, rect.h));
+                }
+            }
+            self.requested_size = Some((rect.w, rect.h));
+        }
+        let was_idle = self.tension_cur <= 0.01 && self.tension_target <= 0.01;
+        self.placement = Some(placement);
+        self.anchor = (x, y);
+        self.tension_target = target;
+        self.next_frame_at = Some(Instant::now());
+        if was_idle {
+            show_native(&self.window);
+        }
     }
 
     /// 下一帧已到期且尚未请求重绘。
@@ -591,27 +690,50 @@ impl CrossingOverlay {
     /// 已是当前上下文。返回后当前 GL 上下文是浮层的。
     pub(super) fn draw(&mut self, make_current: bool) {
         self.redraw_pending = false;
-        let (Some(started), Some(placement)) = (self.started, self.placement) else {
+        let tension_mode = self.started.is_none();
+        let Some(placement) = self.placement else {
             self.next_frame_at = None;
             return;
         };
         let frame_start = Instant::now();
-        // 演示/截图用：FESILENT_DEMO_FREEZE=秒 把动画定格在该时刻（发布环境无此变量）。
-        let t = self
-            .demo_freeze
-            .unwrap_or_else(|| started.elapsed().as_secs_f32());
-        let duration = if self.reduced_motion {
-            REDUCED_DURATION
+        let (t, u_tension) = if tension_mode {
+            // 蓄力光弧平滑追帧与松手弹性回缩
+            let speed = if self.tension_target > self.tension_cur {
+                0.42
+            } else {
+                0.28
+            };
+            self.tension_cur += (self.tension_target - self.tension_cur) * speed;
+            if self.tension_target <= 0.01 && self.tension_cur <= 0.015 {
+                self.tension_cur = 0.0;
+                self.next_frame_at = None;
+                hide_native(&self.window);
+                return;
+            }
+            (0.0_f32, self.tension_cur)
         } else {
-            DURATION
+            let Some(started) = self.started else {
+                self.next_frame_at = None;
+                return;
+            };
+            // 演示/截图用：FESILENT_DEMO_FREEZE=秒 把动画定格在该时刻（发布环境无此变量）。
+            let t = self
+                .demo_freeze
+                .unwrap_or_else(|| started.elapsed().as_secs_f32());
+            let duration = if self.reduced_motion {
+                REDUCED_DURATION
+            } else {
+                DURATION
+            };
+            if t >= duration {
+                self.log_stats("finished");
+                self.started = None;
+                self.next_frame_at = None;
+                hide_native(&self.window);
+                return;
+            }
+            (t, 0.0_f32)
         };
-        if t >= duration {
-            self.log_stats("finished");
-            self.started = None;
-            self.next_frame_at = None;
-            hide_native(&self.window);
-            return;
-        }
         if make_current && self.gl_context.make_current(&self.gl_surface).is_err() {
             self.next_frame_at = Some(frame_start + FRAME_INTERVAL);
             return;
@@ -668,6 +790,7 @@ impl CrossingOverlay {
                 pipe.u_reduced.as_ref(),
                 if self.reduced_motion { 1.0 } else { 0.0 },
             );
+            gl.uniform_1_f32(pipe.u_tension.as_ref(), u_tension);
             gl.bind_vertex_array(Some(pipe.vao));
             gl.draw_arrays(glow::TRIANGLES, 0, 6);
             gl.bind_vertex_array(None);
@@ -675,11 +798,20 @@ impl CrossingOverlay {
         }
         let _ = self.gl_surface.swap_buffers(&self.gl_context);
         let draw_ms = frame_start.elapsed().as_secs_f64() * 1000.0;
-        self.stats.frames += 1;
-        self.stats.draw_total_ms += draw_ms;
-        self.stats.draw_max_ms = self.stats.draw_max_ms.max(draw_ms);
-        // 下一帧按本帧开始时间排期，由事件循环在 about_to_wait 里到点请求重绘。
-        self.next_frame_at = Some(frame_start + FRAME_INTERVAL);
+        if !tension_mode {
+            self.stats.frames += 1;
+            self.stats.draw_total_ms += draw_ms;
+            self.stats.draw_max_ms = self.stats.draw_max_ms.max(draw_ms);
+        }
+        // 下一帧按本帧开始时间排期；蓄力静止时停止空转，松手或移动时自动继续动画。
+        if tension_mode
+            && (self.tension_target - self.tension_cur).abs() < 0.008
+            && self.tension_target > 0.01
+        {
+            self.next_frame_at = None;
+        } else {
+            self.next_frame_at = Some(frame_start + FRAME_INTERVAL);
+        }
     }
 }
 

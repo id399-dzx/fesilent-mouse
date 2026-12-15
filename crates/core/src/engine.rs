@@ -221,6 +221,21 @@ impl Engine {
         self.local_locked
     }
 
+    /// 边缘推挤蓄力进度（Phase 3）：本机贴边继续朝对端方向推挤时返回
+    /// `Some((对端方位, 光标绝对坐标, 0.0..=1.0 蓄力比))`，未蓄力返回 `None`。
+    pub fn edge_tension(&self) -> Option<(proto::Edge, Point, f32)> {
+        if self.state() != ControlState::Local
+            || !self.can_initiate
+            || self.local_locked
+            || self.edge_push_dist <= 0.0
+            || self.edge_push_accum <= 2.0
+        {
+            return None;
+        }
+        let ratio = (self.edge_push_accum / self.edge_push_dist).clamp(0.0, 1.0) as f32;
+        Some((self.layout.peer_position, self.local_pos, ratio))
+    }
+
     /// 临时锁定立即退出控制关系，同时通知对端释放。解锁后需重新推挤。
     pub fn set_local_lock(&mut self, locked: bool) -> EngineOut {
         self.local_locked = locked;
@@ -1519,5 +1534,49 @@ mod tests {
             -3.0,
             "倍率决定量、反转只决定符号"
         );
+    }
+
+    #[test]
+    fn 边缘推挤蓄力光弧进度随推挤增长并在锁定时清零() {
+        let rect = Rect {
+            x: 0.0,
+            y: 0.0,
+            w: 1920.0,
+            h: 1080.0,
+        };
+        let mut a = Engine::new(
+            rect,
+            rect,
+            Layout {
+                peer_position: proto::Edge::Right,
+            },
+            EdgeConfig::default(),
+        );
+        a.set_edge_push(40.0);
+        assert!(a.edge_tension().is_none(), "未贴边时无蓄力");
+        // 移至右边缘并继续推挤 20px（50% 蓄力）
+        let _ = a.feed_local(InputEvent::MouseMove {
+            ax: 1919.0,
+            ay: 500.0,
+            dx: 10.0,
+            dy: 0.0,
+        });
+        let _ = a.feed_local(InputEvent::MouseMove {
+            ax: 1919.0,
+            ay: 500.0,
+            dx: 20.0,
+            dy: 0.0,
+        });
+        let Some((edge, _pos, ratio)) = a.edge_tension() else {
+            panic!("贴边继续推挤应有蓄力");
+        };
+        assert_eq!(edge, proto::Edge::Right);
+        assert!(
+            (0.45..=0.80).contains(&ratio),
+            "蓄力比应在合理区间，实际 {ratio}"
+        );
+        // 锁定后蓄力立即清零
+        let _ = a.set_local_lock(true);
+        assert!(a.edge_tension().is_none(), "锁定后应清除蓄力");
     }
 }

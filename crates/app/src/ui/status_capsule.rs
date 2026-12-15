@@ -72,11 +72,69 @@ const FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
 /// 静止态低频刷新间隔（同步 RTT 与传输状态）。
 const IDLE_REFRESH: Duration = Duration::from_millis(900);
 
-// ───────────────────────── 液态玻璃通透色板（高透明下的高对比墨色 + 宝石点缀） ─────────────────────────
-const TEXT_PRIMARY: Color32 = Color32::from_rgb(14, 17, 26);
-const TEXT_SECONDARY: Color32 = Color32::from_rgb(58, 66, 86);
-const TEXT_MUTED: Color32 = Color32::from_rgb(96, 104, 126);
-const ACCENT_BLUE: Color32 = Color32::from_rgb(79, 70, 229);
+// ───────────────────────── 液态玻璃通透色板（支持浅色/深色液态玻璃动态切换） ─────────────────────────
+static CAPSULE_DARK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn c_dark() -> bool {
+    CAPSULE_DARK.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn c_primary() -> Color32 {
+    if c_dark() {
+        Color32::from_rgb(242, 245, 252)
+    } else {
+        Color32::from_rgb(14, 17, 26)
+    }
+}
+
+fn c_secondary() -> Color32 {
+    if c_dark() {
+        Color32::from_rgb(198, 206, 226)
+    } else {
+        Color32::from_rgb(58, 66, 86)
+    }
+}
+
+fn c_muted() -> Color32 {
+    if c_dark() {
+        Color32::from_rgb(152, 162, 186)
+    } else {
+        Color32::from_rgb(96, 104, 126)
+    }
+}
+
+fn c_blue() -> Color32 {
+    if c_dark() {
+        Color32::from_rgb(150, 160, 255)
+    } else {
+        Color32::from_rgb(79, 70, 229)
+    }
+}
+
+fn c_hairline() -> Color32 {
+    if c_dark() {
+        rgba(255, 255, 255, 24)
+    } else {
+        rgba(15, 23, 42, 24)
+    }
+}
+
+fn c_glass_chip(strong: bool) -> Color32 {
+    if c_dark() {
+        rgba(255, 255, 255, if strong { 26 } else { 16 })
+    } else {
+        rgba(255, 255, 255, if strong { 94 } else { 72 })
+    }
+}
+
+fn c_glass_rim() -> Color32 {
+    if c_dark() {
+        rgba(255, 255, 255, 42)
+    } else {
+        rgba(255, 255, 255, 212)
+    }
+}
+
 const ACCENT_PURPLE: Color32 = Color32::from_rgb(124, 58, 237);
 const ACCENT_GREEN: Color32 = Color32::from_rgb(22, 163, 74);
 const ACCENT_AMBER: Color32 = Color32::from_rgb(217, 119, 6);
@@ -157,6 +215,7 @@ impl CapsuleToast {
 
 /// 供胶囊绘制的只读运行时快照。
 pub(super) struct CapsuleSnapshot {
+    pub dark: bool,
     pub mode: CapsuleMode,
     pub click_action: ClipClickAction,
     pub shortcut_label: String,
@@ -164,10 +223,12 @@ pub(super) struct CapsuleSnapshot {
     pub phase: ConnectionPhase,
     pub control_state: ControlState,
     pub locked: bool,
+    pub auto_lock_reason: Option<String>,
     pub rtt_ms: Option<u32>,
     pub active_device_id: Option<String>,
     pub active_device_name: Option<String>,
     pub devices: Vec<(String, String)>,
+    pub shelf_items: Vec<crate::shelf::ShelfItem>,
 }
 
 /// 胶囊面板回传给 App 执行的动作。
@@ -182,6 +243,8 @@ pub(super) enum CapsuleAction {
     CopyClip { id: u64, plain_text: bool },
     DecideTransfer(u64, bool),
     CancelTransfer(u64),
+    SendShelfFile(u64),
+    SendAllShelf,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -303,6 +366,8 @@ pub(super) struct StatusCapsule {
     thumb_cache: HashMap<u64, egui::TextureHandle>,
     preview_locked: bool,
     captured_once: bool,
+    applied_dark: Option<bool>,
+    file_drop_hover: bool,
 }
 
 impl StatusCapsule {
@@ -322,7 +387,7 @@ impl StatusCapsule {
         let gl = Arc::new(gl);
         let egui_glow = egui_glow::EguiGlow::new(event_loop, Arc::clone(&gl), None, None, true);
         install_cjk_font(&egui_glow.egui_ctx);
-        install_capsule_style(&egui_glow.egui_ctx);
+        install_capsule_style(&egui_glow.egui_ctx, false);
 
         let now = Instant::now();
         Ok(Self {
@@ -356,6 +421,8 @@ impl StatusCapsule {
             thumb_cache: HashMap::new(),
             preview_locked: false,
             captured_once: false,
+            applied_dark: None,
+            file_drop_hover: false,
         })
     }
 
@@ -587,6 +654,39 @@ impl StatusCapsule {
                     self.schedule_wake(due);
                 }
             }
+            WindowEvent::HoveredFile(_) => {
+                self.file_drop_hover = true;
+                if matches!(self.stage, Stage::Compact | Stage::Toast) {
+                    self.enter_expanded(false);
+                } else {
+                    self.request_frame();
+                }
+            }
+            WindowEvent::HoveredFileCancelled => {
+                self.file_drop_hover = false;
+                self.request_frame();
+            }
+            WindowEvent::DroppedFile(path) => {
+                self.file_drop_hover = false;
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "文件".into());
+                let _ = crate::shelf::add_paths([path.clone()]);
+                if self.stage != Stage::Expanded {
+                    self.show_toast(
+                        CapsuleToast::info(
+                            "中转架",
+                            "已暂存到零拷贝文件中转架",
+                            format!("{name} · 已暂存引用"),
+                            c_blue(),
+                        ),
+                        mode,
+                    );
+                } else {
+                    self.request_frame();
+                }
+            }
             WindowEvent::Focused(false) => {
                 self.focused = false;
                 if self.stage == Stage::Expanded && !self.preview_locked && !self.pointer_inside {
@@ -680,6 +780,12 @@ impl StatusCapsule {
         if make_current && self.gl_context.make_current(&self.gl_surface).is_err() {
             return CapsuleAction::None;
         }
+        CAPSULE_DARK.store(snap.dark, std::sync::atomic::Ordering::Relaxed);
+        if self.applied_dark != Some(snap.dark) {
+            self.applied_dark = Some(snap.dark);
+            set_capsule_appearance_dark_native(&self.window, snap.dark);
+            install_capsule_style(&self.egui_glow.egui_ctx, snap.dark);
+        }
 
         let now = Instant::now();
         let dt = now.saturating_duration_since(self.last_frame).as_secs_f32();
@@ -717,6 +823,7 @@ impl StatusCapsule {
             Vec::new()
         };
 
+        let file_drop_hover = self.file_drop_hover;
         let egui_glow = &mut self.egui_glow;
         let window = &self.window;
         let search_open = &mut self.search_open;
@@ -764,6 +871,7 @@ impl StatusCapsule {
                             active_transfer.as_ref(),
                             &recent_transfers,
                             appear,
+                            file_drop_hover,
                             search_open,
                             search_query,
                             filter,
@@ -855,10 +963,14 @@ fn active_transfer_summary() -> Option<ActiveTransferBrief> {
 
 fn status_accent(snap: &CapsuleSnapshot) -> (Color32, String, Option<String>) {
     if snap.locked {
-        return (ACCENT_AMBER, "已锁在本机".into(), None);
+        return (
+            ACCENT_AMBER,
+            "已锁在本机".into(),
+            snap.auto_lock_reason.clone(),
+        );
     }
     if !snap.running {
-        return (TEXT_MUTED, "未启用互控".into(), None);
+        return (c_muted(), "未启用互控".into(), None);
     }
     match snap.phase {
         ConnectionPhase::Connected => {
@@ -878,7 +990,7 @@ fn status_accent(snap: &CapsuleSnapshot) -> (Color32, String, Option<String>) {
             (ACCENT_AMBER, "查找设备…".into(), None)
         }
         ConnectionPhase::Listening => (ACCENT_GREEN, "等待接入".into(), None),
-        ConnectionPhase::Idle => (TEXT_MUTED, "待连接".into(), None),
+        ConnectionPhase::Idle => (c_muted(), "待连接".into(), None),
     }
 }
 
@@ -916,19 +1028,27 @@ fn paint_frosted_shell(
         painter.add(shadow.as_shape(rect, CornerRadius::same(r)));
     }
 
-    // 1. 极通透液态玻璃基底（macOS 依赖原生实时模糊，仅覆一层极薄水晶釉面）
-    let base_alpha = if NATIVE_BLUR {
-        if compact { 22.0 } else { 28.0 }
-    } else if compact {
-        162.0
+    let dark = c_dark();
+    let base_col = if dark {
+        let a = if NATIVE_BLUR {
+            if compact { 58.0 } else { 72.0 }
+        } else if compact {
+            196.0
+        } else {
+            210.0
+        };
+        rgba(14, 18, 28, (a * alpha) as u8)
     } else {
-        176.0
+        let a = if NATIVE_BLUR {
+            if compact { 22.0 } else { 28.0 }
+        } else if compact {
+            162.0
+        } else {
+            176.0
+        };
+        rgba(255, 255, 255, (a * alpha) as u8)
     };
-    painter.rect_filled(
-        rect,
-        CornerRadius::same(r),
-        rgba(255, 255, 255, (base_alpha * alpha) as u8),
-    );
+    painter.rect_filled(rect, CornerRadius::same(r), base_col);
 
     // 2. 顶部弧面玻璃折射高光渐层 + 底部微暖焦散（赋予真实光学透镜厚度感）
     let inset_x = (radius * 0.45).min(12.0);
@@ -947,12 +1067,16 @@ fn paint_frosted_shell(
     paint_vertical_gradient(
         painter,
         top_sheen,
-        rgba(
-            255,
-            255,
-            255,
-            ((if NATIVE_BLUR { 88.0 } else { 115.0 }) * alpha) as u8,
-        ),
+        if dark {
+            rgba(180, 200, 255, (38.0 * alpha) as u8)
+        } else {
+            rgba(
+                255,
+                255,
+                255,
+                ((if NATIVE_BLUR { 88.0 } else { 115.0 }) * alpha) as u8,
+            )
+        },
         rgba(230, 240, 255, 0),
     );
 
@@ -972,12 +1096,16 @@ fn paint_frosted_shell(
         painter,
         bot_caustic,
         rgba(255, 224, 206, 0),
-        rgba(
-            255,
-            228,
-            212,
-            ((if NATIVE_BLUR { 46.0 } else { 62.0 }) * alpha) as u8,
-        ),
+        if dark {
+            rgba(124, 152, 255, (28.0 * alpha) as u8)
+        } else {
+            rgba(
+                255,
+                228,
+                212,
+                ((if NATIVE_BLUR { 46.0 } else { 62.0 }) * alpha) as u8,
+            )
+        },
     );
 
     // 3. 顶部纯白高光镜面线 + 极细冷青色散线
@@ -988,7 +1116,15 @@ fn paint_frosted_shell(
                 Pos2::new(rect.left() + glint_inset, rect.top() + 1.1),
                 Pos2::new(rect.right() - glint_inset, rect.top() + 1.1),
             ],
-            Stroke::new(1.2_f32, rgba(255, 255, 255, (250.0 * alpha) as u8)),
+            Stroke::new(
+                1.2_f32,
+                rgba(
+                    255,
+                    255,
+                    255,
+                    ((if dark { 110.0 } else { 250.0 }) * alpha) as u8,
+                ),
+            ),
         );
         painter.line_segment(
             [
@@ -997,27 +1133,48 @@ fn paint_frosted_shell(
             ],
             Stroke::new(0.8_f32, rgba(168, 204, 255, (115.0 * alpha) as u8)),
         );
-        // 底部轻暖焦散边线
         painter.line_segment(
             [
                 Pos2::new(rect.left() + glint_inset + 8.0, rect.bottom() - 1.4),
                 Pos2::new(rect.right() - glint_inset - 8.0, rect.bottom() - 1.4),
             ],
-            Stroke::new(0.9_f32, rgba(255, 226, 208, (120.0 * alpha) as u8)),
+            Stroke::new(
+                0.9_f32,
+                if dark {
+                    rgba(148, 176, 255, (72.0 * alpha) as u8)
+                } else {
+                    rgba(255, 226, 208, (120.0 * alpha) as u8)
+                },
+            ),
         );
     }
 
-    // 4. 双层液态玻璃倒角：内强白高光边 + 外冷灰精致轮廓
+    // 4. 双层液态玻璃倒角
     painter.rect_stroke(
         rect.shrink(1.0),
         CornerRadius::same(r.saturating_sub(1).max(2)),
-        Stroke::new(1.1_f32, rgba(255, 255, 255, (232.0 * alpha) as u8)),
+        Stroke::new(
+            1.1_f32,
+            rgba(
+                255,
+                255,
+                255,
+                ((if dark { 52.0 } else { 232.0 }) * alpha) as u8,
+            ),
+        ),
         egui::StrokeKind::Inside,
     );
     painter.rect_stroke(
         rect,
         CornerRadius::same(r),
-        Stroke::new(1.0_f32, rgba(15, 23, 42, (36.0 * alpha) as u8)),
+        Stroke::new(
+            1.0_f32,
+            if dark {
+                rgba(0, 0, 0, (110.0 * alpha) as u8)
+            } else {
+                rgba(15, 23, 42, (36.0 * alpha) as u8)
+            },
+        ),
         egui::StrokeKind::Inside,
     );
 }
@@ -1069,7 +1226,7 @@ fn draw_compact_pill(
                 egui::Label::new(
                     RichText::new(truncate_chars(&label, 12))
                         .font(medium_font(12.5))
-                        .color(TEXT_PRIMARY.gamma_multiply(alpha)),
+                        .color(c_primary().gamma_multiply(alpha)),
                 )
                 .truncate(),
             );
@@ -1079,7 +1236,7 @@ fn draw_compact_pill(
                         RichText::new(rtt_str)
                             .monospace()
                             .size(11.5)
-                            .color(TEXT_SECONDARY.gamma_multiply(alpha)),
+                            .color(c_secondary().gamma_multiply(alpha)),
                     );
                 });
             }
@@ -1158,7 +1315,7 @@ fn draw_toast_pill(
                 egui::Label::new(
                     RichText::new(truncate_chars(&toast.detail, 32))
                         .size(12.8)
-                        .color(TEXT_PRIMARY.gamma_multiply(alpha)),
+                        .color(c_primary().gamma_multiply(alpha)),
                 )
                 .truncate(),
             );
@@ -1202,6 +1359,7 @@ fn draw_expanded_deck(
     transfer: Option<&ActiveTransferBrief>,
     recent_transfers: &[transfers::HistoryItem],
     alpha: f32,
+    file_drop_hover: bool,
     search_open: &mut bool,
     search_query: &mut String,
     filter: &mut ClipFilter,
@@ -1225,6 +1383,14 @@ fn draw_expanded_deck(
         screen.shrink(10.0)
     };
     paint_frosted_shell(ui.painter(), panel, 22.0, alpha, false);
+    if file_drop_hover {
+        ui.painter().rect_stroke(
+            panel.shrink(2.0),
+            CornerRadius::same(20),
+            Stroke::new(2.0_f32, c_blue()),
+            egui::StrokeKind::Inside,
+        );
+    }
 
     let filtered: Vec<&Entry> = clips
         .iter()
@@ -1290,8 +1456,8 @@ fn draw_expanded_deck(
         ui.horizontal_centered(|ui| {
             // 左侧状态徽章（晶莹液态玻璃小胶囊 + 彩色圆环 + 设备名）
             egui::Frame::new()
-                .fill(rgba(255, 255, 255, 76))
-                .stroke(Stroke::new(1.0_f32, rgba(255, 255, 255, 215)))
+                .fill(c_glass_chip(false))
+                .stroke(Stroke::new(1.0_f32, c_glass_rim()))
                 .corner_radius(11)
                 .inner_margin(egui::Margin::symmetric(10, 5))
                 .show(ui, |ui| {
@@ -1302,10 +1468,10 @@ fn draw_expanded_deck(
                         ui.label(
                             RichText::new(truncate_chars(&status_label, 16))
                                 .font(medium_font(12.8))
-                                .color(TEXT_PRIMARY),
+                                .color(c_primary()),
                         );
                         if let Some(ms) = &rtt {
-                            ui.label(RichText::new(ms).monospace().size(11.5).color(TEXT_MUTED));
+                            ui.label(RichText::new(ms).monospace().size(11.5).color(c_muted()));
                         }
                     });
                 });
@@ -1318,7 +1484,7 @@ fn draw_expanded_deck(
                     ui,
                     "open_ws",
                     "打开主工作空间",
-                    TEXT_SECONDARY,
+                    c_secondary(),
                     false,
                     draw_gear_icon,
                 )
@@ -1331,17 +1497,21 @@ fn draw_expanded_deck(
                 let lock_col = if snap.locked {
                     ACCENT_AMBER
                 } else {
-                    TEXT_SECONDARY
+                    c_secondary()
                 };
                 let lock_tip = if snap.locked {
-                    "已锁在本机（点击解锁）"
+                    if let Some(reason) = snap.auto_lock_reason.as_deref() {
+                        format!("{reason}（点击解锁）")
+                    } else {
+                        "已锁在本机（点击解锁）".to_owned()
+                    }
                 } else {
-                    "临时锁在本机"
+                    "临时锁在本机".to_owned()
                 };
                 if icon_button(
                     ui,
                     "toggle_lock",
-                    lock_tip,
+                    &lock_tip,
                     lock_col,
                     snap.locked,
                     |p, c, col| draw_lock_icon(p, c, col, snap.locked),
@@ -1353,9 +1523,9 @@ fn draw_expanded_deck(
                 // 搜索切换图标
                 let search_active = *search_open || !search_query.is_empty();
                 let search_col = if search_active {
-                    ACCENT_BLUE
+                    c_blue()
                 } else {
-                    TEXT_SECONDARY
+                    c_secondary()
                 };
                 if icon_button(
                     ui,
@@ -1386,7 +1556,7 @@ fn draw_expanded_deck(
         egui::Align2::CENTER_CENTER,
         mid_hint,
         FontId::proportional(11.5),
-        TEXT_MUTED,
+        c_muted(),
     );
 
     // ── 2. 双栏内容区（左 62% 跨机剪贴板 | 极细竖线 | 右 38% 设备与传输） ──
@@ -1401,7 +1571,7 @@ fn draw_expanded_deck(
             Pos2::new(split_x, body.top() + 2.0),
             Pos2::new(split_x, body.bottom() - 4.0),
         ],
-        Stroke::new(1.0_f32, rgba(18, 24, 42, 26)),
+        Stroke::new(1.0_f32, c_hairline()),
     );
 
     // ── 左栏：跨机剪贴板 ──
@@ -1418,7 +1588,7 @@ fn draw_expanded_deck(
                 ui.label(
                     RichText::new("剪贴板")
                         .font(medium_font(14.0))
-                        .color(TEXT_PRIMARY),
+                        .color(c_primary()),
                 );
                 // 细竖分隔符
                 let (sep, _) = ui.allocate_exact_size(Vec2::new(1.0, 13.0), Sense::hover());
@@ -1439,7 +1609,7 @@ fn draw_expanded_deck(
                             ui,
                             "clear_unpinned",
                             "清空普通历史（保留收藏）",
-                            TEXT_MUTED,
+                            c_muted(),
                             false,
                             draw_trash_icon,
                         )
@@ -1448,9 +1618,9 @@ fn draw_expanded_deck(
                         cliphist::clear();
                     }
                     let plus_col = if *adding_phrase {
-                        ACCENT_BLUE
+                        c_blue()
                     } else {
-                        TEXT_SECONDARY
+                        c_secondary()
                     };
                     if icon_button(
                         ui,
@@ -1474,7 +1644,7 @@ fn draw_expanded_deck(
         // 内联搜索条（通透液态玻璃内凹槽）
         if *search_open || !search_query.is_empty() {
             egui::Frame::new()
-                .fill(rgba(255, 255, 255, 86))
+                .fill(c_glass_chip(true))
                 .stroke(Stroke::new(1.0_f32, rgba(255, 255, 255, 200)))
                 .corner_radius(9)
                 .inner_margin(egui::Margin::symmetric(10, 4))
@@ -1485,9 +1655,9 @@ fn draw_expanded_deck(
                             egui::TextEdit::singleline(search_query)
                                 .frame(false)
                                 .hint_text(
-                                    RichText::new("搜索正文、备注、域名或颜色…").color(TEXT_MUTED),
+                                    RichText::new("搜索正文、备注、域名或颜色…").color(c_muted()),
                                 )
-                                .text_color(TEXT_PRIMARY),
+                                .text_color(c_primary()),
                         );
                         if *focus_search_once {
                             resp.request_focus();
@@ -1501,7 +1671,7 @@ fn draw_expanded_deck(
                                 ui,
                                 "clear_q",
                                 "清空搜索",
-                                TEXT_MUTED,
+                                c_muted(),
                                 false,
                                 draw_close_icon,
                             )
@@ -1526,21 +1696,21 @@ fn draw_expanded_deck(
                         Vec2::new(ui.available_width(), 38.0),
                         egui::TextEdit::multiline(phrase_draft)
                             .frame(false)
-                            .hint_text(RichText::new("输入常用短语或命令…").color(TEXT_MUTED))
-                            .text_color(TEXT_PRIMARY),
+                            .hint_text(RichText::new("输入常用短语或命令…").color(c_muted()))
+                            .text_color(c_primary()),
                     );
                     let r2 = ui.add_sized(
                         Vec2::new(ui.available_width(), 20.0),
                         egui::TextEdit::singleline(phrase_note)
                             .frame(false)
-                            .hint_text(RichText::new("备注（可选，支持检索）").color(TEXT_MUTED))
-                            .text_color(TEXT_SECONDARY),
+                            .hint_text(RichText::new("备注（可选，支持检索）").color(c_muted()))
+                            .text_color(c_secondary()),
                     );
                     if r1.has_focus() || r2.has_focus() {
                         out.focus_input = true;
                     }
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("永久保存至收藏").size(11.0).color(TEXT_MUTED));
+                        ui.label(RichText::new("永久保存至收藏").size(11.0).color(c_muted()));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let can_save = !phrase_draft.trim().is_empty();
                             if dark_pill_button(ui, "保存", can_save) && can_save {
@@ -1573,13 +1743,13 @@ fn draw_expanded_deck(
                                 "未找到匹配条目"
                             })
                             .size(13.0)
-                            .color(TEXT_SECONDARY),
+                            .color(c_secondary()),
                         );
                         ui.add_space(4.0);
                         ui.label(
                             RichText::new("跨机复制文本、代码或截图会自动同步到这里")
                                 .size(11.5)
-                                .color(TEXT_MUTED),
+                                .color(c_muted()),
                         );
                     });
                     return;
@@ -1619,7 +1789,7 @@ fn draw_expanded_deck(
                 ui.label(
                     RichText::new("设备")
                         .font(medium_font(14.0))
-                        .color(TEXT_PRIMARY),
+                        .color(c_primary()),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let label = if snap.running { "暂停" } else { "连接" };
@@ -1635,7 +1805,7 @@ fn draw_expanded_deck(
             ui.label(
                 RichText::new("尚未配对设备，点击右上齿轮打开工作空间配对。")
                     .size(12.0)
-                    .color(TEXT_MUTED),
+                    .color(c_muted()),
             );
         } else {
             for (dev_id, dev_name) in snap.devices.iter().take(3) {
@@ -1656,34 +1826,68 @@ fn draw_expanded_deck(
                 Pos2::new(right_rect.left(), div_y),
                 Pos2::new(right_rect.right(), div_y),
             ],
-            Stroke::new(1.0_f32, rgba(18, 24, 42, 24)),
+            Stroke::new(1.0_f32, c_hairline()),
         );
         ui.add_space(4.0);
 
-        // 文件传输标题
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new("文件传输")
+        // 文件中转架与传输标题
+        ui.allocate_ui_with_layout(
+            Vec2::new(ui.available_width(), 24.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.label(
+                    RichText::new(if file_drop_hover {
+                        "松手加入中转架"
+                    } else {
+                        "文件中转架"
+                    })
                     .font(medium_font(14.0))
-                    .color(TEXT_PRIMARY),
-            );
-            if transfer.is_some() {
-                ui.label(RichText::new("进行中").size(11.5).color(ACCENT_BLUE));
-            }
-        });
+                    .color(if file_drop_hover {
+                        c_blue()
+                    } else {
+                        c_primary()
+                    }),
+                );
+                if transfer.is_some() {
+                    ui.label(RichText::new("传输中").size(11.0).color(c_blue()));
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let can_send_all = snap.phase == ConnectionPhase::Connected
+                        && snap.shelf_items.iter().any(|s| !s.missing && !s.is_dir);
+                    if can_send_all && dark_pill_button(ui, "全部发往对端", true) {
+                        out.action = CapsuleAction::SendAllShelf;
+                    }
+                });
+            },
+        );
 
         if let Some(tr) = transfer {
             draw_obsidian_active_transfer(ui, tr, &mut out.action);
+        }
+        if !snap.shelf_items.is_empty() {
+            egui::ScrollArea::vertical()
+                .id_salt("capsule_shelf_scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    for item in snap.shelf_items.iter().take(6) {
+                        if let Some(act) =
+                            draw_shelf_row(ui, item, snap.phase == ConnectionPhase::Connected)
+                        {
+                            out.action = act;
+                        }
+                    }
+                });
         } else if !recent_transfers.is_empty() {
             for item in recent_transfers.iter().take(3) {
                 draw_obsidian_recent_transfer(ui, item);
             }
         } else {
-            ui.add_space(10.0);
+            ui.add_space(8.0);
             ui.label(
-                RichText::new("拖放或复制文件跨屏即可极速直传")
-                    .size(12.0)
-                    .color(TEXT_MUTED),
+                RichText::new("拖入文件到此胶囊即可零拷贝暂存，一键直传对端")
+                    .size(11.8)
+                    .color(c_muted()),
             );
         }
     });
@@ -1721,15 +1925,15 @@ fn draw_obsidian_clip_row(
     // 悬停或键盘选中时的晶莹玻璃片浮起高亮（静止态完全无框）
     if hovered || selected {
         let fill = if hovered {
-            rgba(255, 255, 255, 94)
+            c_glass_chip(true)
         } else {
-            rgba(255, 255, 255, 68)
+            c_glass_chip(false)
         };
         ui.painter().rect_filled(row_rect, 9.0, fill);
         ui.painter().rect_stroke(
             row_rect,
             9.0,
-            Stroke::new(1.0_f32, rgba(255, 255, 255, 205)),
+            Stroke::new(1.0_f32, c_glass_rim()),
             egui::StrokeKind::Inside,
         );
         if selected && !hovered {
@@ -1737,7 +1941,7 @@ fn draw_obsidian_clip_row(
                 Pos2::new(row_rect.left() + 2.0, row_rect.top() + 8.0),
                 Vec2::new(2.4, row_rect.height() - 16.0),
             );
-            ui.painter().rect_filled(bar, 1.5, ACCENT_BLUE);
+            ui.painter().rect_filled(bar, 1.5, c_blue());
         }
     }
 
@@ -1790,13 +1994,13 @@ fn draw_obsidian_clip_row(
                             egui::StrokeKind::Inside,
                         );
                     }
-                    ui.label(RichText::new("图片").size(13.0).color(TEXT_PRIMARY));
+                    ui.label(RichText::new("图片").size(13.0).color(c_primary()));
                     let dim = if *width > 0 && *height > 0 {
                         format!("{width}×{height}")
                     } else {
                         super::human_size(entry.bytes as u64)
                     };
-                    ui.label(RichText::new(dim).size(12.0).color(TEXT_SECONDARY));
+                    ui.label(RichText::new(dim).size(12.0).color(c_secondary()));
                 }
                 SemanticKind::Color { rgb, label } => {
                     let (sw, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
@@ -1811,7 +2015,7 @@ fn draw_obsidian_clip_row(
                     ui.label(
                         RichText::new(label)
                             .font(medium_font(13.0))
-                            .color(TEXT_PRIMARY),
+                            .color(c_primary()),
                     );
                 }
                 SemanticKind::Link { domain } => {
@@ -1822,7 +2026,7 @@ fn draw_obsidian_clip_row(
                         0.0,
                         egui::TextFormat {
                             font_id: medium_font(13.0),
-                            color: TEXT_PRIMARY,
+                            color: c_primary(),
                             ..Default::default()
                         },
                     );
@@ -1832,7 +2036,7 @@ fn draw_obsidian_clip_row(
                             0.0,
                             egui::TextFormat {
                                 font_id: FontId::proportional(12.8),
-                                color: TEXT_SECONDARY,
+                                color: c_secondary(),
                                 ..Default::default()
                             },
                         );
@@ -1845,7 +2049,7 @@ fn draw_obsidian_clip_row(
                             RichText::new(truncate_chars(&entry.preview, 40))
                                 .monospace()
                                 .size(12.4)
-                                .color(TEXT_PRIMARY),
+                                .color(c_primary()),
                         )
                         .truncate(),
                     );
@@ -1858,7 +2062,7 @@ fn draw_obsidian_clip_row(
                         0.0,
                         egui::TextFormat {
                             font_id: FontId::proportional(13.2),
-                            color: TEXT_PRIMARY,
+                            color: c_primary(),
                             ..Default::default()
                         },
                     );
@@ -1868,7 +2072,7 @@ fn draw_obsidian_clip_row(
                             0.0,
                             egui::TextFormat {
                                 font_id: FontId::proportional(11.5),
-                                color: TEXT_MUTED,
+                                color: c_muted(),
                                 ..Default::default()
                             },
                         );
@@ -1878,7 +2082,7 @@ fn draw_obsidian_clip_row(
                             0.0,
                             egui::TextFormat {
                                 font_id: FontId::proportional(11.5),
-                                color: TEXT_MUTED,
+                                color: c_muted(),
                                 ..Default::default()
                             },
                         );
@@ -1899,7 +2103,7 @@ fn draw_obsidian_clip_row(
                     ui,
                     ("del", entry.id),
                     "删除",
-                    TEXT_MUTED,
+                    c_muted(),
                     ACCENT_RED,
                     draw_close_icon,
                 ) {
@@ -1909,7 +2113,7 @@ fn draw_obsidian_clip_row(
                 let star_col = if entry.pinned {
                     ACCENT_AMBER
                 } else {
-                    TEXT_MUTED
+                    c_muted()
                 };
                 if tiny_vector_action(
                     ui,
@@ -1930,7 +2134,7 @@ fn draw_obsidian_clip_row(
                 ui.label(
                     RichText::new(short_relative_time(entry.created_unix_ms))
                         .size(11.5)
-                        .color(TEXT_MUTED),
+                        .color(c_muted()),
                 );
                 let dot_color = if entry.pinned {
                     ACCENT_AMBER
@@ -2013,7 +2217,7 @@ fn draw_obsidian_clip_row(
         let mut close_edit = false;
         egui::Frame::new()
             .fill(rgba(255, 255, 255, 150))
-            .stroke(Stroke::new(1.0_f32, rgba(18, 24, 42, 24)))
+            .stroke(Stroke::new(1.0_f32, c_hairline()))
             .corner_radius(8)
             .inner_margin(egui::Margin::symmetric(8, 4))
             .show(ui, |ui| {
@@ -2022,8 +2226,8 @@ fn draw_obsidian_clip_row(
                         Vec2::new((ui.available_width() - 88.0).max(100.0), 20.0),
                         egui::TextEdit::singleline(draft)
                             .frame(false)
-                            .hint_text(RichText::new("输入备注…").color(TEXT_MUTED))
-                            .text_color(TEXT_PRIMARY),
+                            .hint_text(RichText::new("输入备注…").color(c_muted()))
+                            .text_color(c_primary()),
                     );
                     if r.has_focus() {
                         out.focus_input = true;
@@ -2058,16 +2262,16 @@ fn draw_obsidian_device_row(
     let hovered = resp.hovered();
     if active || hovered {
         let fill = if active {
-            rgba(255, 255, 255, 86)
+            c_glass_chip(true)
         } else {
-            rgba(255, 255, 255, 62)
+            c_glass_chip(false)
         };
         ui.painter().rect_filled(rect, 10.0, fill);
         if active {
             ui.painter().rect_stroke(
                 rect,
                 10.0,
-                Stroke::new(1.0_f32, rgba(255, 255, 255, 215)),
+                Stroke::new(1.0_f32, c_glass_rim()),
                 egui::StrokeKind::Inside,
             );
         }
@@ -2077,7 +2281,7 @@ fn draw_obsidian_device_row(
     draw_device_icon(
         ui.painter(),
         icon_c,
-        if active { TEXT_PRIMARY } else { TEXT_SECONDARY },
+        if active { c_primary() } else { c_secondary() },
     );
 
     let text_rect = Rect::from_min_max(
@@ -2090,7 +2294,7 @@ fn draw_obsidian_device_row(
             egui::Label::new(
                 RichText::new(truncate_chars(name, 14))
                     .font(medium_font(13.0))
-                    .color(if active { TEXT_PRIMARY } else { TEXT_SECONDARY }),
+                    .color(if active { c_primary() } else { c_secondary() }),
             )
             .truncate(),
         );
@@ -2106,14 +2310,14 @@ fn draw_obsidian_device_row(
         } else {
             "点击切换目标".into()
         };
-        ui.label(RichText::new(sub).size(11.0).color(TEXT_MUTED));
+        ui.label(RichText::new(sub).size(11.0).color(c_muted()));
     });
 
     if active {
         let dot_col = if phase == ConnectionPhase::Connected {
             ACCENT_GREEN
         } else {
-            ACCENT_BLUE
+            c_blue()
         };
         ui.painter().circle_filled(
             Pos2::new(rect.right() - 12.0, rect.center().y),
@@ -2137,7 +2341,7 @@ fn draw_obsidian_active_transfer(
     ui.painter().rect_stroke(
         rect,
         10.0,
-        Stroke::new(1.0_f32, rgba(255, 255, 255, 215)),
+        Stroke::new(1.0_f32, c_glass_rim()),
         egui::StrokeKind::Inside,
     );
     let inner = rect.shrink2(Vec2::new(10.0, 7.0));
@@ -2145,12 +2349,12 @@ fn draw_obsidian_active_transfer(
         ui.spacing_mut().item_spacing.y = 5.0;
         ui.horizontal(|ui| {
             let dir = if tr.dir == Dir::Send { "↑" } else { "↓" };
-            ui.label(RichText::new(dir).color(ACCENT_BLUE).size(12.0));
+            ui.label(RichText::new(dir).color(c_blue()).size(12.0));
             ui.add(
                 egui::Label::new(
                     RichText::new(truncate_chars(&tr.name, 15))
                         .font(medium_font(12.2))
-                        .color(TEXT_PRIMARY),
+                        .color(c_primary()),
                 )
                 .truncate(),
             );
@@ -2166,7 +2370,7 @@ fn draw_obsidian_active_transfer(
                     ui,
                     ("cancel_tr", tr.id),
                     "取消传输",
-                    TEXT_MUTED,
+                    c_muted(),
                     ACCENT_RED,
                     draw_close_icon,
                 ) {
@@ -2177,13 +2381,13 @@ fn draw_obsidian_active_transfer(
         // 纤细进度条
         let (bar_r, _) =
             ui.allocate_exact_size(Vec2::new(ui.available_width(), 3.0), Sense::hover());
-        ui.painter().rect_filled(bar_r, 1.5, rgba(18, 24, 42, 26));
+        ui.painter().rect_filled(bar_r, 1.5, c_hairline());
         let fill_w = bar_r.width() * tr.progress.clamp(0.0, 1.0);
         if fill_w > 1.0 {
             ui.painter().rect_filled(
                 Rect::from_min_size(bar_r.min, Vec2::new(fill_w, 3.0)),
                 1.5,
-                ACCENT_BLUE,
+                c_blue(),
             );
         }
         let pct = (tr.progress * 100.0).round() as u32;
@@ -2196,7 +2400,7 @@ fn draw_obsidian_active_transfer(
             RichText::new(format!("{pct}%{speed}"))
                 .monospace()
                 .size(10.8)
-                .color(TEXT_MUTED),
+                .color(c_muted()),
         );
     });
 }
@@ -2207,9 +2411,9 @@ fn draw_obsidian_recent_transfer(ui: &mut egui::Ui, item: &transfers::HistoryIte
         ui.painter(),
         Pos2::new(rect.left() + 14.0, rect.center().y),
         match item.outcome {
-            Phase::Done => TEXT_PRIMARY,
+            Phase::Done => c_primary(),
             Phase::Failed => ACCENT_RED,
-            _ => TEXT_MUTED,
+            _ => c_muted(),
         },
     );
     let text_rect = Rect::from_min_max(
@@ -2222,7 +2426,7 @@ fn draw_obsidian_recent_transfer(ui: &mut egui::Ui, item: &transfers::HistoryIte
             egui::Label::new(
                 RichText::new(truncate_chars(&item.name, 18))
                     .font(medium_font(12.2))
-                    .color(TEXT_PRIMARY),
+                    .color(c_primary()),
             )
             .truncate(),
         );
@@ -2234,7 +2438,7 @@ fn draw_obsidian_recent_transfer(ui: &mut egui::Ui, item: &transfers::HistoryIte
         ui.label(
             RichText::new(format!("{} · {dir}", super::human_size(item.bytes)))
                 .size(11.0)
-                .color(TEXT_MUTED),
+                .color(c_muted()),
         );
     });
 }
@@ -2247,7 +2451,7 @@ fn draw_underline_tab(
     dot: Option<Color32>,
     active: bool,
 ) -> egui::Response {
-    let text_col = if active { TEXT_PRIMARY } else { TEXT_SECONDARY };
+    let text_col = if active { c_primary() } else { c_secondary() };
     let galley =
         ui.painter()
             .layout_no_wrap(label.to_owned(), FontId::proportional(13.0), text_col);
@@ -2262,9 +2466,9 @@ fn draw_underline_tab(
         x += 10.0;
     }
     let col = if active || hovered {
-        TEXT_PRIMARY
+        c_primary()
     } else {
-        TEXT_SECONDARY
+        c_secondary()
     };
     ui.painter().text(
         Pos2::new(x, rect.center().y),
@@ -2284,7 +2488,7 @@ fn draw_underline_tab(
                 Pos2::new(rect.left() + 2.0, line_y),
                 Pos2::new(rect.right() - 2.0, line_y),
             ],
-            Stroke::new(2.0_f32, ACCENT_BLUE),
+            Stroke::new(2.0_f32, c_blue()),
         );
     }
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -2294,14 +2498,14 @@ fn dark_pill_button(ui: &mut egui::Ui, label: &str, primary: bool) -> bool {
     let (bg, fg, stroke) = if primary {
         (
             rgba(79, 70, 229, 32),
-            ACCENT_BLUE,
+            c_blue(),
             Stroke::new(1.0_f32, rgba(79, 70, 229, 68)),
         )
     } else {
         (
-            rgba(255, 255, 255, 78),
-            TEXT_SECONDARY,
-            Stroke::new(1.0_f32, rgba(255, 255, 255, 210)),
+            c_glass_chip(false),
+            c_secondary(),
+            Stroke::new(1.0_f32, c_glass_rim()),
         )
     };
     ui.add(
@@ -2328,12 +2532,12 @@ fn icon_button(
         let bg = if active {
             rgba(79, 70, 229, 28)
         } else {
-            rgba(255, 255, 255, 84)
+            c_glass_chip(true)
         };
         ui.painter().rect_filled(rect, 8.0, bg);
     }
     let col = if resp.hovered() && !active {
-        TEXT_PRIMARY
+        c_primary()
     } else {
         color
     };
@@ -2373,7 +2577,7 @@ fn paint_status_ring(
     progress: f32,
     color: Color32,
 ) {
-    painter.circle_stroke(center, radius, Stroke::new(2.0_f32, rgba(18, 24, 42, 28)));
+    painter.circle_stroke(center, radius, Stroke::new(2.0_f32, c_hairline()));
     let steps = 20usize;
     let end = ((progress.clamp(0.0, 1.0) * steps as f32).round() as usize).max(1);
     let mut pts = Vec::with_capacity(end + 1);
@@ -2596,21 +2800,115 @@ fn round_rgba_corners(src: &[u8], w: u32, h: u32, radius: f32) -> Vec<u8> {
     out
 }
 
-fn install_capsule_style(ctx: &egui::Context) {
+fn draw_shelf_row(
+    ui: &mut egui::Ui,
+    item: &crate::shelf::ShelfItem,
+    connected: bool,
+) -> Option<CapsuleAction> {
+    let mut action = None;
+    let (rect, resp) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 36.0), Sense::hover());
+    let hovered = resp.hovered() || ui.rect_contains_pointer(rect);
+    if hovered {
+        ui.painter().rect_filled(rect, 9.0, c_glass_chip(true));
+        ui.painter().rect_stroke(
+            rect,
+            9.0,
+            Stroke::new(1.0_f32, c_glass_rim()),
+            egui::StrokeKind::Inside,
+        );
+    }
+    draw_file_icon(
+        ui.painter(),
+        Pos2::new(rect.left() + 14.0, rect.center().y),
+        if item.missing {
+            ACCENT_RED
+        } else {
+            c_primary()
+        },
+    );
+    let right_w = if hovered { 72.0 } else { 12.0 };
+    let text_rect = Rect::from_min_max(
+        Pos2::new(rect.left() + 28.0, rect.top() + 3.0),
+        Pos2::new(
+            (rect.right() - right_w).max(rect.left() + 60.0),
+            rect.bottom() - 3.0,
+        ),
+    );
+    ui.scope_builder(egui::UiBuilder::new().max_rect(text_rect), |ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        ui.add(
+            egui::Label::new(
+                RichText::new(truncate_chars(&item.name, 16))
+                    .font(medium_font(12.0))
+                    .color(if item.missing {
+                        ACCENT_RED
+                    } else {
+                        c_primary()
+                    }),
+            )
+            .truncate(),
+        );
+        let sub = if item.missing {
+            "原文件已移动".into()
+        } else if item.is_dir {
+            "文件夹（暂存引用）".into()
+        } else {
+            super::human_size(item.size)
+        };
+        ui.label(RichText::new(sub).size(10.5).color(c_muted()));
+    });
+    if hovered {
+        let act_rect = Rect::from_min_max(
+            Pos2::new(rect.right() - 70.0, rect.top()),
+            Pos2::new(rect.right() - 4.0, rect.bottom()),
+        );
+        ui.scope_builder(egui::UiBuilder::new().max_rect(act_rect), |ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 3.0;
+                if tiny_vector_action(
+                    ui,
+                    ("rm_shelf", item.id),
+                    "移出中转架（不删原文件）",
+                    c_muted(),
+                    ACCENT_RED,
+                    draw_close_icon,
+                ) {
+                    crate::shelf::remove(item.id);
+                }
+                if connected && !item.missing && !item.is_dir && dark_pill_button(ui, "发送", true)
+                {
+                    action = Some(CapsuleAction::SendShelfFile(item.id));
+                }
+            });
+        });
+    }
+    action
+}
+
+fn install_capsule_style(ctx: &egui::Context, dark: bool) {
     let mut style = (*ctx.style()).clone();
-    style.visuals = egui::Visuals::light();
-    style.visuals.override_text_color = Some(TEXT_PRIMARY);
+    style.visuals = if dark {
+        egui::Visuals::dark()
+    } else {
+        egui::Visuals::light()
+    };
+    style.visuals.override_text_color = Some(c_primary());
     style.visuals.panel_fill = Color32::TRANSPARENT;
-    style.visuals.window_fill = rgba(250, 251, 255, 242);
-    style.visuals.window_stroke = Stroke::new(1.0_f32, rgba(18, 24, 42, 28));
-    style.visuals.extreme_bg_color = rgba(255, 255, 255, 190);
-    style.visuals.selection.bg_fill = rgba(79, 70, 229, 36);
-    style.visuals.selection.stroke = Stroke::new(1.0_f32, ACCENT_BLUE);
+    style.visuals.window_fill = if dark {
+        rgba(22, 26, 38, 242)
+    } else {
+        rgba(250, 251, 255, 242)
+    };
+    style.visuals.window_stroke = Stroke::new(1.0_f32, c_hairline());
+    style.visuals.extreme_bg_color = c_glass_chip(true);
+    style.visuals.selection.bg_fill = rgba(79, 70, 229, 44);
+    style.visuals.selection.stroke = Stroke::new(1.0_f32, c_blue());
     style.visuals.popup_shadow = egui::epaint::Shadow {
         offset: [0, 6],
         blur: 18,
         spread: 0,
-        color: rgba(15, 23, 42, 42),
+        color: rgba(15, 23, 42, if dark { 110 } else { 42 }),
     };
     ctx.set_style(style);
 }
@@ -2686,6 +2984,22 @@ fn place_capsule_top(
         let x = mx + ((mw - w) * 0.5).round();
         let y = my + top_margin;
         (x, y, w, h)
+    }
+}
+
+fn set_capsule_appearance_dark_native(window: &Window, dark: bool) {
+    #[cfg(target_os = "macos")]
+    {
+        use winit::raw_window_handle::RawWindowHandle;
+        if let Ok(handle) = window.window_handle()
+            && let RawWindowHandle::AppKit(appkit) = handle.as_raw()
+        {
+            ms_platform_macos::window::set_window_appearance_dark(appkit.ns_view.as_ptr(), dark);
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (window, dark);
     }
 }
 

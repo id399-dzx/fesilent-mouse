@@ -13,20 +13,124 @@ const fn rgba(r: u8, g: u8, b: u8, a: u8) -> Color32 {
     Color32::from_rgba_premultiplied(pr, pg, pb, a)
 }
 
-pub(super) const INK: Color32 = Color32::from_rgb(18, 21, 31);
-pub(super) const MUTED: Color32 = Color32::from_rgb(102, 109, 128);
-pub(super) const PURPLE: Color32 = Color32::from_rgb(79, 70, 229);
-pub(super) const PURPLE_WASH: Color32 = rgba(236, 240, 255, 236);
-pub(super) const PURPLE_BORDER: Color32 = Color32::from_rgb(197, 208, 254);
-pub(super) const BORDER: Color32 = rgba(214, 221, 236, 220);
-pub(super) const BORDER_SUBTLE: Color32 = rgba(226, 232, 244, 220);
-pub(super) const BACKGROUND: Color32 = Color32::from_rgb(245, 247, 252);
-pub(super) const SURFACE_SUBTLE: Color32 = rgba(246, 248, 253, 235);
-pub(super) const TRACK: Color32 = rgba(229, 234, 246, 215);
-pub(super) const PRIMARY: Color32 = Color32::from_rgb(16, 19, 28);
 pub(super) const GREEN: Color32 = Color32::from_rgb(22, 163, 74);
 pub(super) const ERROR: Color32 = Color32::from_rgb(220, 38, 38);
 pub(super) const AMBER: Color32 = Color32::from_rgb(217, 119, 6);
+
+/// 当前是否处于深色液态玻璃主题（由 `ThemeMode` + 系统外观动态驱动）。
+static DARK_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(super) fn set_dark_mode(dark: bool) {
+    DARK_MODE.store(dark, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(super) fn is_dark() -> bool {
+    DARK_MODE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub(super) fn ink() -> Color32 {
+    if is_dark() {
+        Color32::from_rgb(242, 245, 252)
+    } else {
+        Color32::from_rgb(18, 21, 31)
+    }
+}
+
+pub(super) fn muted() -> Color32 {
+    if is_dark() {
+        Color32::from_rgb(148, 157, 180)
+    } else {
+        Color32::from_rgb(102, 109, 128)
+    }
+}
+
+pub(super) fn purple() -> Color32 {
+    if is_dark() {
+        Color32::from_rgb(138, 146, 255)
+    } else {
+        Color32::from_rgb(79, 70, 229)
+    }
+}
+
+pub(super) fn purple_wash() -> Color32 {
+    if is_dark() {
+        rgba(99, 102, 241, 48)
+    } else {
+        rgba(236, 240, 255, 236)
+    }
+}
+
+pub(super) fn purple_border() -> Color32 {
+    if is_dark() {
+        rgba(138, 146, 255, 110)
+    } else {
+        Color32::from_rgb(197, 208, 254)
+    }
+}
+
+pub(super) fn border() -> Color32 {
+    if is_dark() {
+        rgba(255, 255, 255, 30)
+    } else {
+        rgba(214, 221, 236, 220)
+    }
+}
+
+pub(super) fn border_subtle() -> Color32 {
+    if is_dark() {
+        rgba(255, 255, 255, 22)
+    } else {
+        rgba(226, 232, 244, 220)
+    }
+}
+
+pub(super) fn background() -> Color32 {
+    if is_dark() {
+        Color32::from_rgb(14, 17, 26)
+    } else {
+        Color32::from_rgb(245, 247, 252)
+    }
+}
+
+pub(super) fn surface_subtle() -> Color32 {
+    if is_dark() {
+        rgba(255, 255, 255, 14)
+    } else {
+        rgba(246, 248, 253, 235)
+    }
+}
+
+pub(super) fn track() -> Color32 {
+    if is_dark() {
+        rgba(255, 255, 255, 18)
+    } else {
+        rgba(229, 234, 246, 215)
+    }
+}
+
+// 兼容尚未迁移的直接常量引用（浅色默认）。
+#[allow(dead_code)]
+pub(super) const INK: Color32 = Color32::from_rgb(18, 21, 31);
+#[allow(dead_code)]
+pub(super) const MUTED: Color32 = Color32::from_rgb(102, 109, 128);
+#[allow(dead_code)]
+pub(super) const PURPLE: Color32 = Color32::from_rgb(79, 70, 229);
+#[allow(dead_code)]
+pub(super) const PURPLE_WASH: Color32 = rgba(236, 240, 255, 236);
+#[allow(dead_code)]
+pub(super) const PURPLE_BORDER: Color32 = Color32::from_rgb(197, 208, 254);
+#[allow(dead_code)]
+pub(super) const BORDER: Color32 = rgba(214, 221, 236, 220);
+#[allow(dead_code)]
+pub(super) const BORDER_SUBTLE: Color32 = rgba(226, 232, 244, 220);
+#[allow(dead_code)]
+pub(super) const BACKGROUND: Color32 = Color32::from_rgb(245, 247, 252);
+#[allow(dead_code)]
+pub(super) const SURFACE_SUBTLE: Color32 = rgba(246, 248, 253, 235);
+#[allow(dead_code)]
+pub(super) const TRACK: Color32 = rgba(229, 234, 246, 215);
+#[allow(dead_code)]
+pub(super) const PRIMARY: Color32 = Color32::from_rgb(16, 19, 28);
 
 /// 窗口背后是否已铺系统原生毛玻璃（macOS `NSVisualEffectView`）。开启后应用背景
 /// 只画一层半透明浅色薄雾，让材质与桌面色彩透出；关闭时保持原不透明底色。
@@ -40,15 +144,27 @@ pub(super) fn native_material() -> bool {
     NATIVE_MATERIAL.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// 原生材质上的极薄浅雾：只压一点点亮度保证文字对比，桌面色彩基本原样透出。
-const MATERIAL_HAZE: Color32 = rgba(245, 247, 252, 38);
+/// 原生材质上的极薄薄雾：浅色压微亮、深色压微暗，桌面色彩与模糊自然透出。
+fn material_haze() -> Color32 {
+    if is_dark() {
+        rgba(12, 15, 24, 56)
+    } else {
+        rgba(245, 247, 252, 38)
+    }
+}
 
 /// 卡片统一圆角。
 pub(super) const CARD_RADIUS: u8 = 18;
 
-/// 卡片玻璃底色：原生材质下为半透白（液态玻璃），否则保持近不透明白卡。
+/// 卡片玻璃底色：深色态为通透烟熏液态玻璃，浅色态为晶莹白雾玻璃。
 fn card_fill() -> Color32 {
-    if native_material() {
+    if is_dark() {
+        if native_material() {
+            rgba(24, 28, 42, 148)
+        } else {
+            rgba(24, 28, 42, 232)
+        }
+    } else if native_material() {
         rgba(255, 255, 255, 150)
     } else {
         rgba(255, 255, 255, 238)
@@ -57,19 +173,31 @@ fn card_fill() -> Color32 {
 
 /// 顶栏/底栏玻璃底色。
 pub(super) fn bar_fill() -> Color32 {
-    if native_material() {
+    if is_dark() {
+        if native_material() {
+            rgba(20, 24, 36, 130)
+        } else {
+            rgba(20, 24, 36, 228)
+        }
+    } else if native_material() {
         rgba(255, 255, 255, 96)
     } else {
         rgba(255, 255, 255, 228)
     }
 }
 
-/// 空间排列点阵画布底色：原生材质下只轻压一层，让卡片玻璃透出。
+/// 空间排列点阵画布底色。
 pub(super) fn canvas_fill() -> Color32 {
-    if native_material() {
+    if is_dark() {
+        if native_material() {
+            rgba(16, 20, 32, 92)
+        } else {
+            rgba(18, 22, 34, 220)
+        }
+    } else if native_material() {
         rgba(246, 248, 253, 70)
     } else {
-        SURFACE_SUBTLE
+        surface_subtle()
     }
 }
 
@@ -86,38 +214,56 @@ fn vertical_gradient(painter: &egui::Painter, rect: egui::Rect, top: Color32, bo
 }
 
 pub(super) fn install(ctx: &egui::Context) {
+    let dark = is_dark();
     let mut style = (*ctx.style()).clone();
-    style.visuals = egui::Visuals::light();
-    style.visuals.override_text_color = Some(INK);
+    style.visuals = if dark {
+        egui::Visuals::dark()
+    } else {
+        egui::Visuals::light()
+    };
+    style.visuals.override_text_color = Some(ink());
     style.visuals.panel_fill = if native_material() {
         Color32::TRANSPARENT
     } else {
-        BACKGROUND
+        background()
     };
-    style.visuals.window_fill = Color32::WHITE;
-    style.visuals.faint_bg_color = SURFACE_SUBTLE;
-    style.visuals.extreme_bg_color = Color32::WHITE;
-    style.visuals.selection.bg_fill = PURPLE_WASH;
-    style.visuals.selection.stroke = Stroke::new(1.0_f32, PURPLE);
-    style.visuals.hyperlink_color = PURPLE;
+    style.visuals.window_fill = if dark {
+        Color32::from_rgb(24, 28, 42)
+    } else {
+        Color32::WHITE
+    };
+    style.visuals.faint_bg_color = surface_subtle();
+    style.visuals.extreme_bg_color = if dark {
+        rgba(14, 17, 26, 220)
+    } else {
+        Color32::WHITE
+    };
+    style.visuals.selection.bg_fill = purple_wash();
+    style.visuals.selection.stroke = Stroke::new(1.0_f32, purple());
+    style.visuals.hyperlink_color = purple();
+    let inactive_fill = if dark {
+        rgba(255, 255, 255, 16)
+    } else {
+        Color32::from_rgb(243, 244, 248)
+    };
     for widget in [
         &mut style.visuals.widgets.inactive,
         &mut style.visuals.widgets.noninteractive,
     ] {
-        widget.bg_fill = Color32::from_rgb(243, 244, 248);
-        widget.weak_bg_fill = Color32::from_rgb(243, 244, 248);
-        widget.bg_stroke = Stroke::new(1.0_f32, BORDER);
-        widget.fg_stroke = Stroke::new(1.0_f32, INK);
+        widget.bg_fill = inactive_fill;
+        widget.weak_bg_fill = inactive_fill;
+        widget.bg_stroke = Stroke::new(1.0_f32, border());
+        widget.fg_stroke = Stroke::new(1.0_f32, ink());
         widget.corner_radius = 10.into();
     }
     for widget in [
         &mut style.visuals.widgets.hovered,
         &mut style.visuals.widgets.active,
     ] {
-        widget.bg_fill = PURPLE_WASH;
-        widget.weak_bg_fill = PURPLE_WASH;
-        widget.bg_stroke = Stroke::new(1.0_f32, PURPLE_BORDER);
-        widget.fg_stroke = Stroke::new(1.0_f32, INK);
+        widget.bg_fill = purple_wash();
+        widget.weak_bg_fill = purple_wash();
+        widget.bg_stroke = Stroke::new(1.0_f32, purple_border());
+        widget.fg_stroke = Stroke::new(1.0_f32, ink());
         widget.corner_radius = 10.into();
     }
     style.spacing.item_spacing = Vec2::new(10.0, 9.0);
@@ -142,14 +288,14 @@ pub(super) fn medium_font(size: f32) -> FontId {
 }
 
 pub(super) fn medium_text(text: impl Into<String>, size: f32) -> RichText {
-    RichText::new(text).font(medium_font(size)).color(INK)
+    RichText::new(text).font(medium_font(size)).color(ink())
 }
 
 pub(super) fn eyebrow(ui: &mut egui::Ui, value: &str) {
     ui.label(
         RichText::new(value)
             .font(medium_font(10.5))
-            .color(PURPLE)
+            .color(purple())
             .extra_letter_spacing(1.2),
     );
 }
@@ -220,7 +366,7 @@ pub(super) fn secondary_button(ui: &mut egui::Ui, label: &str) -> egui::Response
         GlassButtonStyle::Clear,
         Vec2::new(92.0, 36.0),
         medium_font(13.5),
-        INK,
+        ink(),
     )
 }
 
@@ -238,7 +384,7 @@ pub(super) fn compact_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
         GlassButtonStyle::CompactClear,
         Vec2::new(72.0, 29.0),
         medium_font(12.5),
-        INK,
+        ink(),
     )
 }
 
@@ -272,11 +418,16 @@ pub(super) fn tag_pill(ui: &mut egui::Ui, label: &str, fg: Color32, bg: Color32)
 }
 
 fn card_frame(margin: egui::Margin) -> egui::Frame {
+    let dark = is_dark();
     egui::Frame::new()
         .fill(card_fill())
         .stroke(Stroke::new(
             1.0_f32,
-            Color32::from_rgba_unmultiplied(255, 255, 255, 250),
+            if dark {
+                Color32::from_rgba_unmultiplied(255, 255, 255, 34)
+            } else {
+                Color32::from_rgba_unmultiplied(255, 255, 255, 250)
+            },
         ))
         .corner_radius(CARD_RADIUS)
         .inner_margin(margin)
@@ -284,7 +435,12 @@ fn card_frame(margin: egui::Margin) -> egui::Frame {
             offset: [0, 4],
             blur: 16,
             spread: 0,
-            color: Color32::from_rgba_unmultiplied(15, 23, 42, 11),
+            color: Color32::from_rgba_unmultiplied(
+                if dark { 0 } else { 15 },
+                if dark { 0 } else { 23 },
+                if dark { 0 } else { 42 },
+                if dark { 52 } else { 11 },
+            ),
         })
 }
 
@@ -414,7 +570,7 @@ pub(super) fn card(
         }
         if !subtitle.is_empty() {
             ui.add_space(2.0);
-            ui.label(RichText::new(subtitle).size(12.5).color(MUTED));
+            ui.label(RichText::new(subtitle).size(12.5).color(muted()));
         }
         if !title.is_empty() || !subtitle.is_empty() {
             ui.add_space(10.0);
@@ -422,10 +578,15 @@ pub(super) fn card(
         content(ui);
     });
     // 外层微发丝玻璃轮廓，与内层高光白边形成双层玻璃切面感
+    let outer_col = if is_dark() {
+        Color32::from_rgba_unmultiplied(0, 0, 0, 95)
+    } else {
+        Color32::from_rgba_unmultiplied(195, 203, 224, 155)
+    };
     ui.painter().rect_stroke(
         resp.rect,
         CARD_RADIUS,
-        Stroke::new(0.8_f32, Color32::from_rgba_unmultiplied(195, 203, 224, 155)),
+        Stroke::new(0.8_f32, outer_col),
         egui::StrokeKind::Outside,
     );
 }
@@ -436,10 +597,15 @@ pub(super) fn card_flush(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui))
         ui.set_min_width(ui.available_width());
         content(ui);
     });
+    let outer_col = if is_dark() {
+        Color32::from_rgba_unmultiplied(0, 0, 0, 95)
+    } else {
+        Color32::from_rgba_unmultiplied(195, 203, 224, 155)
+    };
     ui.painter().rect_stroke(
         resp.rect,
         CARD_RADIUS,
-        Stroke::new(0.8_f32, Color32::from_rgba_unmultiplied(195, 203, 224, 155)),
+        Stroke::new(0.8_f32, outer_col),
         egui::StrokeKind::Outside,
     );
 }
@@ -447,8 +613,8 @@ pub(super) fn card_flush(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui))
 /// 半透玻璃内凹槽（用于 IP 地址复制条、设备清单项、设置开关行）。
 pub(super) fn surface_well(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::new()
-        .fill(SURFACE_SUBTLE)
-        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+        .fill(surface_subtle())
+        .stroke(Stroke::new(1.0_f32, border_subtle()))
         .corner_radius(12)
         .inner_margin(egui::Margin::symmetric(12, 9))
         .show(ui, |ui| {
@@ -465,7 +631,16 @@ pub(super) fn paint_window_backdrop(ctx: &egui::Context) {
     }
     let painter = ctx.layer_painter(egui::LayerId::background());
     let native = native_material();
-    painter.rect_filled(screen, 0.0, if native { MATERIAL_HAZE } else { BACKGROUND });
+    let dark = is_dark();
+    painter.rect_filled(
+        screen,
+        0.0,
+        if native {
+            material_haze()
+        } else {
+            background()
+        },
+    );
 
     let draw_orb = |center: Pos2, max_r: f32, rgb: [u8; 3], peak_alpha: f32| {
         let rings = 10;
@@ -533,7 +708,11 @@ pub(super) fn paint_window_backdrop(ctx: &egui::Context) {
 
     // 细腻建筑感微点阵（间距 26pt），让滑动透镜经过时产生肉眼可见的光学放大与边缘折射弯曲
     let step = 26.0;
-    let dot_col = Color32::from_rgba_unmultiplied(112, 124, 162, 17);
+    let dot_col = if dark {
+        Color32::from_rgba_unmultiplied(200, 212, 255, 16)
+    } else {
+        Color32::from_rgba_unmultiplied(112, 124, 162, 17)
+    };
     let mut y = (screen.top() / step).ceil() * step;
     while y < screen.bottom() {
         let mut x = (screen.left() / step).ceil() * step;
@@ -593,7 +772,7 @@ pub(super) fn setting_toggle_row(
             );
             if !subtitle.is_empty() {
                 ui.add_space(3.0);
-                ui.label(RichText::new(subtitle).size(12.0).color(MUTED));
+                ui.label(RichText::new(subtitle).size(12.0).color(muted()));
             }
         });
     });
@@ -624,11 +803,11 @@ pub(super) fn progress_bar_sleek(ui: &mut egui::Ui, fraction: f32) {
     let (rect, _) = ui.allocate_exact_size(desired, egui::Sense::hover());
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
-        painter.rect_filled(rect, 3.0, TRACK);
+        painter.rect_filled(rect, 3.0, track());
         let fill_w = (rect.width() * fraction).max(if fraction > 0.0 { 6.0 } else { 0.0 });
         if fill_w > 0.0 {
             let fill_rect = egui::Rect::from_min_size(rect.min, Vec2::new(fill_w, rect.height()));
-            painter.rect_filled(fill_rect, 3.0, PURPLE);
+            painter.rect_filled(fill_rect, 3.0, purple());
         }
     }
 }

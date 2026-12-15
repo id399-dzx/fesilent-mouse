@@ -47,10 +47,15 @@ impl Section {
     }
 }
 
-pub(super) fn install_theme(ctx: &egui::Context, native_material: bool) {
+pub(super) fn install_theme(ctx: &egui::Context, native_material: bool, dark: bool) {
     crate::device_model::spawn_detect_local();
     theme::set_native_material(native_material);
+    theme::set_dark_mode(dark);
     theme::install(ctx);
+}
+
+pub(super) fn is_dark_theme() -> bool {
+    theme::is_dark()
 }
 
 /// 模式 g × Liquid Glass (`GlassTabs` / `GlassLens`)：
@@ -94,7 +99,7 @@ fn draw_segmented_pill_with(
         labels.first().copied().unwrap_or(""),
     ));
     egui::Frame::new()
-        .fill(TRACK)
+        .fill(track())
         .stroke(Stroke::new(
             1.0_f32,
             Color32::from_rgba_unmultiplied(255, 255, 255, 185),
@@ -181,7 +186,7 @@ fn draw_segmented_pill_with(
 
                 // 第 1 层：先绘制全部选项的轨道底层文字，供滑动中的清澈凸透镜实时采样放大与折射
                 for (idx, label, rect, hovered) in &items {
-                    let base_col = if *hovered { INK } else { MUTED };
+                    let base_col = if *hovered { ink() } else { muted() };
                     let base_col = if marked.get(*idx).copied().unwrap_or(false) {
                         base_col.gamma_multiply(0.45)
                     } else {
@@ -506,7 +511,7 @@ impl App {
                                                 ui.label(
                                                     RichText::new(subtitle)
                                                         .size(12.5)
-                                                        .color(MUTED),
+                                                        .color(muted()),
                                                 );
                                             },
                                         );
@@ -596,7 +601,7 @@ impl App {
         } else if phase == ConnectionPhase::PermissionRequired {
             (AMBER, "需授权".to_owned())
         } else {
-            (MUTED, "未连接".to_owned())
+            (muted(), "未连接".to_owned())
         };
 
         let pill_bg_idx = ui.painter().add(egui::Shape::Noop);
@@ -666,7 +671,7 @@ impl App {
         let mut animating = false;
         let nav_id = ui.make_persistent_id("glass_top_navigation_lens");
         egui::Frame::new()
-            .fill(TRACK)
+            .fill(track())
             .stroke(Stroke::new(
                 1.0_f32,
                 Color32::from_rgba_unmultiplied(255, 255, 255, 190),
@@ -690,7 +695,7 @@ impl App {
                         let galley = ui.painter().layout_no_wrap(
                             (*label).to_owned(),
                             active_font.clone(),
-                            INK,
+                            ink(),
                         );
                         let desired = Vec2::new(galley.size().x + 26.0, 30.0);
                         let (rect, response) =
@@ -734,7 +739,7 @@ impl App {
 
                     // 第 1 层：绘制轨道底层全部导航标签，供滑行中的清澈凸透镜实时放大折射
                     for (_, _, label, rect, hovered) in &items {
-                        let idle_color = if *hovered { INK } else { MUTED };
+                        let idle_color = if *hovered { ink() } else { muted() };
                         ui.painter().text(
                             rect.center(),
                             egui::Align2::CENTER_CENTER,
@@ -784,7 +789,7 @@ impl App {
                                     egui::Align2::CENTER_CENTER,
                                     *label,
                                     active_font.clone(),
-                                    INK.gamma_multiply(resting_alpha * overlap),
+                                    ink().gamma_multiply(resting_alpha * overlap),
                                 );
                             }
                         }
@@ -866,15 +871,15 @@ impl App {
                                 ui.painter().circle_filled(
                                     dot.center(),
                                     3.2,
-                                    if cfg.clipboard { GREEN } else { MUTED },
+                                    if cfg.clipboard { GREEN } else { muted() },
                                 );
                                 let sharing = if cfg.clipboard {
                                     "剪贴板同步已开启"
                                 } else {
                                     "剪贴板同步已关闭"
                                 };
-                                ui.label(RichText::new(sharing).size(12.5).color(MUTED));
-                                ui.label(RichText::new("· 暂无文件传输").size(12.5).color(MUTED));
+                                ui.label(RichText::new(sharing).size(12.5).color(muted()));
+                                ui.label(RichText::new("· 暂无文件传输").size(12.5).color(muted()));
                             }
                             if compact_button(
                                 ui,
@@ -910,7 +915,7 @@ impl App {
                                     ))
                                     .monospace()
                                     .size(12.0)
-                                    .color(MUTED),
+                                    .color(muted()),
                                 );
                             });
                         },
@@ -965,6 +970,7 @@ impl App {
             cliphist::set_cap(cfg.clip_history);
             cliphist::set_retention(cfg.clip_retention);
             self.sync_capsule_mode_from_config();
+            self.sync_theme_from_config();
             self.settings_notice = Some(("设置已保存".into(), std::time::Instant::now()));
             true
         } else {
@@ -1112,7 +1118,7 @@ impl App {
                 _ => (
                     "尚未连接设备",
                     "准备好后连接设备，即可开始共享键鼠与剪贴板。",
-                    MUTED,
+                    muted(),
                 ),
             };
             (title.to_owned(), detail.to_owned(), color)
@@ -1167,7 +1173,7 @@ impl App {
                     ui.label(medium_text(&title, 16.0));
                 });
                 ui.add_space(2.0);
-                ui.label(RichText::new(&detail).size(12.5).color(MUTED));
+                ui.label(RichText::new(&detail).size(12.5).color(muted()));
             });
             if self.handle.status.pending_pairing().is_none() {
                 self.motion
@@ -1183,7 +1189,7 @@ impl App {
                     ui.label(
                         RichText::new("暂未识别到局域网 IPv4，连接网络后自动更新。")
                             .size(12.5)
-                            .color(MUTED),
+                            .color(muted()),
                     );
                 } else {
                     for address in &addresses {
@@ -1191,7 +1197,9 @@ impl App {
                             Vec2::new(ui.available_width(), 26.0),
                             Layout::left_to_right(Align::Center),
                             |ui| {
-                                ui.label(RichText::new(address).monospace().size(13.5).color(INK));
+                                ui.label(
+                                    RichText::new(address).monospace().size(13.5).color(ink()),
+                                );
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if ui
                                         .add(
@@ -1281,7 +1289,7 @@ impl App {
                     }
                 }
                 if let Some(address) = self.handle.status.peer_address() {
-                    ui.label(RichText::new(address).small().monospace().color(MUTED));
+                    ui.label(RichText::new(address).small().monospace().color(muted()));
                 } else if running
                     && !self.handle.status.connected()
                     && !self.is_mac_ui()
@@ -1294,7 +1302,7 @@ impl App {
             });
             if needs_permission {
                 ui.add_space(7.0);
-                ui.label(RichText::new("开关已开启但仍提示？先完整退出软件，在辅助功能列表中移除旧条目，再添加“应用程序”中的 Fesilent Mouse 并开启权限，随后重新打开软件。").small().color(MUTED));
+                ui.label(RichText::new("开关已开启但仍提示？先完整退出软件，在辅助功能列表中移除旧条目，再添加“应用程序”中的 Fesilent Mouse 并开启权限，随后重新打开软件。").small().color(muted()));
             }
             if !ready_to_retry && let Some(error) = self.handle.status.last_error() {
                 ui.add_space(7.0);
@@ -1331,7 +1339,7 @@ impl App {
                                     side.opposite().label()
                                 )
                             };
-                            ui.label(RichText::new(hint).size(12.5).color(MUTED));
+                            ui.label(RichText::new(hint).size(12.5).color(muted()));
                             if editable {
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     let selected = match side {
@@ -1361,7 +1369,7 @@ impl App {
             ui.painter().hline(
                 ui.max_rect().x_range(),
                 line_y,
-                Stroke::new(1.0_f32, BORDER_SUBTLE),
+                Stroke::new(1.0_f32, border_subtle()),
             );
             self.draw_device_workspace(ui, cfg, dirty);
         });
@@ -1547,7 +1555,7 @@ impl App {
                         ui.label(
                             RichText::new("自动检索同局域网已配对设备并连接。")
                                 .size(12.5)
-                                .color(MUTED),
+                                .color(muted()),
                         );
                         if draft {
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1601,7 +1609,7 @@ impl App {
             ui.label(
                 RichText::new("更换电脑或需要重新核对配对码时，清除本机配对记录（本机身份保留）。")
                     .size(12.5)
-                    .color(MUTED),
+                    .color(muted()),
             );
         });
     }
@@ -1821,7 +1829,7 @@ impl App {
                 painter.rect_stroke(
                     badge,
                     11.0,
-                    Stroke::new(1.0_f32, PURPLE_BORDER.gamma_multiply(frame.arrow_alpha)),
+                    Stroke::new(1.0_f32, purple_border().gamma_multiply(frame.arrow_alpha)),
                     egui::StrokeKind::Inside,
                 );
                 painter.text(
@@ -1883,8 +1891,8 @@ impl App {
                         } else {
                             "仅接收"
                         },
-                        if can_control { PURPLE } else { MUTED },
-                        if can_control { PURPLE_WASH } else { TRACK },
+                        if can_control { PURPLE } else { muted() },
+                        if can_control { purple_wash() } else { track() },
                     );
                 },
             );
@@ -1892,7 +1900,7 @@ impl App {
             ui.label(
                 RichText::new("决定本机是否可通过屏幕边缘主动控制对端。")
                     .size(12.5)
-                    .color(MUTED),
+                    .color(muted()),
             );
             ui.add_space(10.0);
             if self.is_mac_ui() {
@@ -1921,7 +1929,7 @@ impl App {
                     ui.label(
                         RichText::new("当前处于仅接收模式，屏幕边缘不会主动跨屏。")
                             .size(12.5)
-                            .color(MUTED),
+                            .color(muted()),
                     );
                 });
             }
@@ -1950,14 +1958,14 @@ impl App {
                 |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     ui.label(medium_text("屏幕切换手感", 16.0));
-                    tag_pill(ui, preset_label, PURPLE, PURPLE_WASH);
+                    tag_pill(ui, preset_label, PURPLE, purple_wash());
                 },
             );
             ui.add_space(2.0);
             ui.label(
                 RichText::new("先选习惯的边缘推挤手感，也可展开下方微调像素距离。")
                     .size(12.5)
-                    .color(MUTED),
+                    .color(muted()),
             );
             ui.add_space(10.0);
             surface_well(ui, |ui| {
@@ -1988,7 +1996,7 @@ impl App {
                 ui.label(
                     RichText::new("轻触：更快跨屏 · 标准：平衡手感 · 防误触：方便点击边缘菜单")
                         .size(12.0)
-                        .color(MUTED),
+                        .color(muted()),
                 );
             });
             ui.add_space(8.0);
@@ -2010,7 +2018,7 @@ impl App {
                         ui.label(
                             RichText::new("贴住边缘后继续推够此距离才切换；0 表示触边即切换。")
                                 .size(12.0)
-                                .color(MUTED),
+                                .color(muted()),
                         );
                         ui.add_space(8.0);
                         ui.allocate_ui_with_layout(
@@ -2023,7 +2031,7 @@ impl App {
                                         ui,
                                         &format!("{:.0} px", cfg.edge_push),
                                         PURPLE,
-                                        PURPLE_WASH,
+                                        purple_wash(),
                                     );
                                 });
                             },
@@ -2044,7 +2052,7 @@ impl App {
                                         ui,
                                         &format!("{:.0} px", cfg.return_push),
                                         PURPLE,
-                                        PURPLE_WASH,
+                                        purple_wash(),
                                     );
                                 });
                             },
@@ -2103,7 +2111,7 @@ impl App {
             ui.label(
                 RichText::new("仅调整跨屏后的上下滚动速度，与方向设置独立。")
                     .size(12.5)
-                    .color(MUTED),
+                    .color(muted()),
             );
             ui.add_space(10.0);
             surface_well(ui, |ui| {
@@ -2117,7 +2125,7 @@ impl App {
                                 ui,
                                 &format!("{:.1} ×", cfg.scroll_speed),
                                 PURPLE,
-                                PURPLE_WASH,
+                                purple_wash(),
                             );
                         });
                     },
@@ -2163,11 +2171,15 @@ impl App {
                         } else {
                             "快捷键已关"
                         },
-                        if cfg.shortcuts_enabled { GREEN } else { MUTED },
+                        if cfg.shortcuts_enabled {
+                            GREEN
+                        } else {
+                            muted()
+                        },
                         if cfg.shortcuts_enabled {
                             GREEN.gamma_multiply(0.10)
                         } else {
-                            TRACK
+                            track()
                         },
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -2205,7 +2217,7 @@ impl App {
                     "连接期间随时可用；临时锁定会释放对端按键并阻止自动跨屏，适合全屏场景。",
                 )
                 .size(12.5)
-                .color(MUTED),
+                .color(muted()),
             );
             ui.add_space(10.0);
             ui.add_enabled_ui(cfg.shortcuts_enabled, |ui| {
@@ -2259,14 +2271,14 @@ impl App {
                             ui,
                             cfg.capsule_mode.label(),
                             if cfg.capsule_mode == config::CapsuleMode::Off {
-                                MUTED
+                                muted()
                             } else {
                                 PURPLE
                             },
                             if cfg.capsule_mode == config::CapsuleMode::Off {
-                                TRACK
+                                track()
                             } else {
-                                PURPLE_WASH
+                                purple_wash()
                             },
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -2285,7 +2297,7 @@ impl App {
                         "停靠在屏幕顶部的极简浮层，支持一键切设备、微提示与跨机剪贴板直贴。",
                     )
                     .size(12.0)
-                    .color(MUTED),
+                    .color(muted()),
                 );
                 ui.add_space(8.0);
                 let mode_labels: Vec<&str> =
@@ -2331,7 +2343,7 @@ impl App {
                         ui.label(
                             RichText::new("点击剪贴板条目")
                                 .font(medium_font(13.0))
-                                .color(INK),
+                                .color(ink()),
                         );
                         ui.add_space(8.0);
                         let click_labels: Vec<&str> = config::ClipClickAction::ALL
@@ -2387,6 +2399,88 @@ impl App {
             ) {
                 *dirty = true;
             }
+            ui.add_space(10.0);
+            if setting_toggle_row(
+                ui,
+                "边缘推挤蓄力光弧",
+                "贴边继续推挤期间，在屏幕边缘显示随推力拱起的液态玻璃光弧，直观感知即将穿越。",
+                &mut cfg.edge_tension_effect,
+            ) {
+                *dirty = true;
+            }
+            ui.add_space(12.0);
+            // Phase 1：外观主题与全屏/按应用自动防误触
+            surface_well(ui, |ui| {
+                ui.label(medium_text("外观主题与自动防误触", 14.5));
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new("支持跟随系统自动切换浅色/深色液态玻璃；全屏游戏、视频或指定应用在前台时自动锁在本机。")
+                        .size(12.0)
+                        .color(muted()),
+                );
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("外观主题")
+                            .font(medium_font(13.0))
+                            .color(ink()),
+                    );
+                    ui.add_space(8.0);
+                    let theme_labels: Vec<&str> =
+                        config::ThemeMode::ALL.iter().map(|m| m.label()).collect();
+                    let theme_idx = config::ThemeMode::ALL
+                        .iter()
+                        .position(|m| *m == cfg.theme_mode);
+                    if let Some(chosen) = draw_segmented_pill(
+                        ui,
+                        &mut self.motion.theme_mode_pill,
+                        &theme_labels,
+                        theme_idx,
+                        Vec2::new(76.0, 26.0),
+                        now,
+                        reduced_motion,
+                    ) && let Some(&next_theme) = config::ThemeMode::ALL.get(chosen)
+                        && next_theme != cfg.theme_mode
+                    {
+                        cfg.theme_mode = next_theme;
+                        *dirty = true;
+                    }
+                });
+                ui.add_space(8.0);
+                if setting_toggle_row(
+                    ui,
+                    "全屏独占应用自动锁在本机",
+                    "检测到全屏游戏、全屏视频或演示应用在前台时，临时阻止边缘穿越；离开后自动恢复。",
+                    &mut cfg.auto_lock_fullscreen,
+                ) {
+                    *dirty = true;
+                }
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new(
+                        "按前台应用名称自动锁定（逗号分隔，如 Parsec, Moonlight, Valorant）",
+                    )
+                    .size(12.0)
+                    .color(muted()),
+                );
+                ui.add_space(4.0);
+                let resp = ui.add_sized(
+                    Vec2::new(ui.available_width(), 30.0),
+                    egui::TextEdit::singleline(&mut self.auto_lock_apps_draft)
+                        .hint_text("留空表示仅按全屏规则；不区分大小写子串匹配")
+                        .margin(egui::Margin::symmetric(10, 6)),
+                );
+                if resp.changed() {
+                    cfg.auto_lock_apps = self
+                        .auto_lock_apps_draft
+                        .split([',', '，', ';', '；'])
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .collect();
+                    *dirty = true;
+                }
+            });
         });
     }
 
@@ -2405,11 +2499,11 @@ impl App {
                         } else {
                             "手动启动"
                         },
-                        if self.autostart_on { GREEN } else { MUTED },
+                        if self.autostart_on { GREEN } else { muted() },
                         if self.autostart_on {
                             GREEN.gamma_multiply(0.10)
                         } else {
-                            TRACK
+                            track()
                         },
                     );
                 },
@@ -2418,7 +2512,7 @@ impl App {
             ui.label(
                 RichText::new("关闭窗口后继续驻留托盘运行，可随时从菜单栏暂停或退出。")
                     .size(12.5)
-                    .color(MUTED),
+                    .color(muted()),
             );
             ui.add_space(10.0);
             if setting_toggle_row(
@@ -2479,9 +2573,9 @@ impl App {
                         ui.spacing_mut().item_spacing.x = 8.0;
                         ui.label(medium_text("文件传输", 16.0));
                         if active_count > 0 {
-                            tag_pill(ui, &format!("进行中 {active_count}"), PURPLE, PURPLE_WASH);
+                            tag_pill(ui, &format!("进行中 {active_count}"), PURPLE, purple_wash());
                         } else {
-                            tag_pill(ui, "空闲", MUTED, TRACK);
+                            tag_pill(ui, "空闲", muted(), track());
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if compact_button(ui, "打开接收目录").clicked() {
@@ -2494,7 +2588,7 @@ impl App {
                 ui.label(
                     RichText::new("复制文件后切换到另一台电脑粘贴，大于 1 GB 会在发送前确认。")
                         .size(12.5)
-                        .color(MUTED),
+                        .color(muted()),
                 );
                 ui.add_space(10.0);
 
@@ -2508,7 +2602,7 @@ impl App {
                                 "跨屏复制并粘贴文件后，实时进度与大文件确认会显示在这里。",
                             )
                             .size(12.5)
-                            .color(MUTED),
+                            .color(muted()),
                         );
                         ui.add_space(4.0);
                     });
@@ -2526,16 +2620,16 @@ impl App {
                     let highlight = matches!(item.phase, Phase::Active | Phase::Confirm);
                     egui::Frame::new()
                         .fill(if highlight {
-                            PURPLE_WASH
+                            purple_wash()
                         } else {
-                            SURFACE_SUBTLE
+                            surface_subtle()
                         })
                         .stroke(Stroke::new(
                             1.0_f32,
                             if highlight {
-                                PURPLE_BORDER
+                                purple_border()
                             } else {
-                                BORDER_SUBTLE
+                                border_subtle()
                             },
                         ))
                         .corner_radius(12)
@@ -2549,7 +2643,7 @@ impl App {
                                     ui.spacing_mut().item_spacing.x = 7.0;
                                     ui.label(medium_text(&item.name, 14.0));
                                     tag_pill(ui, direction, PURPLE, Color32::WHITE);
-                                    tag_pill(ui, &human_size(item.total), MUTED, Color32::WHITE);
+                                    tag_pill(ui, &human_size(item.total), muted(), Color32::WHITE);
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         match item.phase {
                                             Phase::Active => {
@@ -2579,7 +2673,7 @@ impl App {
                                                 );
                                             }
                                             Phase::Cancelled => {
-                                                tag_pill(ui, "已取消", MUTED, TRACK);
+                                                tag_pill(ui, "已取消", muted(), track());
                                             }
                                             Phase::Confirm => {
                                                 tag_pill(
@@ -2652,7 +2746,7 @@ impl App {
                                         text.push_str(&format!(" · 剩余 {}", human_secs(eta)));
                                     }
                                     ui.label(
-                                        RichText::new(text).monospace().size(12.0).color(MUTED),
+                                        RichText::new(text).monospace().size(12.0).color(muted()),
                                     );
                                 }
                                 Phase::Failed => {
@@ -2663,7 +2757,7 @@ impl App {
                                     ui.label(
                                         RichText::new("检查连接后，重新复制文件并粘贴以重试。")
                                             .size(12.0)
-                                            .color(MUTED),
+                                            .color(muted()),
                                     );
                                 }
                                 Phase::Done | Phase::Cancelled => {}
@@ -2692,7 +2786,7 @@ impl App {
                                 let (outcome, outcome_fg, outcome_bg) = match item.outcome {
                                     Phase::Done => ("完成", GREEN, GREEN.gamma_multiply(0.10)),
                                     Phase::Failed => ("失败", ERROR, ERROR.gamma_multiply(0.10)),
-                                    _ => ("取消", MUTED, TRACK),
+                                    _ => ("取消", muted(), track()),
                                 };
                                 let direction = if item.dir == Dir::Send {
                                     "发送"
@@ -2706,7 +2800,7 @@ impl App {
                                         |ui| {
                                             ui.spacing_mut().item_spacing.x = 7.0;
                                             ui.label(medium_text(&item.name, 13.5));
-                                            tag_pill(ui, direction, MUTED, Color32::WHITE);
+                                            tag_pill(ui, direction, muted(), Color32::WHITE);
                                             ui.label(
                                                 RichText::new(format!(
                                                     "{} · {}",
@@ -2714,7 +2808,7 @@ impl App {
                                                     human_secs(item.secs)
                                                 ))
                                                 .size(12.0)
-                                                .color(MUTED),
+                                                .color(muted()),
                                             );
                                             ui.with_layout(
                                                 Layout::right_to_left(Align::Center),
@@ -2772,6 +2866,8 @@ impl App {
     fn draw_sharing(&mut self, ui: &mut egui::Ui, cfg: &mut Config, dirty: &mut bool) {
         self.draw_transfers(ui);
         ui.add_space(12.0);
+        self.draw_file_shelf(ui);
+        ui.add_space(12.0);
         let active_transfer = transfers::center().has_active();
         let now = ui.ctx().input(|input| input.time);
         let reduced_motion = self.motion.prefers_reduced_motion(now);
@@ -2798,7 +2894,7 @@ impl App {
                 |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     ui.label(medium_text("剪贴板工作台", 16.0));
-                    tag_pill(ui, &format!("{} 条", clips.len()), MUTED, TRACK);
+                    tag_pill(ui, &format!("{} 条", clips.len()), muted(), track());
                     if pinned_count > 0 {
                         tag_pill(
                             ui,
@@ -2834,7 +2930,7 @@ impl App {
                     "普通历史默认退出清空（可改保留 1/7/30 天）；收藏与常用短语本地持久保存，不受清空影响。",
                 )
                 .size(12.5)
-                .color(MUTED),
+                .color(muted()),
             );
             ui.add_space(10.0);
 
@@ -2864,7 +2960,7 @@ impl App {
                 ui.label(
                     RichText::new("普通历史保留")
                         .font(medium_font(12.5))
-                        .color(MUTED),
+                        .color(muted()),
                 );
                 let ret_labels: Vec<&str> = cliphist::ClipRetention::ALL
                     .iter()
@@ -2990,7 +3086,7 @@ impl App {
                             "没有找到匹配的剪贴板记录"
                         })
                         .font(medium_font(13.5))
-                        .color(INK.gamma_multiply(empty_alpha)),
+                        .color(ink().gamma_multiply(empty_alpha)),
                     );
                     ui.add_space(2.0);
                     ui.label(
@@ -2998,7 +3094,7 @@ impl App {
                             "连接设备后，跨机复制的文本、代码、颜色或截图缩略图会自动出现在这里。",
                         )
                         .size(12.5)
-                        .color(MUTED.gamma_multiply(empty_alpha)),
+                        .color(muted().gamma_multiply(empty_alpha)),
                     );
                     ui.add_space(4.0);
                 });
@@ -3037,9 +3133,9 @@ impl App {
                                         );
                                     }
                                     if entry.from_peer {
-                                        tag_pill(ui, "来自对端", PURPLE, PURPLE_WASH);
+                                        tag_pill(ui, "来自对端", PURPLE, purple_wash());
                                     } else if !entry.phrase {
-                                        tag_pill(ui, "本机发出", INK, Color32::WHITE);
+                                        tag_pill(ui, "本机发出", ink(), Color32::WHITE);
                                     }
                                     if let cliphist::SemanticKind::Link { domain } = &entry.semantic
                                     {
@@ -3053,7 +3149,7 @@ impl App {
                                         ))
                                         .monospace()
                                         .size(11.5)
-                                        .color(MUTED),
+                                        .color(muted()),
                                     );
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         ui.spacing_mut().item_spacing.x = 5.0;
@@ -3089,7 +3185,7 @@ impl App {
                                                     Some((entry.id, false, false));
                                             }
                                         } else {
-                                            tag_pill(ui, "仅预览", MUTED, TRACK);
+                                            tag_pill(ui, "仅预览", muted(), track());
                                         }
                                     });
                                 },
@@ -3137,7 +3233,7 @@ impl App {
                                             ui.painter().rect_stroke(
                                                 rect,
                                                 8.0,
-                                                Stroke::new(1.0_f32, BORDER),
+                                                Stroke::new(1.0_f32, border()),
                                                 egui::StrokeKind::Inside,
                                             );
                                         }
@@ -3152,7 +3248,7 @@ impl App {
                                                 RichText::new(human_size(entry.bytes as u64))
                                                     .monospace()
                                                     .size(12.0)
-                                                    .color(MUTED),
+                                                    .color(muted()),
                                             );
                                         });
                                     });
@@ -3171,17 +3267,20 @@ impl App {
                                         ui.painter().rect_stroke(
                                             rect,
                                             6.0,
-                                            Stroke::new(1.0_f32, BORDER),
+                                            Stroke::new(1.0_f32, border()),
                                             egui::StrokeKind::Inside,
                                         );
                                         ui.label(
-                                            RichText::new(label).monospace().size(13.5).color(INK),
+                                            RichText::new(label)
+                                                .monospace()
+                                                .size(13.5)
+                                                .color(ink()),
                                         );
                                     });
                                 }
                                 cliphist::SemanticKind::Code => {
                                     egui::Frame::new()
-                                        .fill(TRACK)
+                                        .fill(track())
                                         .corner_radius(8)
                                         .inner_margin(egui::Margin::symmetric(10, 6))
                                         .show(ui, |ui| {
@@ -3190,7 +3289,7 @@ impl App {
                                                 RichText::new(&entry.excerpt)
                                                     .monospace()
                                                     .size(12.0)
-                                                    .color(INK),
+                                                    .color(ink()),
                                             );
                                         });
                                 }
@@ -3200,7 +3299,7 @@ impl App {
                                     );
                                 }
                                 cliphist::SemanticKind::PlainText => {
-                                    ui.label(RichText::new(&entry.excerpt).size(13.5).color(INK));
+                                    ui.label(RichText::new(&entry.excerpt).size(13.5).color(ink()));
                                 }
                             }
                             if let Some((edit_id, draft)) = &mut self.clip_editing_note
@@ -3229,7 +3328,7 @@ impl App {
                                 ui.label(
                                     RichText::new(format!("备注：{note}"))
                                         .size(12.0)
-                                        .color(MUTED),
+                                        .color(muted()),
                                 );
                             }
                         });
@@ -3259,6 +3358,106 @@ impl App {
         }
     }
 
+    fn draw_file_shelf(&mut self, ui: &mut egui::Ui) {
+        let items = crate::shelf::snapshot(self.ui_preview);
+        let connected = self.handle.status.connected() || self.ui_preview;
+        let mut pending_send: Option<Vec<PathBuf>> = None;
+
+        card(ui, "", "", |ui| {
+            ui.allocate_ui_with_layout(
+                Vec2::new(ui.available_width(), 30.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.label(medium_text("零拷贝文件中转架", 16.0));
+                    tag_pill(ui, &format!("{} 项", items.len()), muted(), track());
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if !items.is_empty() && compact_button(ui, "清空引用").clicked() {
+                            crate::shelf::clear();
+                        }
+                        let sendable: Vec<PathBuf> = items
+                            .iter()
+                            .filter(|s| !s.missing && !s.is_dir)
+                            .map(|s| s.path.clone())
+                            .collect();
+                        if connected
+                            && !sendable.is_empty()
+                            && compact_button(ui, "全部发往对端").clicked()
+                        {
+                            pending_send = Some(sendable);
+                        }
+                    });
+                },
+            );
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new(
+                    "把文件拖到本窗口或顶部液态玻璃胶囊即可暂存（仅保留路径引用，不复制原文件），切到需要时一键直传对端。",
+                )
+                .size(12.5)
+                .color(muted()),
+            );
+            ui.add_space(10.0);
+            if items.is_empty() {
+                surface_well(ui, |ui| {
+                    ui.label(medium_text("中转架为空", 13.5));
+                    ui.add_space(2.0);
+                    ui.label(
+                        RichText::new("从访达 / 资源管理器把任意文件拖到这里或顶部胶囊即可加入。")
+                            .size(12.0)
+                            .color(muted()),
+                    );
+                });
+            } else {
+                for (idx, item) in items.iter().enumerate() {
+                    if idx > 0 {
+                        ui.add_space(6.0);
+                    }
+                    surface_well(ui, |ui| {
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(ui.available_width(), 28.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                ui.label(medium_text(&item.name, 13.5));
+                                if item.missing {
+                                    tag_pill(ui, "原文件已移动", ERROR, ERROR.gamma_multiply(0.12));
+                                } else if item.is_dir {
+                                    tag_pill(ui, "文件夹", muted(), track());
+                                } else {
+                                    ui.label(
+                                        RichText::new(human_size(item.size))
+                                            .monospace()
+                                            .size(12.0)
+                                            .color(muted()),
+                                    );
+                                }
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                    if compact_button(ui, "移除").clicked() {
+                                        crate::shelf::remove(item.id);
+                                    }
+                                    if connected
+                                        && !item.missing
+                                        && !item.is_dir
+                                        && compact_button(ui, "发往对端").clicked()
+                                    {
+                                        pending_send = Some(vec![item.path.clone()]);
+                                    }
+                                });
+                            },
+                        );
+                    });
+                }
+            }
+        });
+
+        if let Some(paths) = pending_send {
+            self.send_shelf_paths(paths);
+        }
+    }
+
     fn draw_about(&mut self, ui: &mut egui::Ui, cfg: &mut Config, _dirty: &mut bool) {
         let now = ui.ctx().input(|input| input.time);
         let reduced_motion = self.motion.prefers_reduced_motion(now);
@@ -3267,9 +3466,9 @@ impl App {
         let (status_label, status_fg, status_bg) = if connected {
             ("已连接", GREEN, GREEN.gamma_multiply(0.10))
         } else if running {
-            ("等待连接", PURPLE, PURPLE_WASH)
+            ("等待连接", PURPLE, purple_wash())
         } else {
-            ("未连接", MUTED, TRACK)
+            ("未连接", muted(), track())
         };
         let port = cfg.port.unwrap_or(config::DEFAULT_PEER_PORT);
         let addresses = local_network::connection_addresses(&self.local_ips, port);
@@ -3323,7 +3522,7 @@ impl App {
                     "打包最近 7 天日志、设备配置与版本信息到桌面，便于排查连接或权限问题。",
                 )
                 .size(12.5)
-                .color(MUTED),
+                .color(muted()),
             );
             ui.add_space(10.0);
 
@@ -3339,10 +3538,10 @@ impl App {
             );
             let draw_metric = |ui: &mut egui::Ui, label: &str, value: &str, mono: bool| {
                 surface_well(ui, |ui| {
-                    ui.label(RichText::new(label).size(11.5).color(MUTED));
+                    ui.label(RichText::new(label).size(11.5).color(muted()));
                     ui.add_space(3.0);
                     if mono {
-                        ui.label(RichText::new(value).monospace().size(13.0).color(INK));
+                        ui.label(RichText::new(value).monospace().size(13.0).color(ink()));
                     } else {
                         ui.label(medium_text(value, 13.5));
                     }
@@ -3403,10 +3602,10 @@ impl App {
                         ui,
                         &format!("v{}", env!("CARGO_PKG_VERSION")),
                         PURPLE,
-                        PURPLE_WASH,
+                        purple_wash(),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        tag_pill(ui, "Rust · egui 原生界面", MUTED, TRACK);
+                        tag_pill(ui, "Rust · egui 原生界面", muted(), track());
                     });
                 },
             );
@@ -3418,26 +3617,26 @@ impl App {
                         RichText::new("Bundle ID: com.fesilent.mouse")
                             .monospace()
                             .size(12.0)
-                            .color(MUTED),
+                            .color(muted()),
                     );
                     ui.label(
                         RichText::new(format!("通信协议: QUIC / TLS · UDP {port}"))
                             .monospace()
                             .size(12.0)
-                            .color(MUTED),
+                            .color(muted()),
                     );
                 });
                 ui.add_space(6.0);
                 ui.label(
                     RichText::new("基于 Yujay-Z / MouseShare 的 Fork，保留原作者署名与项目来源。")
                         .size(13.0)
-                        .color(INK),
+                        .color(ink()),
                 );
                 ui.add_space(2.0);
                 ui.label(
                     RichText::new("上游尚未附加开源许可证，来源与权利边界详见仓库 NOTICE.md。")
                         .size(12.0)
-                        .color(MUTED),
+                        .color(muted()),
                 );
             });
             ui.add_space(10.0);
@@ -3519,7 +3718,7 @@ impl App {
                             ui.label(RichText::new("确认新设备").size(19.0).strong());
                             ui.add_space(4.0);
                             ui.label("请核对两台电脑上的配对码是否一致。");
-                            ui.label(RichText::new(&address).small().monospace().color(MUTED));
+                            ui.label(RichText::new(&address).small().monospace().color(muted()));
                             ui.add_space(12.0);
                             ui.label(RichText::new(&sas).monospace().size(34.0).color(PURPLE));
                             ui.add_space(12.0);
@@ -3659,7 +3858,7 @@ impl App {
                             ui.label(
                                 RichText::new("本机身份与其他设置会保留。")
                                     .small()
-                                    .color(MUTED),
+                                    .color(muted()),
                             );
                             ui.add_space(12.0);
                             ui.add_enabled_ui(open, |ui| {
@@ -3769,7 +3968,7 @@ fn shortcut_editor(
             |ui| {
                 ui.label(medium_text(label, 13.5));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    tag_pill(ui, &shortcut.label(), PURPLE, PURPLE_WASH);
+                    tag_pill(ui, &shortcut.label(), PURPLE, purple_wash());
                 });
             },
         );
@@ -3802,7 +4001,7 @@ fn shortcut_editor(
                     3 => (true, false, false, true),
                     _ => (true, true, false, false),
                 };
-                ui.label(RichText::new("+").size(13.0).color(MUTED));
+                ui.label(RichText::new("+").size(13.0).color(muted()));
                 egui::ComboBox::from_id_salt((label, "key"))
                     .width(74.0)
                     .selected_text(shortcut.label().rsplit(" + ").next().unwrap_or("空格"))
@@ -4015,7 +4214,7 @@ fn draw_screen(
         panel
     };
     let bezel = glass_area.shrink(3.5);
-    painter.rect_filled(bezel, 9.5, SURFACE_SUBTLE);
+    painter.rect_filled(bezel, 9.5, surface_subtle());
     painter.rect_stroke(
         panel,
         13,
@@ -4029,12 +4228,17 @@ fn draw_screen(
     // 屏内主标题与胶囊（过长时按宽度截断）
     let center = glass_area.center();
     let max_text_w = (glass_area.width() - 16.0).max(40.0);
-    let title_galley = painter.layout(visual.title.to_owned(), medium_font(15.0), INK, max_text_w);
+    let title_galley = painter.layout(
+        visual.title.to_owned(),
+        medium_font(15.0),
+        ink(),
+        max_text_w,
+    );
     let title_galley = if title_galley.rows.len() > 1 {
         let mut job = egui::text::LayoutJob::simple_singleline(
             visual.title.to_owned(),
             medium_font(15.0),
-            INK,
+            ink(),
         );
         job.wrap = egui::text::TextWrapping::truncate_at_width(max_text_w);
         painter.layout_job(job)
@@ -4046,13 +4250,13 @@ fn draw_screen(
             title_galley.size().x * 0.5,
             12.0 + title_galley.size().y * 0.5,
         );
-    painter.galley(title_pos, title_galley, INK);
+    painter.galley(title_pos, title_galley, ink());
 
     let badge_center = center + Vec2::new(0.0, 15.0);
     let idle_alpha = 1.0 - (active_weight / 0.45).clamp(0.0, 1.0);
     let active_alpha = ((active_weight - 0.55) / 0.45).clamp(0.0, 1.0);
     let badge_text_w = painter
-        .layout_no_wrap(visual.badge.to_owned(), medium_font(11.5), MUTED)
+        .layout_no_wrap(visual.badge.to_owned(), medium_font(11.5), muted())
         .size()
         .x
         .max(48.0);
@@ -4061,7 +4265,7 @@ fn draw_screen(
     painter.rect_filled(
         badge_rect,
         11.0,
-        motion::lerp_color(TRACK, PURPLE_WASH, active_weight),
+        motion::lerp_color(track(), purple_wash(), active_weight),
     );
     if idle_alpha > 0.01 {
         painter.text(
@@ -4069,7 +4273,7 @@ fn draw_screen(
             egui::Align2::CENTER_CENTER,
             visual.badge,
             medium_font(11.5),
-            MUTED.gamma_multiply(idle_alpha),
+            muted().gamma_multiply(idle_alpha),
         );
     }
     if active_alpha > 0.01 {
@@ -4087,7 +4291,7 @@ fn draw_screen(
         egui::Align2::CENTER_CENTER,
         visual.role,
         FontId::proportional(12.5),
-        MUTED,
+        muted(),
     );
 }
 

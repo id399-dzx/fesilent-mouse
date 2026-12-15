@@ -44,8 +44,8 @@ impl App {
                     tag_pill(
                         ui,
                         &format!("{} 台", cfg.devices.records.len()),
-                        MUTED,
-                        TRACK,
+                        muted(),
+                        track(),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let add_resp = ui
@@ -66,7 +66,7 @@ impl App {
             ui.label(
                 RichText::new("点「连接」切换目标；点「编辑」修改名称、方位与对齐。")
                     .size(12.5)
-                    .color(MUTED),
+                    .color(muted()),
             );
             ui.add_space(10.0);
             self.draw_local_device_row(ui, cfg, dirty);
@@ -84,7 +84,7 @@ impl App {
                     ui.label(
                         RichText::new("完成首次配对后，设备名称、地址与屏幕方位会保存在这里。")
                             .size(12.5)
-                            .color(MUTED.gamma_multiply(empty_alpha)),
+                            .color(muted().gamma_multiply(empty_alpha)),
                     );
                 });
             }
@@ -123,16 +123,16 @@ impl App {
                             let open = editing.as_deref() == Some(record.fingerprint.as_str());
                             egui::Frame::new()
                                 .fill(if selected {
-                                    PURPLE_WASH
+                                    purple_wash()
                                 } else {
-                                    SURFACE_SUBTLE
+                                    surface_subtle()
                                 })
                                 .stroke(Stroke::new(
                                     1.0_f32,
                                     if selected {
-                                        PURPLE_BORDER
+                                        purple_border()
                                     } else {
-                                        BORDER_SUBTLE
+                                        border_subtle()
                                     },
                                 ))
                                 .corner_radius(12)
@@ -211,8 +211,8 @@ impl App {
             .unwrap_or(false);
         let name = cfg.local_display_name();
         egui::Frame::new()
-            .fill(SURFACE_SUBTLE)
-            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+            .fill(surface_subtle())
+            .stroke(Stroke::new(1.0_f32, border_subtle()))
             .corner_radius(12)
             .inner_margin(egui::Margin::symmetric(12, 10))
             .show(ui, |ui| {
@@ -240,7 +240,7 @@ impl App {
                             if computer != name {
                                 parts.push(format!("电脑名 {computer}"));
                             }
-                            ui.label(RichText::new(parts.join(" · ")).size(12.0).color(MUTED));
+                            ui.label(RichText::new(parts.join(" · ")).size(12.0).color(muted()));
                         });
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if compact_button(ui, if editing { "完成" } else { "重命名" }).clicked()
@@ -326,7 +326,7 @@ impl App {
                 ui.painter().circle_filled(
                     dot.center(),
                     3.5,
-                    if selected { PURPLE } else { BORDER },
+                    if selected { PURPLE } else { border() },
                 );
                 let name = ui
                     .add(
@@ -344,7 +344,7 @@ impl App {
                 tag_pill(
                     ui,
                     side_label(record.placement.map(|place| place.side)),
-                    MUTED,
+                    muted(),
                     Color32::WHITE,
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -377,14 +377,14 @@ impl App {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             if let Some(model) = &model {
-                ui.label(RichText::new(&model.name).size(12.0).color(INK));
-                ui.label(RichText::new("·").size(12.0).color(MUTED));
+                ui.label(RichText::new(&model.name).size(12.0).color(ink()));
+                ui.label(RichText::new("·").size(12.0).color(muted()));
             }
             let summary = match &record.address {
                 Some(address) => RichText::new(address).monospace().size(12.0),
                 None => RichText::new("局域网自动发现 · 按设备身份连接").size(12.0),
             };
-            ui.label(summary.color(MUTED));
+            ui.label(summary.color(muted()));
         });
         toggle
     }
@@ -409,7 +409,7 @@ impl App {
         ui.painter().hline(
             ui.max_rect().x_range(),
             rule_y,
-            Stroke::new(1.0_f32, BORDER_SUBTLE),
+            Stroke::new(1.0_f32, border_subtle()),
         );
         ui.add_space(10.0);
 
@@ -518,7 +518,7 @@ impl App {
                 "对端屏幕在本机的哪一侧，鼠标就从哪条边穿过去。".to_owned()
             };
             ui.add_space(2.0);
-            ui.label(RichText::new(hint).size(11.5).color(MUTED));
+            ui.label(RichText::new(hint).size(11.5).color(muted()));
         });
 
         // —— 对齐 ——
@@ -616,12 +616,12 @@ impl App {
                     }
                 };
                 ui.add_space(4.0);
-                ui.label(RichText::new(text).size(11.5).color(MUTED));
+                ui.label(RichText::new(text).size(11.5).color(muted()));
                 if estimate {
                     ui.label(
                         RichText::new("尚未与这台设备连接过，屏幕比例按 1920×1080 预估。")
                             .size(11.0)
-                            .color(MUTED.gamma_multiply(0.8)),
+                            .color(muted().gamma_multiply(0.8)),
                     );
                 }
             });
@@ -810,12 +810,12 @@ impl App {
                 |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     ui.label(medium_text("附近的设备", 16.0));
-                    tag_pill(ui, &format!("{} 台", peers.len()), MUTED, TRACK);
+                    tag_pill(ui, &format!("{} 台", peers.len()), muted(), track());
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let (text, color) = if running {
                             ("正在局域网中搜索", GREEN)
                         } else {
-                            ("启用互控后开始搜索", MUTED)
+                            ("启用互控后开始搜索", muted())
                         };
                         ui.label(RichText::new(text).size(12.0).color(color));
                         let (dot, _) =
@@ -839,7 +839,7 @@ impl App {
                     "同一局域网里打开了 Fesilent Mouse 的电脑会出现在这里；配对需两台各点一次并核对配对码。",
                 )
                 .size(12.5)
-                .color(MUTED),
+                .color(muted()),
             );
             ui.add_space(10.0);
             if peers.is_empty() {
@@ -851,7 +851,7 @@ impl App {
                             "互控已暂停，暂不搜索附近设备。"
                         })
                         .size(12.5)
-                        .color(MUTED),
+                        .color(muted()),
                     );
                 });
                 return;
@@ -870,16 +870,16 @@ impl App {
                 ui.push_id(&peer.device_id, |ui| {
                     egui::Frame::new()
                         .fill(if is_current {
-                            PURPLE_WASH
+                            purple_wash()
                         } else {
-                            SURFACE_SUBTLE
+                            surface_subtle()
                         })
                         .stroke(Stroke::new(
                             1.0_f32,
                             if is_current {
-                                PURPLE_BORDER
+                                purple_border()
                             } else {
-                                BORDER_SUBTLE
+                                border_subtle()
                             },
                         ))
                         .corner_radius(12)
@@ -919,13 +919,13 @@ impl App {
                                             } else if pairing_this {
                                                 tag_pill(ui, "等待配对", PURPLE, Color32::WHITE);
                                             } else {
-                                                tag_pill(ui, "未配对", MUTED, Color32::WHITE);
+                                                tag_pill(ui, "未配对", muted(), Color32::WHITE);
                                             }
                                         });
                                         ui.label(
                                             RichText::new(nearby_summary(peer))
                                                 .size(12.0)
-                                                .color(MUTED),
+                                                .color(muted()),
                                         );
                                     });
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1269,7 +1269,7 @@ fn editor_row(ui: &mut egui::Ui, title: &str, content: impl FnOnce(&mut egui::Ui
             egui::Align2::LEFT_CENTER,
             title,
             medium_font(12.5),
-            MUTED,
+            muted(),
         );
         ui.vertical(|ui| {
             ui.set_width(ui.available_width());
@@ -1332,7 +1332,7 @@ fn alignment_preview(
     painter.rect_stroke(
         rect,
         10.0,
-        Stroke::new(1.0_f32, BORDER_SUBTLE),
+        Stroke::new(1.0_f32, border_subtle()),
         egui::StrokeKind::Inside,
     );
 
@@ -1412,7 +1412,7 @@ fn alignment_preview(
         egui::Align2::CENTER_CENTER,
         "本机",
         FontId::proportional(11.0),
-        MUTED,
+        muted(),
     );
     let (px, py) = place(current);
     let peer_rect = to_screen(px, py, pw, ph);

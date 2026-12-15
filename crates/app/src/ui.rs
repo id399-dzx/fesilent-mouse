@@ -210,7 +210,38 @@ struct GlutinWindowContext {
     native_material: bool,
 }
 
-/// 在 macOS 窗口内容之下铺系统原生毛玻璃；其他平台或失败时返回 false。
+/// 查询当前是否应使用深色液态玻璃主题（支持显式浅/深色与跟随系统）。
+fn effective_dark_mode(mode: config::ThemeMode) -> bool {
+    if ui_preview_enabled()
+        && let Ok(v) = std::env::var("FESILENT_UI_PREVIEW_THEME")
+    {
+        match v.trim() {
+            "dark" => return true,
+            "light" => return false,
+            _ => {}
+        }
+    }
+    match mode {
+        config::ThemeMode::Light => false,
+        config::ThemeMode::Dark => true,
+        config::ThemeMode::System => {
+            #[cfg(target_os = "macos")]
+            {
+                ms_platform_macos::window::system_prefers_dark()
+            }
+            #[cfg(target_os = "windows")]
+            {
+                ms_platform_windows::window::system_prefers_dark()
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            {
+                false
+            }
+        }
+    }
+}
+
+/// 在 macOS 窗口内容之下铺系统原生毛玻璃；在 Windows 11 上启用原生 Mica 材质与沉浸标题栏。
 fn install_native_material(window: &Window) -> bool {
     #[cfg(target_os = "macos")]
     {
@@ -222,10 +253,46 @@ fn install_native_material(window: &Window) -> bool {
         }
         false
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        use winit::raw_window_handle::RawWindowHandle;
+        if let Ok(handle) = window.window_handle()
+            && let RawWindowHandle::Win32(win32) = handle.as_raw()
+        {
+            let dark = ms_platform_windows::window::system_prefers_dark();
+            return ms_platform_windows::window::install_window_material(win32.hwnd.get(), dark);
+        }
+        false
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = window;
         false
+    }
+}
+
+fn apply_main_window_dark_native(window: &Window, dark: bool) {
+    #[cfg(target_os = "macos")]
+    {
+        use winit::raw_window_handle::RawWindowHandle;
+        if let Ok(handle) = window.window_handle()
+            && let RawWindowHandle::AppKit(appkit) = handle.as_raw()
+        {
+            ms_platform_macos::window::set_window_appearance_dark(appkit.ns_view.as_ptr(), dark);
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use winit::raw_window_handle::RawWindowHandle;
+        if let Ok(handle) = window.window_handle()
+            && let RawWindowHandle::Win32(win32) = handle.as_raw()
+        {
+            ms_platform_windows::window::set_window_dark_mode(win32.hwnd.get(), dark);
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (window, dark);
     }
 }
 
@@ -940,6 +1007,8 @@ enum UserEvent {
     TrayActivity(TrayActivity),
     /// 光标刚穿过屏幕边界，落点为本机平台坐标：播放穿越提示。
     Crossing(f64, f64),
+    /// 边缘推挤蓄力实时进度（Phase 3：0.0 表示松手收起，0..=1.0 拉伸液态光弧）。
+    EdgeTension(f64, f64, f32),
     /// 跨屏拖放图标状态（T-508）。
     DragBadge(crate::status::DragBadgeState),
     /// 快捷键或托盘切换顶部液态玻璃快捷胶囊。
@@ -1009,6 +1078,8 @@ struct App {
     clip_phrase_note: String,
     clip_editing_note: Option<(u64, String)>,
     clip_thumbs: std::collections::HashMap<u64, egui::TextureHandle>,
+    /// 按前台应用自动锁定规则的文本编辑草稿（逗号分隔）。
+    auto_lock_apps_draft: String,
     section: views::Section,
     motion: views::MotionState,
     manual_connection: bool,
@@ -1109,6 +1180,19 @@ impl App {
                 _ => {}
             }
         }
+        let auto_lock_apps_draft = config
+            .lock()
+            .map(|c| c.auto_lock_apps.join(", "))
+            .unwrap_or_default();
+        // 初始化零拷贝文件中转架（File Shelf）；预览模式注入虚构样例不落盘。
+        crate::shelf::init(
+            (!ui_preview)
+                .then(crate::shelf::default_storage_path)
+                .flatten(),
+        );
+        if ui_preview {
+            crate::shelf::seed_preview_samples();
+        }
         // 初始化跨机剪贴板工作台（容量、保留策略、收藏持久化目录；预览模式纯内存）。
         {
             let (cap, retention) = config
@@ -1157,6 +1241,7 @@ impl App {
             clip_phrase_note: String::new(),
             clip_editing_note: None,
             clip_thumbs: std::collections::HashMap::new(),
+            auto_lock_apps_draft,
             section: views::Section::Connection,
             motion: views::MotionState::new(),
             manual_connection,
@@ -1384,6 +1469,8 @@ impl App {
             unsafe {
                 if gl_window.native_material {
                     gl.clear_color(0.0, 0.0, 0.0, 0.0);
+                } else if views::is_dark_theme() {
+                    gl.clear_color(0.055, 0.067, 0.102, 1.0);
                 } else {
                     gl.clear_color(0.961, 0.965, 0.973, 1.0);
                 }
@@ -1452,7 +1539,14 @@ impl App {
         {
             egui_glow.egui_ctx.set_zoom_factor(zoom);
         }
-        views::install_theme(&egui_glow.egui_ctx, gl_window.native_material);
+        let dark = effective_dark_mode(
+            self.config
+                .lock()
+                .map(|c| c.theme_mode)
+                .unwrap_or(config::ThemeMode::System),
+        );
+        apply_main_window_dark_native(gl_window.window(), dark);
+        views::install_theme(&egui_glow.egui_ctx, gl_window.native_material, dark);
 
         // egui 请求重绘 → 经 proxy 转成 UserEvent::Repaint
         let proxy = self.proxy.clone();
@@ -1560,7 +1654,10 @@ impl App {
             .iter()
             .map(|r| (r.fingerprint.clone(), r.name.clone()))
             .collect();
+        let dark = effective_dark_mode(cfg.theme_mode);
+        let shelf_items = crate::shelf::snapshot(self.ui_preview);
         status_capsule::CapsuleSnapshot {
+            dark,
             mode: cfg.capsule_mode,
             click_action: cfg.clip_click_action,
             shortcut_label: cfg.capsule_shortcut.label(),
@@ -1568,10 +1665,12 @@ impl App {
             phase: self.handle.status.phase(),
             control_state: self.handle.status.control_state(),
             locked: self.handle.status.local_locked(),
+            auto_lock_reason: self.handle.status.auto_lock_reason(),
             rtt_ms: self.handle.status.rtt_ms(),
             active_device_id: active_id,
             active_device_name: active_name,
             devices,
+            shelf_items,
         }
     }
 
@@ -1737,6 +1836,107 @@ impl App {
             CapsuleAction::CancelTransfer(id) => {
                 transfers::center().cancel(id);
             }
+            CapsuleAction::SendShelfFile(id) => {
+                self.send_shelf_paths(crate::shelf::path_by_id(id).into_iter().collect());
+            }
+            CapsuleAction::SendAllShelf => {
+                self.send_shelf_paths(crate::shelf::all_sendable_paths());
+            }
+        }
+    }
+
+    /// 将文件中转架选定文件通过既有 QUIC 后台通道直传对端。
+    pub(super) fn send_shelf_paths(&mut self, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        let (mode, toasts_on) = self
+            .config
+            .lock()
+            .map(|c| (c.capsule_mode, c.capsule_toasts))
+            .unwrap_or((config::CapsuleMode::AlwaysVisible, true));
+        if self.ui_preview {
+            let msg = format!("预览模式：已模拟发送 {} 个中转架文件。", paths.len());
+            self.settings_notice = Some((msg.clone(), std::time::Instant::now()));
+            if toasts_on && let Some(capsule) = self.status_capsule.as_mut() {
+                capsule.show_toast(
+                    status_capsule::CapsuleToast::info(
+                        "中转架",
+                        "预览发送",
+                        msg,
+                        egui::Color32::from_rgb(79, 70, 229),
+                    ),
+                    mode,
+                );
+            }
+            return;
+        }
+        if !self.handle.status.connected() {
+            self.form_error = Some("请先连接对端设备，再发送中转架文件。".into());
+            return;
+        }
+        let count = paths.len();
+        self.handle.status.queue_shelf_send(paths);
+        if toasts_on && let Some(capsule) = self.status_capsule.as_mut() {
+            capsule.show_toast(
+                status_capsule::CapsuleToast::info(
+                    "发送中",
+                    "开始发送中转架文件",
+                    format!("正在发往对端（{count} 个文件）"),
+                    egui::Color32::from_rgb(79, 70, 229),
+                ),
+                mode,
+            );
+        }
+    }
+
+    pub(super) fn sync_theme_from_config(&mut self) {
+        let mode = self
+            .config
+            .lock()
+            .map(|c| c.theme_mode)
+            .unwrap_or(config::ThemeMode::System);
+        let dark = effective_dark_mode(mode);
+        if let (Some(egui_glow), Some(gl_window)) = (&self.egui_glow, &self.gl_window) {
+            apply_main_window_dark_native(gl_window.window(), dark);
+            views::install_theme(&egui_glow.egui_ctx, gl_window.native_material, dark);
+            gl_window.window().request_redraw();
+        }
+        if let Some(capsule) = self.status_capsule.as_mut() {
+            capsule.request_frame();
+        }
+    }
+
+    fn update_edge_tension(&mut self, event_loop: &ActiveEventLoop, x: f64, y: f64, tension: f32) {
+        let enabled = self
+            .config
+            .lock()
+            .map(|c| c.edge_tension_effect)
+            .unwrap_or(true);
+        if !enabled || self.crossing_overlay_failed {
+            return;
+        }
+        if tension <= 0.01 && self.crossing_overlay.is_none() {
+            return;
+        }
+        if self.crossing_overlay.is_none() {
+            // SAFETY: 在事件循环回调（主线程、循环活跃）中创建浮层 GL 上下文。
+            match unsafe { crossing_overlay::CrossingOverlay::new(event_loop) } {
+                Ok(overlay) => {
+                    self.crossing_overlay = Some(overlay);
+                    self.current_overlay = Some(OverlayKind::Crossing);
+                }
+                Err(error) => {
+                    tracing::warn!(target: "mouseshare::ui", %error, "穿越/蓄力浮层不可用，本次运行不再尝试");
+                    self.crossing_overlay_failed = true;
+                    self.current_overlay = Some(OverlayKind::Crossing);
+                    return;
+                }
+            }
+        }
+        let reduced = prefers_reduced_motion_now();
+        if let Some(overlay) = self.crossing_overlay.as_mut() {
+            overlay.set_tension(x, y, tension, reduced);
         }
     }
 
@@ -1985,6 +2185,20 @@ impl ApplicationHandler<UserEvent> for App {
                     w.resize(size);
                 }
             }
+            WindowEvent::DroppedFile(path) => {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "文件".into());
+                let _ = crate::shelf::add_paths([path]);
+                self.settings_notice = Some((
+                    format!("已加入零拷贝文件中转架：{name}"),
+                    std::time::Instant::now(),
+                ));
+                if let Some(w) = &self.gl_window {
+                    w.window().request_redraw();
+                }
+            }
             other => {
                 let resp = match (self.egui_glow.as_mut(), self.gl_window.as_ref()) {
                     (Some(eg), Some(w)) => Some(eg.on_window_event(w.window(), &other)),
@@ -2014,6 +2228,9 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             UserEvent::Crossing(x, y) => self.play_crossing(event_loop, x, y),
+            UserEvent::EdgeTension(x, y, tension) => {
+                self.update_edge_tension(event_loop, x, y, tension)
+            }
             UserEvent::DragBadge(files) => self.show_drag_badge(event_loop, files),
             UserEvent::ToggleCapsule => {
                 self.ensure_status_capsule(event_loop);
@@ -2355,6 +2572,14 @@ pub fn run(
                     let _ = proxy.send_event(UserEvent::ToggleCapsule);
                 }
             })));
+        let tension_proxy = std::sync::Mutex::new(proxy.clone());
+        app.handle
+            .status
+            .set_tension_listener(Some(Box::new(move |x, y, t| {
+                if let Ok(proxy) = tension_proxy.lock() {
+                    let _ = proxy.send_event(UserEvent::EdgeTension(x, y, t));
+                }
+            })));
         let clip_proxy = std::sync::Mutex::new(proxy.clone());
         cliphist::set_listener(Some(Box::new(move |notice| {
             if let Ok(proxy) = clip_proxy.lock() {
@@ -2419,16 +2644,26 @@ fn spawn_transfer_watcher(proxy: EventLoopProxy<UserEvent>, status: Arc<ConnStat
             let locked_now = status.local_locked();
             if locked_now != locked_shown {
                 locked_shown = locked_now;
-                let (title, detail, accent_kind) = if locked_now {
-                    ("已锁在本机", "暂时锁定，鼠标不会穿越到对端", 2)
+                let auto_why = status.auto_lock_reason();
+                let (badge, title, detail, accent_kind) = if locked_now {
+                    if let Some(reason) = auto_why {
+                        ("自动锁定", "已自动锁在本机", reason, 2)
+                    } else {
+                        (
+                            "锁定",
+                            "已锁在本机",
+                            "暂时锁定，鼠标不会穿越到对端".into(),
+                            2,
+                        )
+                    }
                 } else {
-                    ("已解除锁定", "恢复边缘穿越与跨屏互控", 1)
+                    ("已解锁", "已解除锁定", "恢复边缘穿越与跨屏互控".into(), 1)
                 };
                 if proxy
                     .send_event(UserEvent::CapsuleNotice {
-                        badge: "锁定".into(),
+                        badge: badge.into(),
                         title: title.into(),
-                        detail: detail.into(),
+                        detail,
                         accent_kind,
                     })
                     .is_err()

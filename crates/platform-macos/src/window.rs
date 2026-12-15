@@ -173,6 +173,190 @@ pub fn configure_drop_catcher(ns_view: *mut c_void) -> bool {
     true
 }
 
+/// 查询 macOS 当前系统外观是否为深色模式（`NSUserDefaults.AppleInterfaceStyle == "Dark"`）。
+pub fn system_prefers_dark() -> bool {
+    use objc2::runtime::AnyObject;
+    use objc2::{class, msg_send};
+    use objc2_foundation::NSString;
+
+    // SAFETY: AppKit/Foundation 已链接；读取 `NSUserDefaults.standardUserDefaults` 只读键值。
+    unsafe {
+        let defaults: *mut AnyObject = msg_send![class!(NSUserDefaults), standardUserDefaults];
+        if defaults.is_null() {
+            return false;
+        }
+        let key = NSString::from_str("AppleInterfaceStyle");
+        let val: *mut NSString = msg_send![defaults, stringForKey: &*key];
+        if val.is_null() {
+            return false;
+        }
+        (*val).to_string().eq_ignore_ascii_case("Dark")
+    }
+}
+
+/// 动态切换指定窗口的浅色/深色原生外观（同步改变底层 `NSVisualEffectView` 的浅/深磨砂玻璃）。
+pub fn set_window_appearance_dark(ns_view: *mut c_void, dark: bool) {
+    use objc2_app_kit::{
+        NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
+    };
+
+    if ns_view.is_null() {
+        return;
+    }
+    // SAFETY: 按约定，ns_view 为主线程上有效的 NSView*；NSAppearanceName* 为 AppKit 导出常量。
+    unsafe {
+        let view = &*(ns_view as *const NSView);
+        let Some(window) = view.window() else {
+            return;
+        };
+        let name = if dark {
+            NSAppearanceNameDarkAqua
+        } else {
+            NSAppearanceNameAqua
+        };
+        if let Some(appearance) = NSAppearance::appearanceNamed(name) {
+            window.setAppearance(Some(&appearance));
+        }
+    }
+}
+
+/// 查询当前前台应用名称与是否处于全屏独占态（用于全屏/按应用自动防误触锁定）。
+///
+/// 仅读取公开应用名与在屏窗口几何，不触碰窗口标题或录屏权限。
+pub fn foreground_app_state() -> (Option<String>, bool) {
+    use core_foundation::array::{CFArrayGetCount, CFArrayGetValueAtIndex, CFArrayRef};
+    use core_foundation::base::{CFRelease, TCFType};
+    use core_foundation::dictionary::{CFDictionaryGetValueIfPresent, CFDictionaryRef};
+    use core_foundation::number::{CFNumberGetValue, CFNumberRef, kCFNumberSInt32Type};
+    use core_foundation::string::CFString;
+    use objc2::runtime::AnyObject;
+    use objc2::{class, msg_send};
+    use objc2_foundation::NSString;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct CGRect {
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+    }
+    #[allow(clashing_extern_declarations)]
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGMainDisplayID() -> u32;
+        fn CGDisplayBounds(display: u32) -> CGRect;
+        fn CGWindowListCopyWindowInfo(option: u32, relative_to: u32) -> CFArrayRef;
+        fn CGRectMakeWithDictionaryRepresentation(dict: CFDictionaryRef, rect: *mut CGRect)
+        -> bool;
+    }
+
+    let self_pid = std::process::id() as i32;
+    // SAFETY: 读取 NSWorkspace 前台应用名与 PID（只读标量/字符串，不跨线程持有对象）。
+    let (name, pid) = unsafe {
+        let workspace: *mut AnyObject = msg_send![class!(NSWorkspace), sharedWorkspace];
+        if workspace.is_null() {
+            return (None, false);
+        }
+        let app: *mut AnyObject = msg_send![workspace, frontmostApplication];
+        if app.is_null() {
+            return (None, false);
+        }
+        let pid: i32 = msg_send![app, processIdentifier];
+        let ns_name: *mut NSString = msg_send![app, localizedName];
+        let name = if ns_name.is_null() {
+            None
+        } else {
+            Some((*ns_name).to_string())
+        };
+        (name, pid)
+    };
+    if pid <= 0 || pid == self_pid {
+        return (name, false);
+    }
+    if name
+        .as_deref()
+        .is_some_and(|n| n.eq_ignore_ascii_case("Finder") || n.eq_ignore_ascii_case("Dock"))
+    {
+        return (name, false);
+    }
+
+    // kCGWindowListOptionOnScreenOnly (1) | kCGWindowListExcludeDesktopElements (16)
+    // SAFETY: CoreGraphics C API，返回的 CFArray 经本函数末尾显式 CFRelease 释放。
+    let fullscreen = unsafe {
+        let screen = CGDisplayBounds(CGMainDisplayID());
+        if screen.w < 300.0 || screen.h < 200.0 {
+            false
+        } else {
+            let list = CGWindowListCopyWindowInfo(1 | 16, 0);
+            if list.is_null() {
+                false
+            } else {
+                let k_pid = CFString::new("kCGWindowOwnerPID");
+                let k_layer = CFString::new("kCGWindowLayer");
+                let k_bounds = CFString::new("kCGWindowBounds");
+                let count = CFArrayGetCount(list);
+                let mut found = false;
+                for i in 0..count {
+                    let dict = CFArrayGetValueAtIndex(list, i) as CFDictionaryRef;
+                    if dict.is_null() {
+                        continue;
+                    }
+                    let mut v_pid: *const c_void = std::ptr::null();
+                    if CFDictionaryGetValueIfPresent(dict, k_pid.as_CFTypeRef(), &mut v_pid) == 0
+                        || v_pid.is_null()
+                    {
+                        continue;
+                    }
+                    let mut w_pid: i32 = 0;
+                    if !CFNumberGetValue(
+                        v_pid as CFNumberRef,
+                        kCFNumberSInt32Type,
+                        (&mut w_pid as *mut i32).cast::<c_void>(),
+                    ) || w_pid != pid
+                    {
+                        continue;
+                    }
+                    let mut v_layer: *const c_void = std::ptr::null();
+                    let mut layer: i32 = 0;
+                    if CFDictionaryGetValueIfPresent(dict, k_layer.as_CFTypeRef(), &mut v_layer)
+                        != 0
+                        && !v_layer.is_null()
+                    {
+                        let _ = CFNumberGetValue(
+                            v_layer as CFNumberRef,
+                            kCFNumberSInt32Type,
+                            (&mut layer as *mut i32).cast::<c_void>(),
+                        );
+                    }
+                    if layer != 0 {
+                        continue;
+                    }
+                    let mut v_bounds: *const c_void = std::ptr::null();
+                    if CFDictionaryGetValueIfPresent(dict, k_bounds.as_CFTypeRef(), &mut v_bounds)
+                        != 0
+                        && !v_bounds.is_null()
+                    {
+                        let mut rect = CGRect::default();
+                        if CGRectMakeWithDictionaryRepresentation(
+                            v_bounds as CFDictionaryRef,
+                            &mut rect,
+                        ) && rect.w >= screen.w - 2.0
+                            && rect.h >= screen.h - 2.0
+                        {
+                            found = true;
+                            break;
+                        }
+                    }
+                }
+                CFRelease(list.cast());
+                found
+            }
+        }
+    };
+    (name, fullscreen)
+}
+
 /// 隐藏浮层（`orderOut`），不影响其他窗口与焦点。主线程调用，约定同上。
 pub fn order_out(ns_view: *mut c_void) {
     if ns_view.is_null() {

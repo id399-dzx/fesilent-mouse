@@ -257,3 +257,148 @@ pub fn restore_previous_foreground(capsule_hwnd: isize) {
         let _ = SetForegroundWindow(HWND(prev as *mut core::ffi::c_void));
     }
 }
+
+/// 查询 Windows 当前系统应用主题是否为深色模式（`AppsUseLightTheme == 0`）。
+pub fn system_prefers_dark() -> bool {
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+    use windows::core::w;
+    let mut value: u32 = 1;
+    let mut size: u32 = std::mem::size_of::<u32>() as u32;
+    // SAFETY: 栈上 u32 与 size 变量在调用期间保持有效，仅读取当前用户主题注册表标量。
+    let err = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            w!("AppsUseLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&mut value as *mut u32).cast::<core::ffi::c_void>()),
+            Some(&mut size),
+        )
+    };
+    err.is_ok() && value == 0
+}
+
+type DwmSetWindowAttributeFn = unsafe extern "system" fn(
+    hwnd: *mut core::ffi::c_void,
+    attribute: u32,
+    pv_attribute: *const core::ffi::c_void,
+    cb_attribute: u32,
+) -> i32;
+
+fn dwm_set_attr_i32(hwnd: isize, attr: u32, val: i32) -> bool {
+    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    use windows::core::{s, w};
+    if hwnd == 0 {
+        return false;
+    }
+    // SAFETY: `dwmapi.dll` 为 Windows 系统自带 DLL；动态查找标准导出函数 `DwmSetWindowAttribute`
+    // 并按其 C ABI 传入有效句柄与栈上 i32 指针。
+    unsafe {
+        let Ok(module) = LoadLibraryW(w!("dwmapi.dll")) else {
+            return false;
+        };
+        let Some(raw) = GetProcAddress(module, s!("DwmSetWindowAttribute")) else {
+            return false;
+        };
+        let func: DwmSetWindowAttributeFn = std::mem::transmute(raw);
+        let hr = func(
+            hwnd as *mut core::ffi::c_void,
+            attr,
+            (&val as *const i32).cast::<core::ffi::c_void>(),
+            std::mem::size_of::<i32>() as u32,
+        );
+        hr >= 0
+    }
+}
+
+/// 为 Windows 11 主窗口开启原生 Mica 材质与深/浅色沉浸式标题栏。
+/// Windows 10 或不支持的版本安全返回 `false`（回退应用自绘背景）。
+pub fn install_window_material(hwnd: isize, dark: bool) -> bool {
+    const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+    const DWMWA_SYSTEMBACKDROP_TYPE: u32 = 38;
+    const DWMSBT_MAINWINDOW: i32 = 2;
+    let _ = dwm_set_attr_i32(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, i32::from(dark));
+    dwm_set_attr_i32(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_MAINWINDOW)
+}
+
+/// 动态更新 Windows 窗口的深/浅色沉浸式标题栏外观。
+pub fn set_window_dark_mode(hwnd: isize, dark: bool) {
+    const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+    let _ = dwm_set_attr_i32(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, i32::from(dark));
+}
+
+/// 查询当前前台进程名与是否处于全屏独占状态（用于全屏/按应用自动防误触锁定）。
+pub fn foreground_app_state() -> (Option<String>, bool) {
+    use windows::Win32::Foundation::{CloseHandle, RECT};
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    };
+    use windows::Win32::System::Threading::{
+        OpenProcess, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
+        QueryFullProcessImageNameW,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId,
+    };
+    use windows::core::PWSTR;
+
+    let self_pid = std::process::id();
+    // SAFETY: 仅查询当前前台窗口矩形、所在显示器矩形与进程可执行文件名，句柄即时关闭。
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
+            return (None, false);
+        }
+        let mut pid = 0u32;
+        let _ = GetWindowThreadProcessId(fg, Some(&mut pid));
+        if pid == 0 || pid == self_pid {
+            return (None, false);
+        }
+        let name = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+            .ok()
+            .and_then(|handle| {
+                let mut buf = [0u16; 512];
+                let mut len = buf.len() as u32;
+                let ok = QueryFullProcessImageNameW(
+                    handle,
+                    PROCESS_NAME_FORMAT(0),
+                    PWSTR(buf.as_mut_ptr()),
+                    &mut len,
+                )
+                .is_ok();
+                let _ = CloseHandle(handle);
+                if !ok || len == 0 {
+                    return None;
+                }
+                let full = String::from_utf16_lossy(&buf[..len as usize]);
+                std::path::Path::new(&full)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .map(str::to_owned)
+            });
+        if name.as_deref().is_some_and(|n| {
+            n.eq_ignore_ascii_case("explorer") || n.eq_ignore_ascii_case("SearchHost")
+        }) {
+            return (name, false);
+        }
+        let mut win_rect = RECT::default();
+        if GetWindowRect(fg, &mut win_rect).is_err() {
+            return (name, false);
+        }
+        let monitor = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+        if monitor.0.is_null() {
+            return (name, false);
+        }
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let fullscreen = GetMonitorInfoW(monitor, &mut info).as_bool()
+            && win_rect.left <= info.rcMonitor.left + 1
+            && win_rect.top <= info.rcMonitor.top + 1
+            && win_rect.right >= info.rcMonitor.right - 1
+            && win_rect.bottom >= info.rcMonitor.bottom - 1;
+        (name, fullscreen)
+    }
+}

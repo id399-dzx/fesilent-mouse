@@ -122,6 +122,47 @@ pub fn open_input_permission_settings() {
     make_platform().open_input_permission_settings();
 }
 
+/// 查询当前前台应用名与是否处于全屏独占态（用于 Phase 1 自动防误触锁定）。
+fn foreground_app_state() -> (Option<String>, bool) {
+    #[cfg(target_os = "macos")]
+    {
+        ms_platform_macos::window::foreground_app_state()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        ms_platform_windows::window::foreground_app_state()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        (None, false)
+    }
+}
+
+/// 纯函数：根据前台应用名与全屏标志，判断是否命中自动防误触锁定并返回提示原因。
+fn match_auto_lock(
+    app_name: Option<&str>,
+    fullscreen: bool,
+    auto_fullscreen: bool,
+    rules: &[String],
+) -> Option<String> {
+    if let Some(name) = app_name {
+        let lower = name.to_lowercase();
+        for rule in rules {
+            let trimmed = rule.trim();
+            if !trimmed.is_empty() && lower.contains(&trimmed.to_lowercase()) {
+                return Some(format!("前台应用「{name}」触发自动锁定"));
+            }
+        }
+    }
+    if auto_fullscreen && fullscreen {
+        return Some(match app_name {
+            Some(name) if !name.trim().is_empty() => format!("「{name}」全屏中，已自动锁在本机"),
+            _ => "检测到全屏场景，已自动锁在本机".into(),
+        });
+    }
+    None
+}
+
 /// 把一条内容写回系统剪贴板（供设置窗剪贴板历史「回填」使用，T-808）。
 pub fn write_clipboard(content: &ms_platform::ClipboardContent) -> Result<(), String> {
     let mut c = make_platform().clipboard().map_err(|e| e.to_string())?;
@@ -1726,6 +1767,10 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
     let mut key_stats = KeyLinkStats::default();
     let mut key_stats_logged = (KeyLinkStats::default(), 0u64);
     let mut capsule_tracker = ms_core::input_map::ShortcutTracker::default();
+    let mut last_tension: f32 = 0.0;
+    let mut auto_lock_ticks: u32 = 0;
+    let mut auto_locked = false;
+    let mut manual_locked = false;
 
     // 拖放图标：对端告知它正带着文件进入本机（DragCarry），或对端暂存的文件等本机松手。
     let mut peer_carry: Option<u32> = None;
@@ -1791,10 +1836,51 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
                 if !running.load(Ordering::Acquire) { break; }
                 capture.check_health().map_err(|e| format!("捕获已停止（TapDisabledLoop/HookLost）：{e}"))?;
                 if let Some(locked) = status.take_lock_request() {
+                    manual_locked = locked;
+                    if !locked {
+                        auto_locked = false;
+                        status.set_auto_lock_reason(None);
+                    }
                     let out = engine.set_local_lock(locked);
                     apply(out, &mut capture, &mut inject, &mut sender, &mut key_stats, &mut input_stats, status).await?;
                     status.set_local_locked(engine.local_locked());
                     status.set_control_state(engine.state());
+                }
+                // Phase 3：零拷贝文件中转架（File Shelf）一键直传对端队列。
+                let shelf_files = status.take_shelf_send();
+                if !shelf_files.is_empty() && file_transfer {
+                    xfer::spawn_send(files_link, shelf_files);
+                }
+                // Phase 1：全屏独占 / 按前台应用自动防误触锁定（约每 700ms 轮询一次，不覆盖用户手动锁定）。
+                auto_lock_ticks = auto_lock_ticks.wrapping_add(1);
+                if auto_lock_ticks.is_multiple_of(14) && !manual_locked {
+                    let (check_fs, check_apps) = config
+                        .lock()
+                        .map(|c| (c.auto_lock_fullscreen, c.auto_lock_apps.clone()))
+                        .unwrap_or((false, Vec::new()));
+                    let reason = if check_fs || !check_apps.is_empty() {
+                        let (fg_name, fg_fs) = foreground_app_state();
+                        match_auto_lock(fg_name.as_deref(), fg_fs, check_fs, &check_apps)
+                    } else {
+                        None
+                    };
+                    if let Some(why) = reason {
+                        if !auto_locked {
+                            auto_locked = true;
+                            status.set_auto_lock_reason(Some(why));
+                            let out = engine.set_local_lock(true);
+                            apply(out, &mut capture, &mut inject, &mut sender, &mut key_stats, &mut input_stats, status).await?;
+                            status.set_local_locked(engine.local_locked());
+                            status.set_control_state(engine.state());
+                        }
+                    } else if auto_locked {
+                        auto_locked = false;
+                        status.set_auto_lock_reason(None);
+                        let out = engine.set_local_lock(false);
+                        apply(out, &mut capture, &mut inject, &mut sender, &mut key_stats, &mut input_stats, status).await?;
+                        status.set_local_locked(engine.local_locked());
+                        status.set_control_state(engine.state());
+                    }
                 }
                 let drops = cap_dropped.load(Ordering::Relaxed);
                 if drops != previous_drops {
@@ -1921,7 +2007,25 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
                 }
                 let now = engine.state();
                 apply(out, &mut capture, &mut inject, &mut sender, &mut key_stats, &mut input_stats, status).await?;
+                if !auto_locked {
+                    manual_locked = engine.local_locked();
+                } else if !engine.local_locked() {
+                    // 用户按快捷键手动解除了自动锁定。
+                    auto_locked = false;
+                    manual_locked = false;
+                    status.set_auto_lock_reason(None);
+                }
                 status.set_local_locked(engine.local_locked());
+                // Phase 3：边缘推挤蓄力光弧（节流：进度变化 >= 3% 或归零时通知 UI）。
+                if let Some((_, pos, tension)) = engine.edge_tension() {
+                    if (tension - last_tension).abs() >= 0.03 {
+                        status.notify_edge_tension(pos.x, pos.y, tension);
+                        last_tension = tension;
+                    }
+                } else if last_tension > 0.0 {
+                    status.notify_edge_tension(0.0, 0.0, 0.0);
+                    last_tension = 0.0;
+                }
                 if prev != now {
                     status.set_control_state(now);
                     drag_tracker.on_transition(prev, now);
@@ -2991,6 +3095,26 @@ mod tests {
             TrustDecision::Trusted,
             "回环自连不应被拒"
         );
+    }
+
+    #[test]
+    fn 全屏与应用名单自动防误触锁定判定() {
+        let apps = vec!["Valorant".to_owned(), "Counter-Strike".to_owned()];
+        assert_eq!(
+            match_auto_lock(Some("Bilibili"), true, true, &apps),
+            Some("「Bilibili」全屏中，已自动锁在本机".to_owned())
+        );
+        assert_eq!(
+            match_auto_lock(Some("Bilibili"), true, false, &apps),
+            None,
+            "关闭全屏自动锁时不应锁定普通全屏应用"
+        );
+        assert_eq!(
+            match_auto_lock(Some("VALORANT-Win64-Shipping"), false, false, &apps),
+            Some("前台应用「VALORANT-Win64-Shipping」触发自动锁定".to_owned()),
+            "按应用名单不区分大小写子串匹配"
+        );
+        assert_eq!(match_auto_lock(Some("Safari"), false, true, &apps), None);
     }
 }
 

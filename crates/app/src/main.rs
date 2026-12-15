@@ -27,6 +27,7 @@ mod nearby;
 mod record;
 mod selftest;
 mod session_safety;
+mod shelf;
 mod single_instance;
 mod status;
 mod transfers;

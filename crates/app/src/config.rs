@@ -99,6 +99,28 @@ impl CapsuleMode {
     }
 }
 
+/// 界面外观主题模式（Phase 1：支持浅色/深色液态玻璃及跟随系统）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeMode {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl ThemeMode {
+    pub const ALL: [Self; 3] = [Self::System, Self::Light, Self::Dark];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::System => "跟随系统",
+            Self::Light => "浅色玻璃",
+            Self::Dark => "深色玻璃",
+        }
+    }
+}
+
 /// 点击剪贴板历史条目时的默认行为（Phase 2）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -295,6 +317,18 @@ pub struct Config {
     /// 剪贴板历史保留条数（T-808，仅内存不落盘；0 = 关闭历史）。
     #[serde(default = "default_clip_history")]
     pub clip_history: usize,
+    /// 界面外观主题（Phase 1：默认跟随系统浅/深色液态玻璃）。
+    #[serde(default)]
+    pub theme_mode: ThemeMode,
+    /// 检测到全屏独占应用/游戏/视频时自动临时锁在本机（Phase 1，默认开）。
+    #[serde(default = "default_true")]
+    pub auto_lock_fullscreen: bool,
+    /// 按前台应用名称自动临时锁在本机的列表（不区分大小写子串匹配，如 Parsec、Valorant）。
+    #[serde(default)]
+    pub auto_lock_apps: Vec<String>,
+    /// 边缘推挤蓄力时在屏幕边显示液态光弧反馈（Phase 3，默认开）。
+    #[serde(default = "default_true")]
+    pub edge_tension_effect: bool,
 }
 
 impl Default for Config {
@@ -330,6 +364,10 @@ impl Default for Config {
             edge_push: default_edge_push(),
             return_push: default_return_push(),
             clip_history: default_clip_history(),
+            theme_mode: ThemeMode::System,
+            auto_lock_fullscreen: true,
+            auto_lock_apps: Vec::new(),
+            edge_tension_effect: true,
         }
     }
 }
