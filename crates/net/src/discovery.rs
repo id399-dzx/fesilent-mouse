@@ -22,6 +22,8 @@ const TXT_MODEL: &str = "model";
 const TXT_FORM: &str = "form";
 const TXT_OS: &str = "os";
 const TXT_BUSY: &str = "busy";
+/// 可选电池状态：`"85"`（放电 85%）或 `"85c"`（充电/外接电源 85%）；台式机省略。
+const TXT_BAT: &str = "bat";
 /// 单个 TXT 文本值上限（字符），远低于 DNS 每条 255 字节的限制。
 const TXT_TEXT_MAX: usize = 63;
 
@@ -42,6 +44,8 @@ pub struct PeerInfo {
     pub os: Option<String>,
     /// 正在与其他设备会话，暂不可连接。
     pub busy: bool,
+    /// 可选设备电量 `(百分比 0..=100, 是否充电/外接电源)`；台式机或旧版不广播。
+    pub battery: Option<(u8, bool)>,
 }
 
 /// 本机广播内容。
@@ -54,6 +58,8 @@ pub struct Advertisement {
     pub os: String,
     pub port: u16,
     pub busy: bool,
+    /// 可选设备电量 `(百分比 0..=100, 是否充电/外接电源)`；台式机留 `None`。
+    pub battery: Option<(u8, bool)>,
 }
 
 /// 浏览事件。
@@ -75,9 +81,31 @@ fn clip(value: &str) -> String {
         .to_owned()
 }
 
+fn format_battery(percent: u8, charging: bool) -> String {
+    let pct = percent.min(100);
+    if charging {
+        format!("{pct}c")
+    } else {
+        pct.to_string()
+    }
+}
+
+fn parse_battery(raw: &str) -> Option<(u8, bool)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (digits, charging) = match trimmed.strip_suffix(['c', 'C']) {
+        Some(prefix) => (prefix, true),
+        None => (trimmed, false),
+    };
+    let pct: u8 = digits.parse().ok()?;
+    (pct <= 100).then_some((pct, charging))
+}
+
 /// 构造广播 TXT 字段（SPEC §2）。
 pub fn build_txt(ad: &Advertisement, ver: u16) -> HashMap<String, String> {
-    HashMap::from([
+    let mut map = HashMap::from([
         (TXT_VER.to_string(), ver.to_string()),
         (TXT_ID.to_string(), ad.device_id.clone()),
         (TXT_NAME.to_string(), clip(&ad.name)),
@@ -88,7 +116,11 @@ pub fn build_txt(ad: &Advertisement, ver: u16) -> HashMap<String, String> {
             TXT_BUSY.to_string(),
             if ad.busy { "1" } else { "0" }.to_string(),
         ),
-    ])
+    ]);
+    if let Some((pct, charging)) = ad.battery {
+        map.insert(TXT_BAT.to_string(), format_battery(pct, charging));
+    }
+    map
 }
 
 /// 解析出的 TXT 内容（地址与端口另取）。
@@ -101,6 +133,7 @@ pub struct TxtFields {
     pub form: Option<u8>,
     pub os: Option<String>,
     pub busy: bool,
+    pub battery: Option<(u8, bool)>,
 }
 
 /// 从"键→值"查询函数解析 TXT；缺 id 或版本非法返回 None，其余字段缺省容忍。
@@ -116,6 +149,7 @@ pub fn parse_txt(get: impl Fn(&str) -> Option<String>) -> Option<TxtFields> {
         form: get(TXT_FORM).and_then(|v| v.parse().ok()),
         os: text(TXT_OS),
         busy: get(TXT_BUSY).as_deref() == Some("1"),
+        battery: get(TXT_BAT).and_then(|v| parse_battery(&v)),
     })
 }
 
@@ -137,6 +171,7 @@ fn peer_from_info(info: &ServiceInfo) -> Option<PeerInfo> {
         form: txt.form,
         os: txt.os,
         busy: txt.busy,
+        battery: txt.battery,
     })
 }
 
@@ -245,6 +280,7 @@ mod tests {
             os: "macos".into(),
             port: 53728,
             busy: true,
+            battery: Some((86, true)),
         }
     }
 
@@ -259,6 +295,23 @@ mod tests {
         assert_eq!(parsed.form, Some(1));
         assert_eq!(parsed.os.as_deref(), Some("macos"));
         assert!(parsed.busy);
+        assert_eq!(parsed.battery, Some((86, true)));
+    }
+
+    #[test]
+    fn 电池txt字段兼容往返与非法值容错() {
+        assert_eq!(parse_battery("85"), Some((85, false)));
+        assert_eq!(parse_battery("100c"), Some((100, true)));
+        assert_eq!(parse_battery("0C"), Some((0, true)));
+        assert_eq!(parse_battery("101"), None);
+        assert_eq!(parse_battery("abc"), None);
+        assert_eq!(parse_battery(""), None);
+        let mut desktop = ad();
+        desktop.battery = None;
+        let txt = build_txt(&desktop, 1);
+        assert!(!txt.contains_key(TXT_BAT));
+        let parsed = parse_txt(|k| txt.get(k).cloned()).unwrap();
+        assert_eq!(parsed.battery, None);
     }
 
     #[test]

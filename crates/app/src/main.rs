@@ -9,6 +9,7 @@
     windows_subsystem = "windows"
 )]
 
+mod battery;
 mod cli;
 mod clip;
 mod cliphist;

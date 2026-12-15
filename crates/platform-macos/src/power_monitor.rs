@@ -166,6 +166,127 @@ impl Drop for PowerMonitor {
     }
 }
 
+/// 读取本机内置电池电量与充电状态（IOKit `IOPSCopyPowerSourcesInfo`）。
+///
+/// 台式机（如 Mac mini / Mac Studio / iMac）无内置电池时返回 `None`；
+/// MacBook 返回 `Some((0..=100, 是否充电/外接电源))`。不派生子进程、无需特殊权限。
+pub fn battery_status() -> Option<(u8, bool)> {
+    use core_foundation::array::{CFArrayGetCount, CFArrayGetValueAtIndex, CFArrayRef};
+    use core_foundation::base::{CFGetTypeID, CFRelease, CFTypeRef, TCFType};
+    use core_foundation::boolean::{CFBoolean, CFBooleanGetTypeID, CFBooleanRef};
+    use core_foundation::dictionary::{CFDictionaryGetValueIfPresent, CFDictionaryRef};
+    use core_foundation::number::{
+        CFNumberGetTypeID, CFNumberGetValue, CFNumberRef, kCFNumberSInt32Type,
+    };
+    use core_foundation::string::{CFString, CFStringGetTypeID, CFStringRef};
+
+    #[allow(clashing_extern_declarations)]
+    #[link(name = "IOKit", kind = "framework")]
+    unsafe extern "C" {
+        fn IOPSCopyPowerSourcesInfo() -> CFTypeRef;
+        fn IOPSCopyPowerSourcesList(blob: CFTypeRef) -> CFArrayRef;
+        fn IOPSGetPowerSourceDescription(blob: CFTypeRef, ps: CFTypeRef) -> CFDictionaryRef;
+    }
+
+    // SAFETY: IOKit 电源信息 C API；`blob` 与 `list` 均在本函数返回前按所有权规则显式 CFRelease，
+    // `desc` 为借用指针不释放，键值类型先经 CFGetTypeID 校验再读取。
+    unsafe {
+        let blob = IOPSCopyPowerSourcesInfo();
+        if blob.is_null() {
+            return None;
+        }
+        let list = IOPSCopyPowerSourcesList(blob);
+        if list.is_null() {
+            CFRelease(blob);
+            return None;
+        }
+
+        let k_type = CFString::new("Type");
+        let k_cur = CFString::new("Current Capacity");
+        let k_max = CFString::new("Max Capacity");
+        let k_charging = CFString::new("Is Charging");
+        let k_state = CFString::new("Power Source State");
+
+        let read_i32 = |dict: CFDictionaryRef, key: &CFString| -> Option<i32> {
+            let mut val: *const c_void = std::ptr::null();
+            if CFDictionaryGetValueIfPresent(dict, key.as_CFTypeRef(), &mut val) == 0
+                || val.is_null()
+                || CFGetTypeID(val) != CFNumberGetTypeID()
+            {
+                return None;
+            }
+            let mut out: i32 = 0;
+            if CFNumberGetValue(
+                val as CFNumberRef,
+                kCFNumberSInt32Type,
+                (&mut out as *mut i32).cast::<c_void>(),
+            ) {
+                Some(out)
+            } else {
+                None
+            }
+        };
+
+        let read_str = |dict: CFDictionaryRef, key: &CFString| -> Option<String> {
+            let mut val: *const c_void = std::ptr::null();
+            if CFDictionaryGetValueIfPresent(dict, key.as_CFTypeRef(), &mut val) == 0
+                || val.is_null()
+                || CFGetTypeID(val) != CFStringGetTypeID()
+            {
+                return None;
+            }
+            Some(CFString::wrap_under_get_rule(val as CFStringRef).to_string())
+        };
+
+        let read_bool = |dict: CFDictionaryRef, key: &CFString| -> Option<bool> {
+            let mut val: *const c_void = std::ptr::null();
+            if CFDictionaryGetValueIfPresent(dict, key.as_CFTypeRef(), &mut val) == 0
+                || val.is_null()
+                || CFGetTypeID(val) != CFBooleanGetTypeID()
+            {
+                return None;
+            }
+            Some(bool::from(CFBoolean::wrap_under_get_rule(
+                val as CFBooleanRef,
+            )))
+        };
+
+        let mut result = None;
+        let count = CFArrayGetCount(list);
+        for i in 0..count {
+            let item = CFArrayGetValueAtIndex(list, i);
+            if item.is_null() {
+                continue;
+            }
+            let desc = IOPSGetPowerSourceDescription(blob, item);
+            if desc.is_null() {
+                continue;
+            }
+            let is_internal =
+                read_str(desc, &k_type).is_some_and(|t| t.eq_ignore_ascii_case("InternalBattery"));
+            if !is_internal {
+                continue;
+            }
+            let Some(cur) = read_i32(desc, &k_cur) else {
+                continue;
+            };
+            let max = read_i32(desc, &k_max).unwrap_or(100);
+            if max <= 0 || cur < 0 {
+                continue;
+            }
+            let pct = (((cur as i64) * 100 + (max as i64) / 2) / (max as i64)).clamp(0, 100) as u8;
+            let charging = read_bool(desc, &k_charging).unwrap_or(false)
+                || read_str(desc, &k_state).is_some_and(|s| s.eq_ignore_ascii_case("AC Power"));
+            result = Some((pct, charging));
+            break;
+        }
+
+        CFRelease(list.cast());
+        CFRelease(blob);
+        result
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -3,7 +3,8 @@
 //!
 //! 发现广播只用于展示与选址，不授予任何信任：连接仍须 TLS 指纹校验/人工配对。
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use ms_net::{Advertisement, Discovery, DiscoveryEvent};
 use tokio::task::JoinHandle;
@@ -21,11 +22,16 @@ pub fn local_os() -> &'static str {
     }
 }
 
-pub struct NearbyService {
+struct AdvertiseState {
     discovery: Discovery,
     advertisement: Option<Advertisement>,
+}
+
+pub struct NearbyService {
+    state: Arc<Mutex<AdvertiseState>>,
     status: Arc<ConnStatus>,
     task: JoinHandle<()>,
+    battery_task: Option<JoinHandle<()>>,
 }
 
 impl NearbyService {
@@ -41,9 +47,14 @@ impl NearbyService {
         let mut discovery = Discovery::new().map_err(|e| e.to_string())?;
         let advertisement = match port {
             Some(port) => {
-                let model = tokio::task::spawn_blocking(crate::device_model::local_or_detect)
-                    .await
-                    .map_err(|e| e.to_string())?;
+                let (model, battery) = tokio::task::spawn_blocking(|| {
+                    (
+                        crate::device_model::local_or_detect(),
+                        crate::battery::refresh_local(),
+                    )
+                })
+                .await
+                .map_err(|e| e.to_string())?;
                 let ad = Advertisement {
                     device_id: own_id.to_owned(),
                     name,
@@ -52,6 +63,7 @@ impl NearbyService {
                     os: local_os().to_owned(),
                     port,
                     busy: false,
+                    battery,
                 };
                 discovery.advertise(&ad).map_err(|e| e.to_string())?;
                 Some(ad)
@@ -71,38 +83,72 @@ impl NearbyService {
                 }
             }
         });
-        Ok(Self {
+        let has_ad = advertisement.is_some();
+        let state = Arc::new(Mutex::new(AdvertiseState {
             discovery,
             advertisement,
+        }));
+        let battery_task = has_ad.then(|| {
+            let shared = Arc::clone(&state);
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(Duration::from_secs(25));
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                tick.tick().await;
+                loop {
+                    tick.tick().await;
+                    let latest = tokio::task::spawn_blocking(crate::battery::refresh_local)
+                        .await
+                        .ok()
+                        .flatten();
+                    let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(ad) = guard.advertisement.as_mut()
+                        && ad.battery != latest
+                    {
+                        ad.battery = latest;
+                        let cloned = ad.clone();
+                        if let Err(error) = guard.discovery.advertise(&cloned) {
+                            tracing::debug!(target: "mouseshare::app", %error, "更新电量广播失败");
+                        }
+                    }
+                }
+            })
+        });
+        Ok(Self {
+            state,
             status,
             task,
+            battery_task,
         })
     }
 
     /// 本机改名后更新广播中的电脑名（名字没变时不重新宣告）。
     pub fn set_name(&mut self, name: String) {
-        let Some(ad) = self.advertisement.as_mut() else {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(ad) = guard.advertisement.as_mut() else {
             return;
         };
         if ad.name == name {
             return;
         }
         ad.name = name;
-        if let Err(error) = self.discovery.advertise(ad) {
+        let cloned = ad.clone();
+        if let Err(error) = guard.discovery.advertise(&cloned) {
             tracing::warn!(target: "mouseshare::app", %error, "更新局域网广播失败");
         }
     }
 
     /// 会话开始/结束时更新广播中的 busy，其他设备据此显示「使用中」并跳过自动连接。
     pub fn set_busy(&mut self, busy: bool) {
-        let Some(ad) = self.advertisement.as_mut() else {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(ad) = guard.advertisement.as_mut() else {
             return;
         };
         if ad.busy == busy {
             return;
         }
         ad.busy = busy;
-        if let Err(error) = self.discovery.advertise(ad) {
+        let cloned = ad.clone();
+        if let Err(error) = guard.discovery.advertise(&cloned) {
             tracing::warn!(target: "mouseshare::app", %error, "更新局域网广播失败");
         }
     }
@@ -111,7 +157,14 @@ impl NearbyService {
 impl Drop for NearbyService {
     fn drop(&mut self) {
         self.task.abort();
-        self.discovery.shutdown();
+        if let Some(t) = self.battery_task.take() {
+            t.abort();
+        }
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .discovery
+            .shutdown();
         self.status.clear_nearby();
     }
 }

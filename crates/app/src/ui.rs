@@ -162,6 +162,10 @@ fn populate_promo_nearby(status: &ConnStatus) {
             form: Some(form),
             os: Some(os.into()),
             busy,
+            battery: match form {
+                1 => Some((84, true)),
+                _ => None,
+            },
         });
     }
 }
@@ -516,6 +520,14 @@ impl DaemonHandle {
                         false,
                     ),
                     (
+                        "02".repeat(16),
+                        "笔记本 · 预览",
+                        Some("MacBook Air"),
+                        Some(1),
+                        Some("macos"),
+                        false,
+                    ),
+                    (
                         "c3".repeat(16),
                         "客厅 iMac · 预览",
                         Some("iMac"),
@@ -525,6 +537,11 @@ impl DaemonHandle {
                     ),
                     ("e7".repeat(16), "Fesilent Mouse", None, None, None, true),
                 ] {
+                    let battery = match (id.as_str(), form) {
+                        (s, Some(1)) if s.starts_with("02") => Some((42, false)),
+                        (_, Some(1)) => Some((84, true)),
+                        _ => None,
+                    };
                     self.status.upsert_nearby(ms_net::PeerInfo {
                         device_id: id,
                         name: name.into(),
@@ -539,6 +556,7 @@ impl DaemonHandle {
                         form,
                         os: os.map(str::to_owned),
                         busy,
+                        battery,
                     });
                 }
             }
@@ -1171,6 +1189,41 @@ impl App {
                             local: (1600.0, 1000.0),
                             peer: (2560.0, 1440.0),
                         });
+                    } else if std::env::var("FESILENT_UI_PREVIEW_DEVICES").ok().as_deref()
+                        == Some("1")
+                    {
+                        handle.status.set_peer_fingerprint([1; 32]);
+                        for (id, name, model, form, os, battery) in [
+                            (
+                                "01".repeat(16),
+                                "书房电脑 · 预览",
+                                "ThinkPad X1 Carbon",
+                                1,
+                                "windows",
+                                Some((84, true)),
+                            ),
+                            (
+                                "02".repeat(16),
+                                "笔记本 · 预览",
+                                "MacBook Air",
+                                1,
+                                "macos",
+                                Some((42, false)),
+                            ),
+                        ] {
+                            handle.status.upsert_nearby(ms_net::PeerInfo {
+                                device_id: id,
+                                name: name.into(),
+                                proto_ver: 10,
+                                addrs: vec![std::net::IpAddr::from([192, 168, 3, 20])],
+                                port: 53728,
+                                model: Some(model.into()),
+                                form: Some(form),
+                                os: Some(os.into()),
+                                busy: false,
+                                battery,
+                            });
+                        }
                     }
                 }
                 Some("reconnecting") => {
@@ -1652,8 +1705,17 @@ impl App {
             .devices
             .records
             .iter()
-            .map(|r| (r.fingerprint.clone(), r.name.clone()))
+            .map(|r| status_capsule::CapsuleDevice {
+                id: r.fingerprint.clone(),
+                name: r.name.clone(),
+                battery: self.handle.status.battery_for_fingerprint(&r.fingerprint),
+            })
             .collect();
+        let active_device_battery = self.handle.status.active_peer_battery().or_else(|| {
+            active_id
+                .as_deref()
+                .and_then(|fp| self.handle.status.battery_for_fingerprint(fp))
+        });
         let dark = effective_dark_mode(cfg.theme_mode);
         let shelf_items = crate::shelf::snapshot(self.ui_preview);
         status_capsule::CapsuleSnapshot {
@@ -1669,6 +1731,7 @@ impl App {
             rtt_ms: self.handle.status.rtt_ms(),
             active_device_id: active_id,
             active_device_name: active_name,
+            active_device_battery,
             devices,
             shelf_items,
         }

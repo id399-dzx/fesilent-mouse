@@ -49,6 +49,7 @@ impl Section {
 
 pub(super) fn install_theme(ctx: &egui::Context, native_material: bool, dark: bool) {
     crate::device_model::spawn_detect_local();
+    crate::battery::spawn_local_monitor();
     theme::set_native_material(native_material);
     theme::set_dark_mode(dark);
     theme::install(ctx);
@@ -56,6 +57,17 @@ pub(super) fn install_theme(ctx: &egui::Context, native_material: bool, dark: bo
 
 pub(super) fn is_dark_theme() -> bool {
     theme::is_dark()
+}
+
+pub(super) fn paint_battery_icon(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    percent: u8,
+    charging: bool,
+    outline: Color32,
+    alpha: f32,
+) {
+    theme::paint_battery_icon(painter, rect, percent, charging, outline, alpha);
 }
 
 /// 模式 g × Liquid Glass (`GlassTabs` / `GlassLens`)：
@@ -1758,6 +1770,7 @@ impl App {
         let local_os = if mac_ui { "macOS" } else { "Windows" };
         // 空间排列只显示名字与系统；机型、电脑名等详情在「我的设备」里。
         let local_name = cfg.local_display_name();
+        let local_battery = crate::battery::local();
         draw_screen(
             &painter,
             frame.windows_rect,
@@ -1767,6 +1780,7 @@ impl App {
                 role: "本机",
                 form: local_model.map_or(crate::device_model::DeviceForm::Display, |m| m.form),
                 aspect: screens.and_then(|pair| aspect(pair.local)),
+                battery: local_battery,
             },
             local_weight,
         );
@@ -1776,6 +1790,13 @@ impl App {
         let peer_model = active_record
             .and_then(|record| record.id().ok())
             .and_then(|id| self.handle.status.peer_model(id.fingerprint()));
+        let peer_battery = self.handle.status.active_peer_battery().or_else(|| {
+            active_record.and_then(|record| {
+                self.handle
+                    .status
+                    .battery_for_fingerprint(&record.fingerprint)
+            })
+        });
         // v9 对端会报告系统；旧版对端没有，按「另一种系统」显示（原 Win+Mac 组合）。
         let peer_os = match self.handle.status.peer_os() {
             Some(ms_proto::OS_WINDOWS) => "Windows",
@@ -1795,6 +1816,7 @@ impl App {
                     .as_ref()
                     .map_or(crate::device_model::DeviceForm::Display, |m| m.form),
                 aspect: screens.and_then(|pair| aspect(pair.peer)),
+                battery: peer_battery,
             },
             peer_weight,
         );
@@ -4039,6 +4061,8 @@ pub(super) struct ScreenVisual<'a> {
     pub form: crate::device_model::DeviceForm,
     /// 真实屏幕宽高比；未知时用 16:10。
     pub aspect: Option<f32>,
+    /// 设备实时电量 `(百分比, 是否充电)`；台式机或未知时为 `None`。
+    pub battery: Option<(u8, bool)>,
 }
 
 /// 屏幕面板在设备占位矩形里的实际位置：按真实宽高比收进占位框、顶部对齐，
@@ -4215,6 +4239,32 @@ fn draw_screen(
     };
     let bezel = glass_area.shrink(3.5);
     painter.rect_filled(bezel, 9.5, surface_subtle());
+    if let Some((pct, charging)) = visual.battery {
+        let pct_str = format!("{pct}%");
+        let font = FontId::monospace(10.0);
+        let pct_col = if charging {
+            GREEN
+        } else if pct <= 15 {
+            ERROR
+        } else if pct <= 25 {
+            AMBER
+        } else {
+            muted()
+        };
+        let text_galley = painter.layout_no_wrap(pct_str, font, pct_col);
+        let text_w = text_galley.size().x;
+        let icon_w = 16.5_f32;
+        let icon_h = 8.8_f32;
+        let pad_r = 7.0_f32;
+        let top_y = bezel.top() + 7.0;
+        let text_pos = egui::pos2(bezel.right() - pad_r - text_w, top_y - 1.0);
+        let icon_rect = egui::Rect::from_min_size(
+            egui::pos2(text_pos.x - icon_w - 3.5, top_y + 1.2),
+            Vec2::new(icon_w, icon_h),
+        );
+        paint_battery_icon(painter, icon_rect, pct, charging, muted(), 0.92);
+        painter.galley(text_pos, text_galley, pct_col);
+    }
     painter.rect_stroke(
         panel,
         13,

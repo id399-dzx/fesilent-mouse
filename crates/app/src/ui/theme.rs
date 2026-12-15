@@ -812,6 +812,131 @@ pub(super) fn progress_bar_sleek(ui: &mut egui::Ui, fraction: f32) {
     }
 }
 
+/// 矢量绘制电池图标（macOS Control Center 风格圆角胶囊 + 正极凸点 + 比例电量条 + 充电闪电）。
+pub(super) fn paint_battery_icon(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    percent: u8,
+    charging: bool,
+    outline: Color32,
+    alpha: f32,
+) {
+    let pct = percent.min(100);
+    let nub_w = 1.8_f32;
+    let body = egui::Rect::from_min_max(
+        rect.min,
+        Pos2::new(
+            (rect.right() - nub_w - 0.8).max(rect.left() + 6.0),
+            rect.bottom(),
+        ),
+    );
+    let radius = (body.height() * 0.28).clamp(2.0, 3.2);
+    painter.rect_stroke(
+        body,
+        radius,
+        Stroke::new(1.0_f32, outline.gamma_multiply(alpha)),
+        egui::StrokeKind::Inside,
+    );
+    // 右侧正极小凸点
+    let nub_h = (body.height() * 0.42).clamp(3.2, 5.2);
+    let nub = egui::Rect::from_center_size(
+        Pos2::new(body.right() + 1.3, body.center().y),
+        Vec2::new(nub_w, nub_h),
+    );
+    painter.rect_filled(nub, 0.9, outline.gamma_multiply(0.82 * alpha));
+
+    // 按电量与充电状态着色：充电=翠绿、低电≤15%=红、偏低≤25%=琥珀、正常=自适应绿
+    let fill_col = if charging {
+        Color32::from_rgb(34, 197, 94)
+    } else if pct <= 15 {
+        ERROR
+    } else if pct <= 25 {
+        AMBER
+    } else if is_dark() {
+        Color32::from_rgb(52, 211, 114)
+    } else {
+        GREEN
+    };
+
+    let inner = body.shrink(1.8);
+    if pct > 0 && inner.width() > 1.0 && inner.height() > 1.0 {
+        let fill_w = (inner.width() * (f32::from(pct) / 100.0)).max(2.0);
+        let fill_rect = egui::Rect::from_min_size(inner.min, Vec2::new(fill_w, inner.height()));
+        painter.rect_filled(
+            fill_rect,
+            (radius - 1.2).max(1.0),
+            fill_col.gamma_multiply(alpha),
+        );
+    }
+
+    // 充电中：在电池内部居中绘制微缩闪电折线
+    if charging {
+        let c = body.center();
+        let bolt = [
+            Pos2::new(c.x + 1.1, c.y - 3.1),
+            Pos2::new(c.x - 1.4, c.y + 0.3),
+            Pos2::new(c.x + 0.2, c.y + 0.3),
+            Pos2::new(c.x - 1.1, c.y + 3.1),
+        ];
+        painter.line_segment(
+            [bolt[0], bolt[1]],
+            Stroke::new(1.3_f32, Color32::WHITE.gamma_multiply(alpha)),
+        );
+        painter.line_segment(
+            [bolt[1], bolt[2]],
+            Stroke::new(1.1_f32, Color32::WHITE.gamma_multiply(alpha)),
+        );
+        painter.line_segment(
+            [bolt[2], bolt[3]],
+            Stroke::new(1.3_f32, Color32::WHITE.gamma_multiply(alpha)),
+        );
+    }
+}
+
+/// 行内电量微徽章（矢量电池图标 + 等宽百分比，带悬停状态说明）。
+pub(super) fn battery_inline_pill(ui: &mut egui::Ui, percent: u8, charging: bool) {
+    let pct = percent.min(100);
+    let tip = if charging {
+        format!("充电中 · {pct}%")
+    } else {
+        format!("剩余电量 {pct}%")
+    };
+    let text_col = if charging {
+        if is_dark() {
+            Color32::from_rgb(74, 222, 128)
+        } else {
+            GREEN
+        }
+    } else if pct <= 15 {
+        ERROR
+    } else if pct <= 25 {
+        AMBER
+    } else {
+        muted()
+    };
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let (icon_rect, icon_resp) =
+            ui.allocate_exact_size(Vec2::new(20.0, 10.5), egui::Sense::hover());
+        paint_battery_icon(
+            ui.painter(),
+            icon_rect,
+            pct,
+            charging,
+            muted().gamma_multiply(0.9),
+            1.0,
+        );
+        let lbl_resp = ui.label(
+            RichText::new(format!("{pct}%"))
+                .monospace()
+                .size(11.5)
+                .color(text_col),
+        );
+        let _ = icon_resp.on_hover_text(&tip);
+        let _ = lbl_resp.on_hover_text(tip);
+    });
+}
+
 /// 清澈液态玻璃外链胶囊按钮（用于关于页项目链接）。
 pub(super) fn link_pill(ui: &mut egui::Ui, label: &str, url: &str) {
     let id = ui.make_persistent_id(("glass_link_pill", label));

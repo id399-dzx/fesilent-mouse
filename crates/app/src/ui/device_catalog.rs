@@ -229,6 +229,9 @@ impl App {
                                 ui.spacing_mut().item_spacing.x = 6.0;
                                 ui.add(egui::Label::new(medium_text(&name, 14.0)).truncate());
                                 tag_pill(ui, "本机", PURPLE, Color32::WHITE);
+                                if let Some((pct, charging)) = crate::battery::local() {
+                                    battery_inline_pill(ui, pct, charging);
+                                }
                             });
                             let os = if self.is_mac_ui() { "macOS" } else { "Windows" };
                             let mut parts = Vec::new();
@@ -347,6 +350,13 @@ impl App {
                     muted(),
                     Color32::WHITE,
                 );
+                if let Some((pct, charging)) = self
+                    .handle
+                    .status
+                    .battery_for_fingerprint(&record.fingerprint)
+                {
+                    battery_inline_pill(ui, pct, charging);
+                }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let btn_label = if selected { "重连" } else { "连接" };
                     if ui
@@ -920,6 +930,9 @@ impl App {
                                                 tag_pill(ui, "等待配对", PURPLE, Color32::WHITE);
                                             } else {
                                                 tag_pill(ui, "未配对", muted(), Color32::WHITE);
+                                            }
+                                            if let Some((pct, charging)) = peer.battery {
+                                                battery_inline_pill(ui, pct, charging);
                                             }
                                         });
                                         ui.label(

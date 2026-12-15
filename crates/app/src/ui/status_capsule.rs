@@ -46,9 +46,9 @@ const NATIVE_BLUR: bool = cfg!(target_os = "macos");
 
 /// 三种离散态的外窗口逻辑尺寸。
 const COMPACT_WIN: (f64, f64) = if NATIVE_BLUR {
-    (224.0, 32.0)
+    (252.0, 32.0)
 } else {
-    (244.0, 52.0)
+    (272.0, 52.0)
 };
 const TOAST_WIN: (f64, f64) = if NATIVE_BLUR {
     (364.0, 44.0)
@@ -213,6 +213,13 @@ impl CapsuleToast {
     }
 }
 
+/// 胶囊右栏单台设备摘要。
+pub(super) struct CapsuleDevice {
+    pub id: String,
+    pub name: String,
+    pub battery: Option<(u8, bool)>,
+}
+
 /// 供胶囊绘制的只读运行时快照。
 pub(super) struct CapsuleSnapshot {
     pub dark: bool,
@@ -227,7 +234,8 @@ pub(super) struct CapsuleSnapshot {
     pub rtt_ms: Option<u32>,
     pub active_device_id: Option<String>,
     pub active_device_name: Option<String>,
-    pub devices: Vec<(String, String)>,
+    pub active_device_battery: Option<(u8, bool)>,
+    pub devices: Vec<CapsuleDevice>,
     pub shelf_items: Vec<crate::shelf::ShelfItem>,
 }
 
@@ -1191,7 +1199,7 @@ fn draw_compact_pill(
     let pill = if NATIVE_BLUR {
         screen
     } else {
-        Rect::from_center_size(screen.center(), Vec2::new(224.0, 32.0))
+        Rect::from_center_size(screen.center(), Vec2::new(252.0, 32.0))
     };
     paint_frosted_shell(ui.painter(), pill, 16.0, alpha, true);
 
@@ -1230,14 +1238,20 @@ fn draw_compact_pill(
                 )
                 .truncate(),
             );
-            if let Some(rtt_str) = &rtt {
+            if rtt.is_some() || snap.active_device_battery.is_some() {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(rtt_str)
-                            .monospace()
-                            .size(11.5)
-                            .color(c_secondary().gamma_multiply(alpha)),
-                    );
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if let Some((pct, charging)) = snap.active_device_battery {
+                        draw_capsule_battery(ui, pct, charging, alpha);
+                    }
+                    if let Some(rtt_str) = &rtt {
+                        ui.label(
+                            RichText::new(rtt_str)
+                                .monospace()
+                                .size(11.0)
+                                .color(c_secondary().gamma_multiply(alpha)),
+                        );
+                    }
                 });
             }
         });
@@ -1472,6 +1486,9 @@ fn draw_expanded_deck(
                         );
                         if let Some(ms) = &rtt {
                             ui.label(RichText::new(ms).monospace().size(11.5).color(c_muted()));
+                        }
+                        if let Some((pct, charging)) = snap.active_device_battery {
+                            draw_capsule_battery(ui, pct, charging, 1.0);
                         }
                     });
                 });
@@ -1808,12 +1825,18 @@ fn draw_expanded_deck(
                     .color(c_muted()),
             );
         } else {
-            for (dev_id, dev_name) in snap.devices.iter().take(3) {
-                let active = snap.active_device_id.as_deref() == Some(dev_id.as_str());
-                if draw_obsidian_device_row(ui, dev_name, active, snap.phase, snap.rtt_ms)
-                    && !active
+            for dev in snap.devices.iter().take(3) {
+                let active = snap.active_device_id.as_deref() == Some(dev.id.as_str());
+                if draw_obsidian_device_row(
+                    ui,
+                    &dev.name,
+                    active,
+                    snap.phase,
+                    snap.rtt_ms,
+                    dev.battery,
+                ) && !active
                 {
-                    out.action = CapsuleAction::SelectDevice(dev_id.clone());
+                    out.action = CapsuleAction::SelectDevice(dev.id.clone());
                 }
             }
         }
@@ -2250,12 +2273,55 @@ fn draw_obsidian_clip_row(
     out
 }
 
+fn draw_capsule_battery(ui: &mut egui::Ui, percent: u8, charging: bool, alpha: f32) {
+    let pct = percent.min(100);
+    let col = if charging {
+        if c_dark() {
+            Color32::from_rgb(74, 222, 128)
+        } else {
+            ACCENT_GREEN
+        }
+    } else if pct <= 15 {
+        ACCENT_RED
+    } else if pct <= 25 {
+        ACCENT_AMBER
+    } else {
+        c_secondary()
+    };
+    let tip = if charging {
+        format!("充电中 · {pct}%")
+    } else {
+        format!("剩余电量 {pct}%")
+    };
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 3.5;
+        let (icon_rect, r1) = ui.allocate_exact_size(Vec2::new(17.5, 9.2), Sense::hover());
+        super::views::paint_battery_icon(
+            ui.painter(),
+            icon_rect,
+            pct,
+            charging,
+            c_secondary(),
+            alpha,
+        );
+        let r2 = ui.label(
+            RichText::new(format!("{pct}%"))
+                .monospace()
+                .size(10.8)
+                .color(col.gamma_multiply(alpha)),
+        );
+        let _ = r1.on_hover_text(&tip);
+        let _ = r2.on_hover_text(tip);
+    });
+}
+
 fn draw_obsidian_device_row(
     ui: &mut egui::Ui,
     name: &str,
     active: bool,
     phase: ConnectionPhase,
     rtt_ms: Option<u32>,
+    battery: Option<(u8, bool)>,
 ) -> bool {
     let (rect, resp) =
         ui.allocate_exact_size(Vec2::new(ui.available_width(), 42.0), Sense::click());
@@ -2284,9 +2350,18 @@ fn draw_obsidian_device_row(
         if active { c_primary() } else { c_secondary() },
     );
 
+    let right_reserved = match (active, battery.is_some()) {
+        (true, true) => 70.0,
+        (false, true) => 56.0,
+        (true, false) => 22.0,
+        (false, false) => 12.0,
+    };
     let text_rect = Rect::from_min_max(
         Pos2::new(rect.left() + 36.0, rect.top() + 5.0),
-        Pos2::new(rect.right() - 22.0, rect.bottom() - 5.0),
+        Pos2::new(
+            (rect.right() - right_reserved).max(rect.left() + 80.0),
+            rect.bottom() - 5.0,
+        ),
     );
     ui.scope_builder(egui::UiBuilder::new().max_rect(text_rect), |ui| {
         ui.spacing_mut().item_spacing.y = 1.0;
@@ -2312,6 +2387,23 @@ fn draw_obsidian_device_row(
         };
         ui.label(RichText::new(sub).size(11.0).color(c_muted()));
     });
+
+    if let Some((pct, charging)) = battery {
+        let bat_right = if active {
+            rect.right() - 22.0
+        } else {
+            rect.right() - 10.0
+        };
+        let bat_rect = Rect::from_min_max(
+            Pos2::new(bat_right - 48.0, rect.top()),
+            Pos2::new(bat_right, rect.bottom()),
+        );
+        ui.scope_builder(egui::UiBuilder::new().max_rect(bat_rect), |ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                draw_capsule_battery(ui, pct, charging, 1.0);
+            });
+        });
+    }
 
     if active {
         let dot_col = if phase == ConnectionPhase::Connected {

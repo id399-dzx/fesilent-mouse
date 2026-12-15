@@ -24,6 +24,7 @@ async fn 两实例互相发现() {
         os: "macos".into(),
         port: 53728,
         busy: false,
+        battery: None,
     })
     .unwrap();
 

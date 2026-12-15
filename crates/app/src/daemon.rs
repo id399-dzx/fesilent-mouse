@@ -2352,6 +2352,7 @@ mod tests {
             form: None,
             os: None,
             busy,
+            battery: None,
         }
     }
 

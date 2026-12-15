@@ -498,6 +498,26 @@ impl ConnStatus {
         });
         list
     }
+
+    /// 按设备完整指纹（hex）查找局域网广播中对应设备的实时电量 `(百分比, 是否充电)`。
+    pub fn battery_for_fingerprint(&self, fingerprint_hex: &str) -> Option<(u8, bool)> {
+        if fingerprint_hex.is_empty() {
+            return None;
+        }
+        let guard = self.nearby.lock().unwrap_or_else(|e| e.into_inner());
+        guard.values().find_map(|peer| {
+            (!peer.device_id.is_empty() && fingerprint_hex.starts_with(&peer.device_id))
+                .then_some(peer.battery)
+                .flatten()
+        })
+    }
+
+    /// 当前已连接对端的实时电量（若对端通过局域网 mDNS 广播了电量）。
+    pub fn active_peer_battery(&self) -> Option<(u8, bool)> {
+        let fp = self.peer_fingerprint()?;
+        let hex: String = fp.iter().map(|b| format!("{b:02x}")).collect();
+        self.battery_for_fingerprint(&hex)
+    }
     pub(crate) fn adding_device(&self) -> bool {
         self.add_device.load(Ordering::Acquire)
     }

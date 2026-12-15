@@ -18,6 +18,12 @@ pub fn system_model() -> SystemModel {
     imp::system_model()
 }
 
+/// 读取本机电池百分比与充电/外接电源状态；台式机无电池或状态未知时返回 `None`。
+#[cfg(target_os = "windows")]
+pub fn battery_status() -> Option<(u8, bool)> {
+    imp::battery_status()
+}
+
 #[cfg(target_os = "windows")]
 mod imp {
     use windows::Win32::Foundation::ERROR_SUCCESS;
@@ -73,5 +79,22 @@ mod imp {
             BATTERY_UNKNOWN => None,
             flag => Some(flag & NO_SYSTEM_BATTERY == 0),
         }
+    }
+
+    pub(super) fn battery_status() -> Option<(u8, bool)> {
+        const CHARGING_FLAG: u8 = 8;
+        const AC_ONLINE: u8 = 1;
+        let mut status = SYSTEM_POWER_STATUS::default();
+        // SAFETY: 传入栈上结构体的可变引用，由系统填充，无其他别名。
+        unsafe { GetSystemPowerStatus(&mut status) }.ok()?;
+        if status.BatteryFlag == BATTERY_UNKNOWN
+            || (status.BatteryFlag & NO_SYSTEM_BATTERY) != 0
+            || status.BatteryLifePercent > 100
+        {
+            return None;
+        }
+        let charging =
+            status.ACLineStatus == AC_ONLINE || (status.BatteryFlag & CHARGING_FLAG) != 0;
+        Some((status.BatteryLifePercent, charging))
     }
 }
