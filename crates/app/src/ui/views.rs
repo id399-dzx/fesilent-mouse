@@ -954,16 +954,22 @@ impl App {
             self.form_error = Some(format!("设置保存失败：{error}"));
             return false;
         }
-        match self.config.lock() {
+        let updated = match self.config.lock() {
             Ok(mut shared) => {
                 *shared = cfg.clone();
-                self.settings_notice = Some(("设置已保存".into(), std::time::Instant::now()));
                 true
             }
-            Err(_) => {
-                self.form_error = Some("暂时无法更新设置，请重试。".to_owned());
-                false
-            }
+            Err(_) => false,
+        };
+        if updated {
+            cliphist::set_cap(cfg.clip_history);
+            cliphist::set_retention(cfg.clip_retention);
+            self.sync_capsule_mode_from_config();
+            self.settings_notice = Some(("设置已保存".into(), std::time::Instant::now()));
+            true
+        } else {
+            self.form_error = Some("暂时无法更新设置，请重试。".to_owned());
+            false
         }
     }
 
@@ -2224,15 +2230,134 @@ impl App {
                     ui.add_space(8.0);
                     *dirty |= shortcut_editor(ui, "锁在本机 / 解锁", &mut cfg.lock_shortcut);
                 }
+                ui.add_space(8.0);
+                *dirty |= shortcut_editor(ui, "展开 / 收起顶部快捷胶囊", &mut cfg.capsule_shortcut);
             });
-            if cfg.switch_shortcut == cfg.lock_shortcut {
+            if cfg.switch_shortcut == cfg.lock_shortcut
+                || cfg.capsule_shortcut == cfg.switch_shortcut
+                || cfg.capsule_shortcut == cfg.lock_shortcut
+            {
                 ui.add_space(8.0);
                 notice(
                     ui,
-                    "两个动作需要使用不同的组合键，将恢复默认锁定键。",
+                    "三个快捷键需要使用不同的组合键，冲突项保存时将恢复默认。",
                     AMBER,
                 );
             }
+            ui.add_space(12.0);
+            // Phase 2：顶部液态玻璃状态胶囊配置
+            let now = ui.ctx().input(|input| input.time);
+            let reduced_motion = self.motion.prefers_reduced_motion(now);
+            surface_well(ui, |ui| {
+                ui.allocate_ui_with_layout(
+                    Vec2::new(ui.available_width(), 28.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.label(medium_text("顶部液态玻璃胶囊", 14.5));
+                        tag_pill(
+                            ui,
+                            cfg.capsule_mode.label(),
+                            if cfg.capsule_mode == config::CapsuleMode::Off {
+                                MUTED
+                            } else {
+                                PURPLE
+                            },
+                            if cfg.capsule_mode == config::CapsuleMode::Off {
+                                TRACK
+                            } else {
+                                PURPLE_WASH
+                            },
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if cfg.capsule_mode != config::CapsuleMode::Off
+                                && compact_button(ui, "展开预览").clicked()
+                                && let Some(capsule) = self.status_capsule.as_mut()
+                            {
+                                capsule.toggle_expanded(cfg.capsule_mode);
+                            }
+                        });
+                    },
+                );
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new(
+                        "停靠在屏幕顶部的极简浮层，支持一键切设备、微提示与跨机剪贴板直贴。",
+                    )
+                    .size(12.0)
+                    .color(MUTED),
+                );
+                ui.add_space(8.0);
+                let mode_labels: Vec<&str> =
+                    config::CapsuleMode::ALL.iter().map(|m| m.label()).collect();
+                let mode_idx = config::CapsuleMode::ALL
+                    .iter()
+                    .position(|m| *m == cfg.capsule_mode);
+                if let Some(chosen) = draw_segmented_pill(
+                    ui,
+                    &mut self.motion.capsule_mode_pill,
+                    &mode_labels,
+                    mode_idx,
+                    Vec2::new(82.0, 28.0),
+                    now,
+                    reduced_motion,
+                ) && let Some(&next_mode) = config::CapsuleMode::ALL.get(chosen)
+                    && next_mode != cfg.capsule_mode
+                {
+                    cfg.capsule_mode = next_mode;
+                    *dirty = true;
+                }
+                if cfg.capsule_mode != config::CapsuleMode::Off {
+                    ui.add_space(8.0);
+                    if setting_toggle_row(
+                        ui,
+                        "悬停自动展开快控面板",
+                        "指针停留在顶部胶囊 160ms 后自动展开，移开后自动收起。",
+                        &mut cfg.capsule_hover_expand,
+                    ) {
+                        *dirty = true;
+                    }
+                    ui.add_space(6.0);
+                    if setting_toggle_row(
+                        ui,
+                        "跨机事件微提示",
+                        "跨机复制、文件传输完成或临时锁定时，在顶部胶囊短暂弹出提示。",
+                        &mut cfg.capsule_toasts,
+                    ) {
+                        *dirty = true;
+                    }
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("点击剪贴板条目")
+                                .font(medium_font(13.0))
+                                .color(INK),
+                        );
+                        ui.add_space(8.0);
+                        let click_labels: Vec<&str> = config::ClipClickAction::ALL
+                            .iter()
+                            .map(|a| a.label())
+                            .collect();
+                        let click_idx = config::ClipClickAction::ALL
+                            .iter()
+                            .position(|a| *a == cfg.clip_click_action);
+                        if let Some(chosen) = draw_segmented_pill(
+                            ui,
+                            &mut self.motion.clip_click_pill,
+                            &click_labels,
+                            click_idx,
+                            Vec2::new(76.0, 26.0),
+                            now,
+                            reduced_motion,
+                        ) && let Some(&next_act) = config::ClipClickAction::ALL.get(chosen)
+                            && next_act != cfg.clip_click_action
+                        {
+                            cfg.clip_click_action = next_act;
+                            *dirty = true;
+                        }
+                    });
+                }
+            });
             ui.add_space(10.0);
             if setting_toggle_row(
                 ui,
@@ -2651,29 +2776,65 @@ impl App {
         let now = ui.ctx().input(|input| input.time);
         let reduced_motion = self.motion.prefers_reduced_motion(now);
         let clips = cliphist::snapshot();
+        // 清理已移除条目的缩略图纹理缓存
+        let live_ids: std::collections::HashSet<u64> = clips.iter().map(|e| e.id).collect();
+        self.clip_thumbs.retain(|id, _| live_ids.contains(id));
+
+        let unpinned_count = clips.iter().filter(|e| !e.pinned).count();
+        let pinned_count = clips.iter().filter(|e| e.pinned).count();
+        let image_count = clips
+            .iter()
+            .filter(|e| e.kind == cliphist::Kind::Png)
+            .count();
+        let peer_count = clips.iter().filter(|e| e.from_peer).count();
+
+        let mut pending_clip_action: Option<(u64, bool, bool)> = None;
 
         card(ui, "", "", |ui| {
-            // 顶部单行标题栏：左「剪贴板历史」+数量胶囊，右「清空历史」
+            // 顶部单行标题栏：左「剪贴板工作台」+数量胶囊，右「+ 常用短语」与「清空历史」
             ui.allocate_ui_with_layout(
                 Vec2::new(ui.available_width(), 30.0),
                 Layout::left_to_right(Align::Center),
                 |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
-                    ui.label(medium_text("剪贴板历史", 16.0));
+                    ui.label(medium_text("剪贴板工作台", 16.0));
                     tag_pill(ui, &format!("{} 条", clips.len()), MUTED, TRACK);
+                    if pinned_count > 0 {
+                        tag_pill(
+                            ui,
+                            &format!("★ {} 收藏", pinned_count),
+                            AMBER,
+                            AMBER.gamma_multiply(0.14),
+                        );
+                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if !clips.is_empty() && compact_button(ui, "清空历史").clicked() {
+                        if unpinned_count > 0 && compact_button(ui, "清空普通历史").clicked()
+                        {
                             cliphist::clear();
                             self.clip_result = None;
+                        }
+                        if compact_button(
+                            ui,
+                            if self.clip_adding_phrase {
+                                "收起表单"
+                            } else {
+                                "+ 常用短语"
+                            },
+                        )
+                        .clicked()
+                        {
+                            self.clip_adding_phrase = !self.clip_adding_phrase;
                         }
                     });
                 },
             );
             ui.add_space(2.0);
             ui.label(
-                RichText::new("仅保留本次运行期间跨机同步过的内容，退出软件后自动清空。")
-                    .size(12.5)
-                    .color(MUTED),
+                RichText::new(
+                    "普通历史默认退出清空（可改保留 1/7/30 天）；收藏与常用短语本地持久保存，不受清空影响。",
+                )
+                .size(12.5)
+                .color(MUTED),
             );
             ui.add_space(10.0);
 
@@ -2696,43 +2857,159 @@ impl App {
                 notice(ui, "文件传输期间暂不能更改剪贴板同步开关。", AMBER);
             }
 
+            // 保留周期与点击行为栏
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                ui.label(
+                    RichText::new("普通历史保留")
+                        .font(medium_font(12.5))
+                        .color(MUTED),
+                );
+                let ret_labels: Vec<&str> = cliphist::ClipRetention::ALL
+                    .iter()
+                    .map(|r| r.label())
+                    .collect();
+                let ret_idx = cliphist::ClipRetention::ALL
+                    .iter()
+                    .position(|r| *r == cfg.clip_retention);
+                if let Some(chosen) = draw_segmented_pill(
+                    ui,
+                    &mut self.motion.clip_retention_pill,
+                    &ret_labels,
+                    ret_idx,
+                    Vec2::new(66.0, 26.0),
+                    now,
+                    reduced_motion,
+                ) && let Some(&next_ret) = cliphist::ClipRetention::ALL.get(chosen)
+                    && next_ret != cfg.clip_retention
+                {
+                    cfg.clip_retention = next_ret;
+                    *dirty = true;
+                }
+            });
+
+            // 内联新建常用短语
+            if self.clip_adding_phrase {
+                ui.add_space(8.0);
+                surface_well(ui, |ui| {
+                    ui.label(medium_text("新建常用短语", 13.5));
+                    ui.add_space(5.0);
+                    ui.add_sized(
+                        Vec2::new(ui.available_width(), 54.0),
+                        egui::TextEdit::multiline(&mut self.clip_phrase_draft)
+                            .hint_text("输入常用文本、命令、邮箱或回复模板…"),
+                    );
+                    ui.add_space(5.0);
+                    ui.horizontal(|ui| {
+                        ui.add_sized(
+                            Vec2::new((ui.available_width() - 96.0).max(160.0), 28.0),
+                            egui::TextEdit::singleline(&mut self.clip_phrase_note)
+                                .hint_text("备注（可选，检索时自动匹配）"),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let can_save = !self.clip_phrase_draft.trim().is_empty();
+                            if ui
+                                .add_enabled(can_save, |ui: &mut egui::Ui| {
+                                    primary_button(ui, "保存短语")
+                                })
+                                .clicked()
+                            {
+                                let _ = cliphist::add_phrase(
+                                    &self.clip_phrase_draft,
+                                    (!self.clip_phrase_note.trim().is_empty())
+                                        .then(|| self.clip_phrase_note.clone()),
+                                );
+                                self.clip_phrase_draft.clear();
+                                self.clip_phrase_note.clear();
+                                self.clip_adding_phrase = false;
+                                self.clip_result = Some("已保存常用短语并置顶收藏。".into());
+                            }
+                        });
+                    });
+                });
+            }
+
+            // 搜索框 + 分类筛选胶囊
+            ui.add_space(10.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                let search_w = (ui.available_width() * 0.48).clamp(180.0, 300.0);
+                ui.add_sized(
+                    Vec2::new(search_w, 30.0),
+                    egui::TextEdit::singleline(&mut self.clip_search)
+                        .hint_text("搜索正文、备注、域名或颜色…")
+                        .margin(egui::Margin::symmetric(10, 6)),
+                );
+                let filter_labels = [
+                    format!("全部 {}", clips.len()),
+                    format!("收藏 {pinned_count}"),
+                    format!("图片 {image_count}"),
+                    format!("对端 {peer_count}"),
+                ];
+                let filter_refs: Vec<&str> = filter_labels.iter().map(String::as_str).collect();
+                if let Some(chosen) = draw_segmented_pill(
+                    ui,
+                    &mut self.motion.clip_filter_pill,
+                    &filter_refs,
+                    Some(self.clip_filter),
+                    Vec2::new(58.0, 28.0),
+                    now,
+                    reduced_motion,
+                ) {
+                    self.clip_filter = chosen;
+                }
+            });
+
+            let filtered: Vec<cliphist::Entry> = clips
+                .into_iter()
+                .filter(|entry| {
+                    let pass_tab = match self.clip_filter {
+                        1 => entry.pinned,
+                        2 => entry.kind == cliphist::Kind::Png,
+                        3 => entry.from_peer,
+                        _ => true,
+                    };
+                    pass_tab && cliphist::matches_query(entry, &self.clip_search)
+                })
+                .collect();
+
             ui.add_space(10.0);
             let list_origin_y = ui.cursor().min.y;
             self.motion
                 .clip_list
-                .begin_frame(ui.available_width(), clips.is_empty(), now);
-            if clips.is_empty() {
+                .begin_frame(ui.available_width(), filtered.is_empty(), now);
+            if filtered.is_empty() {
                 let empty_alpha = self.motion.clip_list.empty_alpha(now, reduced_motion);
                 surface_well(ui, |ui| {
                     ui.add_space(4.0);
                     ui.label(
-                        RichText::new("暂无共享内容")
-                            .font(medium_font(13.5))
-                            .color(INK.gamma_multiply(empty_alpha)),
+                        RichText::new(if self.clip_search.trim().is_empty() {
+                            "暂无共享内容"
+                        } else {
+                            "没有找到匹配的剪贴板记录"
+                        })
+                        .font(medium_font(13.5))
+                        .color(INK.gamma_multiply(empty_alpha)),
                     );
                     ui.add_space(2.0);
                     ui.label(
-                        RichText::new("连接设备后，跨机复制的文本或图片预览会出现在这里。")
-                            .size(12.5)
-                            .color(MUTED.gamma_multiply(empty_alpha)),
+                        RichText::new(
+                            "连接设备后，跨机复制的文本、代码、颜色或截图缩略图会自动出现在这里。",
+                        )
+                        .size(12.5)
+                        .color(MUTED.gamma_multiply(empty_alpha)),
                     );
                     ui.add_space(4.0);
                 });
             }
-            let mut seen_counts: std::collections::HashMap<String, usize> =
-                std::collections::HashMap::new();
-            let mut active_keys = Vec::with_capacity(clips.len());
-            for (row_idx, entry) in clips.into_iter().enumerate() {
+
+            let mut active_keys = Vec::with_capacity(filtered.len());
+            for (row_idx, entry) in filtered.into_iter().enumerate() {
                 if row_idx > 0 {
                     ui.add_space(8.0);
                 }
-                let base = format!(
-                    "{}:{}:{}",
-                    entry.from_peer as u8, entry.bytes, entry.preview
-                );
-                let count = seen_counts.entry(base.clone()).or_insert(0);
-                *count += 1;
-                let key = format!("{base}#{count}");
+                let key = format!("clip#{}", entry.id);
                 let rel_y = ui.cursor().min.y - list_origin_y;
                 let item_frame =
                     self.motion
@@ -2750,33 +3027,66 @@ impl App {
                                 Vec2::new(ui.available_width(), 28.0),
                                 Layout::left_to_right(Align::Center),
                                 |ui| {
-                                    ui.spacing_mut().item_spacing.x = 7.0;
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    if entry.pinned {
+                                        tag_pill(
+                                            ui,
+                                            if entry.phrase { "短语" } else { "收藏" },
+                                            AMBER,
+                                            AMBER.gamma_multiply(0.14),
+                                        );
+                                    }
                                     if entry.from_peer {
                                         tag_pill(ui, "来自对端", PURPLE, PURPLE_WASH);
-                                    } else {
+                                    } else if !entry.phrase {
                                         tag_pill(ui, "本机发出", INK, Color32::WHITE);
                                     }
+                                    if let cliphist::SemanticKind::Link { domain } = &entry.semantic
+                                    {
+                                        tag_pill(ui, domain, PURPLE, PURPLE.gamma_multiply(0.10));
+                                    }
                                     ui.label(
-                                        RichText::new(human_size(entry.bytes as u64))
-                                            .monospace()
-                                            .size(12.0)
-                                            .color(MUTED),
+                                        RichText::new(format!(
+                                            "{} · {}",
+                                            human_size(entry.bytes as u64),
+                                            cliphist::relative_time(entry.created_unix_ms)
+                                        ))
+                                        .monospace()
+                                        .size(11.5)
+                                        .color(MUTED),
                                     );
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        if let Some(content) = &entry.refill {
+                                        ui.spacing_mut().item_spacing.x = 5.0;
+                                        if compact_button(ui, "删除").clicked() {
+                                            cliphist::remove(entry.id);
+                                        }
+                                        if compact_button(
+                                            ui,
+                                            if entry.pinned {
+                                                "★ 已藏"
+                                            } else {
+                                                "☆ 收藏"
+                                            },
+                                        )
+                                        .clicked()
+                                        {
+                                            cliphist::toggle_pin(entry.id);
+                                        }
+                                        if compact_button(ui, "备注").clicked() {
+                                            self.clip_editing_note = Some((
+                                                entry.id,
+                                                entry.note.clone().unwrap_or_default(),
+                                            ));
+                                        }
+                                        if entry.refill.is_some() {
+                                            if entry.kind == cliphist::Kind::Html
+                                                && compact_button(ui, "纯文本").clicked()
+                                            {
+                                                pending_clip_action = Some((entry.id, false, true));
+                                            }
                                             if compact_button(ui, "复制到本机").clicked() {
-                                                self.clip_result = Some(if self.ui_preview {
-                                                    "预览模式：未写入系统剪贴板。".into()
-                                                } else {
-                                                    match daemon::write_clipboard(content) {
-                                                        Ok(()) => {
-                                                            "已复制到本机剪贴板，可以粘贴。".into()
-                                                        }
-                                                        Err(error) => {
-                                                            format!("复制失败：{error}")
-                                                        }
-                                                    }
-                                                });
+                                                pending_clip_action =
+                                                    Some((entry.id, false, false));
                                             }
                                         } else {
                                             tag_pill(ui, "仅预览", MUTED, TRACK);
@@ -2784,8 +3094,144 @@ impl App {
                                     });
                                 },
                             );
-                            ui.add_space(5.0);
-                            ui.label(RichText::new(&entry.preview).size(13.5).color(INK));
+                            ui.add_space(6.0);
+                            match &entry.semantic {
+                                cliphist::SemanticKind::Image { width, height } => {
+                                    ui.horizontal(|ui| {
+                                        if let Some(thumb) = &entry.thumbnail {
+                                            let tex = self
+                                                .clip_thumbs
+                                                .entry(entry.id)
+                                                .or_insert_with(|| {
+                                                    let img =
+                                                        egui::ColorImage::from_rgba_unmultiplied(
+                                                            [
+                                                                thumb.width as usize,
+                                                                thumb.height as usize,
+                                                            ],
+                                                            &thumb.rgba,
+                                                        );
+                                                    ui.ctx().load_texture(
+                                                        format!("main_clip_thumb_{}", entry.id),
+                                                        img,
+                                                        egui::TextureOptions::LINEAR,
+                                                    )
+                                                });
+                                            let h = 68.0_f32;
+                                            let w = (h * thumb.width as f32
+                                                / thumb.height.max(1) as f32)
+                                                .clamp(44.0, 152.0);
+                                            let (rect, _) = ui.allocate_exact_size(
+                                                Vec2::new(w, h),
+                                                egui::Sense::hover(),
+                                            );
+                                            ui.painter().image(
+                                                tex.id(),
+                                                rect,
+                                                egui::Rect::from_min_max(
+                                                    egui::Pos2::ZERO,
+                                                    egui::Pos2::new(1.0, 1.0),
+                                                ),
+                                                Color32::WHITE,
+                                            );
+                                            ui.painter().rect_stroke(
+                                                rect,
+                                                8.0,
+                                                Stroke::new(1.0_f32, BORDER),
+                                                egui::StrokeKind::Inside,
+                                            );
+                                        }
+                                        ui.vertical(|ui| {
+                                            let dim = if *width > 0 && *height > 0 {
+                                                format!("图片 {width} × {height}")
+                                            } else {
+                                                "图片".into()
+                                            };
+                                            ui.label(medium_text(&dim, 13.5));
+                                            ui.label(
+                                                RichText::new(human_size(entry.bytes as u64))
+                                                    .monospace()
+                                                    .size(12.0)
+                                                    .color(MUTED),
+                                            );
+                                        });
+                                    });
+                                }
+                                cliphist::SemanticKind::Color { rgb, label } => {
+                                    ui.horizontal(|ui| {
+                                        let (rect, _) = ui.allocate_exact_size(
+                                            Vec2::splat(24.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        ui.painter().rect_filled(
+                                            rect,
+                                            6.0,
+                                            Color32::from_rgb(rgb[0], rgb[1], rgb[2]),
+                                        );
+                                        ui.painter().rect_stroke(
+                                            rect,
+                                            6.0,
+                                            Stroke::new(1.0_f32, BORDER),
+                                            egui::StrokeKind::Inside,
+                                        );
+                                        ui.label(
+                                            RichText::new(label).monospace().size(13.5).color(INK),
+                                        );
+                                    });
+                                }
+                                cliphist::SemanticKind::Code => {
+                                    egui::Frame::new()
+                                        .fill(TRACK)
+                                        .corner_radius(8)
+                                        .inner_margin(egui::Margin::symmetric(10, 6))
+                                        .show(ui, |ui| {
+                                            ui.set_width(ui.available_width());
+                                            ui.label(
+                                                RichText::new(&entry.excerpt)
+                                                    .monospace()
+                                                    .size(12.0)
+                                                    .color(INK),
+                                            );
+                                        });
+                                }
+                                cliphist::SemanticKind::Link { .. } => {
+                                    ui.label(
+                                        RichText::new(&entry.preview).size(13.5).color(PURPLE),
+                                    );
+                                }
+                                cliphist::SemanticKind::PlainText => {
+                                    ui.label(RichText::new(&entry.excerpt).size(13.5).color(INK));
+                                }
+                            }
+                            if let Some((edit_id, draft)) = &mut self.clip_editing_note
+                                && *edit_id == entry.id
+                            {
+                                ui.add_space(6.0);
+                                let mut done = false;
+                                ui.horizontal(|ui| {
+                                    ui.add_sized(
+                                        Vec2::new((ui.available_width() - 120.0).max(160.0), 26.0),
+                                        egui::TextEdit::singleline(draft).hint_text("输入备注…"),
+                                    );
+                                    if compact_button(ui, "保存").clicked() {
+                                        cliphist::set_note(entry.id, Some(draft.clone()));
+                                        done = true;
+                                    }
+                                    if compact_button(ui, "取消").clicked() {
+                                        done = true;
+                                    }
+                                });
+                                if done {
+                                    self.clip_editing_note = None;
+                                }
+                            } else if let Some(note) = &entry.note {
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(format!("备注：{note}"))
+                                        .size(12.0)
+                                        .color(MUTED),
+                                );
+                            }
                         });
                     },
                 );
@@ -2807,6 +3253,10 @@ impl App {
                 },
             );
         });
+
+        if let Some((id, paste, plain_text)) = pending_clip_action {
+            self.trigger_clip_action(id, paste, plain_text, false);
+        }
     }
 
     fn draw_about(&mut self, ui: &mut egui::Ui, cfg: &mut Config, _dirty: &mut bool) {

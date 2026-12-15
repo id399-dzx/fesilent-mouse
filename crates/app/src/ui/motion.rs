@@ -54,6 +54,11 @@ pub(in crate::ui) struct MotionState {
     pub(super) side_pill: SlidingPill,
     pub(super) discovery_pill: SlidingPill,
     pub(super) preset_pill: SlidingPill,
+    /// Phase 2：顶部状态胶囊形态、剪贴板点击行为、保留周期与筛选胶囊。
+    pub(super) capsule_mode_pill: SlidingPill,
+    pub(super) clip_click_pill: SlidingPill,
+    pub(super) clip_retention_pill: SlidingPill,
+    pub(super) clip_filter_pill: SlidingPill,
     /// 「我的设备」编辑区：方位与对齐方式（同一时间只展开一台设备）。
     pub(super) device_side_pill: SlidingPill,
     pub(super) device_align_pill: SlidingPill,
@@ -79,6 +84,10 @@ impl MotionState {
             side_pill: SlidingPill::new(),
             discovery_pill: SlidingPill::new(),
             preset_pill: SlidingPill::new(),
+            capsule_mode_pill: SlidingPill::new(),
+            clip_click_pill: SlidingPill::new(),
+            clip_retention_pill: SlidingPill::new(),
+            clip_filter_pill: SlidingPill::new(),
             device_side_pill: SlidingPill::new(),
             device_align_pill: SlidingPill::new(),
             workspace: WorkspaceMotion::new(),

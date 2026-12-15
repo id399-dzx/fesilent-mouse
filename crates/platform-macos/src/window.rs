@@ -185,6 +185,192 @@ pub fn order_out(ns_view: *mut c_void) {
     }
 }
 
+/// 记录展开顶部状态胶囊之前的前台应用 PID，收起或一键直贴时把键盘焦点交回原应用。
+static PREV_FRONT_PID: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// 把 `ns_view` 所在窗口设为顶部磨砂玻璃状态胶囊：
+/// 浮动在常规窗口之上（`NSStatusWindowLevel`）、所有桌面空间可见、透明、接受鼠标交互，
+/// 并在内容视图下方铺设带圆角遮罩的原生 `NSVisualEffectView` 实时磨砂模糊与原生柔和投影。
+/// 主线程调用，约定同 [`configure_overlay`]。
+pub fn configure_capsule(ns_view: *mut c_void) -> bool {
+    use objc2::rc::Retained;
+    use objc2::runtime::{AnyObject, Bool};
+    use objc2::{MainThreadMarker, MainThreadOnly, msg_send};
+    use objc2_app_kit::{
+        NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAutoresizingMaskOptions,
+        NSColor, NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState,
+        NSVisualEffectView, NSWindowCollectionBehavior, NSWindowOrderingMode,
+    };
+
+    if ns_view.is_null() {
+        return false;
+    }
+    let Some(mtm) = MainThreadMarker::new() else {
+        return false;
+    };
+    // SAFETY: 按约定，ns_view 为主线程上有效的 NSView*；仅借用不转移所有权。
+    let view = unsafe { &*(ns_view as *const NSView) };
+    let Some(window) = view.window() else {
+        return false;
+    };
+    /// `NSStatusWindowLevel`（= 25）：位于常规窗口之上，贴合顶部状态区。
+    const STATUS_LEVEL: isize = 25;
+    window.setLevel(STATUS_LEVEL);
+    window.setCollectionBehavior(
+        NSWindowCollectionBehavior::CanJoinAllSpaces
+            | NSWindowCollectionBehavior::Stationary
+            | NSWindowCollectionBehavior::FullScreenAuxiliary
+            | NSWindowCollectionBehavior::IgnoresCycle,
+    );
+    window.setIgnoresMouseEvents(false);
+    window.setOpaque(false);
+    window.setBackgroundColor(Some(&NSColor::clearColor()));
+    window.setHasShadow(true);
+
+    // 铺设原生实时液态磨砂玻璃背景并裁切为圆角（Sidebar + 0.72 透明度，比 Popover 更清透）
+    // SAFETY: 主线程读取内容视图的父视图并向其插入原生效果视图与设置 CALayer 圆角。
+    if let Some(frame_view) = unsafe { view.superview() } {
+        let effect: Retained<NSVisualEffectView> =
+            NSVisualEffectView::initWithFrame(NSVisualEffectView::alloc(mtm), frame_view.bounds());
+        effect.setMaterial(NSVisualEffectMaterial::Sidebar);
+        effect.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
+        effect.setState(NSVisualEffectState::Active);
+        effect.setAutoresizingMask(
+            NSAutoresizingMaskOptions::ViewWidthSizable
+                | NSAutoresizingMaskOptions::ViewHeightSizable,
+        );
+        // SAFETY: `setAlphaValue:`、`setWantsLayer:` 与 `layer` 属性均为 AppKit/QuartzCore 标准接口。
+        unsafe {
+            let eff_obj: *mut AnyObject = Retained::as_ptr(&effect) as *mut AnyObject;
+            let _: () = msg_send![eff_obj, setAlphaValue: 0.72_f64];
+            let _: () = msg_send![eff_obj, setWantsLayer: Bool::YES];
+            let layer: *mut AnyObject = msg_send![eff_obj, layer];
+            if !layer.is_null() {
+                let _: () = msg_send![layer, setCornerRadius: 16.0_f64];
+                let _: () = msg_send![layer, setMasksToBounds: Bool::YES];
+            }
+        }
+        frame_view.addSubview_positioned_relativeTo(
+            &effect,
+            NSWindowOrderingMode::Below,
+            Some(view),
+        );
+        // SAFETY: NSAppearanceNameAqua 为 AppKit 导出的全局常量，进程生命周期内有效。
+        let aqua = unsafe { NSAppearanceNameAqua };
+        if let Some(appearance) = NSAppearance::appearanceNamed(aqua) {
+            window.setAppearance(Some(&appearance));
+        }
+    }
+    true
+}
+
+/// 胶囊在收起态/微提示态/展开态之间切换时，同步更新底层磨砂玻璃的圆角半径并刷新系统投影。
+pub fn set_capsule_corner_radius(ns_view: *mut c_void, radius: f64) {
+    use objc2::runtime::{AnyObject, Bool};
+    use objc2::{class, msg_send};
+
+    if ns_view.is_null() {
+        return;
+    }
+    // SAFETY: 按约定，ns_view 为主线程上有效的 NSView*；遍历其父视图中的 NSVisualEffectView 更新圆角。
+    unsafe {
+        let view = &*(ns_view as *const NSView);
+        let Some(window) = view.window() else {
+            return;
+        };
+        let Some(frame_view) = view.superview() else {
+            return;
+        };
+        let subviews = frame_view.subviews();
+        let vev_class = class!(NSVisualEffectView);
+        for i in 0..subviews.count() {
+            let sub = subviews.objectAtIndex(i);
+            let sub_ptr: *const NSView = objc2::rc::Retained::as_ptr(&sub);
+            let sub_obj = sub_ptr as *mut AnyObject;
+            let is_vev: Bool = msg_send![sub_obj, isKindOfClass: vev_class];
+            if is_vev.as_bool() {
+                let _: () = msg_send![sub_obj, setWantsLayer: Bool::YES];
+                let layer: *mut AnyObject = msg_send![sub_obj, layer];
+                if !layer.is_null() {
+                    let _: () = msg_send![layer, setCornerRadius: radius];
+                    let _: () = msg_send![layer, setMasksToBounds: Bool::YES];
+                }
+            }
+        }
+        let win_ptr: *const objc2_app_kit::NSWindow = objc2::rc::Retained::as_ptr(&window);
+        let _: () = msg_send![win_ptr as *mut AnyObject, invalidateShadow];
+    }
+}
+
+/// 捕获展开胶囊之前的前台应用 PID（忽略本进程自身）。须在主线程调用。
+pub fn capture_previous_app() {
+    use objc2::runtime::AnyObject;
+    use objc2::{class, msg_send};
+
+    let self_pid = std::process::id() as i32;
+    // SAFETY: AppKit 已链接；`NSWorkspace.sharedWorkspace.frontmostApplication` 为只读对象指针，
+    // 在本次调用内读取其 `processIdentifier` 标量，不跨线程或长期持有指针。
+    unsafe {
+        let workspace: *mut AnyObject = msg_send![class!(NSWorkspace), sharedWorkspace];
+        if workspace.is_null() {
+            return;
+        }
+        let app: *mut AnyObject = msg_send![workspace, frontmostApplication];
+        if app.is_null() {
+            return;
+        }
+        let pid: i32 = msg_send![app, processIdentifier];
+        if pid > 0 && pid != self_pid {
+            PREV_FRONT_PID.store(pid, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
+/// 激活胶囊窗口以接收键盘输入（搜索框打字 / 方向键导航 / Esc 收起）。须在主线程调用。
+pub fn focus_capsule(ns_view: *mut c_void) {
+    use objc2::runtime::{AnyObject, Bool};
+    use objc2::{class, msg_send};
+
+    if ns_view.is_null() {
+        return;
+    }
+    capture_previous_app();
+    // SAFETY: 按约定，ns_view 为主线程上有效的 NSView*；激活本应用并将胶囊窗置为 key window。
+    unsafe {
+        let ns_app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+        if !ns_app.is_null() {
+            let _: () = msg_send![ns_app, activateIgnoringOtherApps: Bool::YES];
+        }
+        let view = &*(ns_view as *const NSView);
+        if let Some(window) = view.window() {
+            window.makeKeyAndOrderFront(None);
+        }
+    }
+}
+
+/// 把键盘焦点归还给展开胶囊前的前台应用（用于收起与一键直贴）。须在主线程调用。
+pub fn restore_previous_app() {
+    use objc2::runtime::{AnyObject, Bool};
+    use objc2::{class, msg_send};
+
+    let pid = PREV_FRONT_PID.swap(0, std::sync::atomic::Ordering::AcqRel);
+    if pid <= 0 {
+        return;
+    }
+    // SAFETY: `NSRunningApplication.runningApplicationWithProcessIdentifier:` 按系统 PID 查找，
+    // 返回空指针时跳过；`NSApplicationActivateIgnoringOtherApps = 1 << 1`。
+    unsafe {
+        let app: *mut AnyObject = msg_send![
+            class!(NSRunningApplication),
+            runningApplicationWithProcessIdentifier: pid
+        ];
+        if !app.is_null() {
+            let opts: usize = 1 << 1;
+            let _: Bool = msg_send![app, activateWithOptions: opts];
+        }
+    }
+}
+
 /// 当前鼠标光标位置（全局点坐标，左上原点，与 winit 逻辑坐标一致）。
 pub fn cursor_position() -> Option<(f64, f64)> {
     use std::ffi::c_void as Void;

@@ -156,3 +156,104 @@ pub fn cursor_position() -> Option<(f64, f64)> {
     unsafe { GetCursorPos(&mut point) }.ok()?;
     Some((f64::from(point.x), f64::from(point.y)))
 }
+
+/// 展开胶囊前记录的原前台窗口句柄，用于收起与一键直贴时准确归还焦点。
+static PREV_FOREGROUND_HWND: std::sync::atomic::AtomicIsize =
+    std::sync::atomic::AtomicIsize::new(0);
+
+/// 把顶部液态玻璃状态胶囊设为：置顶、工具窗口（不进任务栏/Alt-Tab）、默认不激活，
+/// 但**不**穿透鼠标事件（允许悬停与点击），同时确保分层属性可见（防 DWM 隐形）。
+pub fn configure_capsule(hwnd: isize) -> bool {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GWL_EXSTYLE, GetWindowLongPtrW, SetWindowLongPtrW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        WS_EX_TOPMOST,
+    };
+    if hwnd == 0 {
+        return false;
+    }
+    let handle = HWND(hwnd as *mut core::ffi::c_void);
+    // SAFETY: handle 为本进程 UI 线程上存活的窗口句柄；只读写扩展样式位。
+    unsafe {
+        let style = GetWindowLongPtrW(handle, GWL_EXSTYLE);
+        let extra = (WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST).0 as isize;
+        SetWindowLongPtrW(handle, GWL_EXSTYLE, style | extra);
+    }
+    ensure_layered_visible(hwnd)
+}
+
+/// 切换胶囊窗口是否允许获取键盘焦点（展开检索时开启，收起常驻时恢复 `WS_EX_NOACTIVATE`）。
+pub fn set_capsule_activatable(hwnd: isize, activatable: bool) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GWL_EXSTYLE, GetWindowLongPtrW, SetWindowLongPtrW, WS_EX_NOACTIVATE,
+    };
+    if hwnd == 0 {
+        return;
+    }
+    let handle = HWND(hwnd as *mut core::ffi::c_void);
+    // SAFETY: handle 为本进程 UI 线程上存活的窗口句柄；更新 `WS_EX_NOACTIVATE` 位。
+    unsafe {
+        let style = GetWindowLongPtrW(handle, GWL_EXSTYLE);
+        let bit = WS_EX_NOACTIVATE.0 as isize;
+        let next = if activatable {
+            style & !bit
+        } else {
+            style | bit
+        };
+        if next != style {
+            SetWindowLongPtrW(handle, GWL_EXSTYLE, next);
+        }
+    }
+}
+
+/// 捕获展开胶囊前的前台窗口句柄（忽略本进程自身窗口）。
+pub fn capture_previous_foreground() {
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    let self_pid = std::process::id();
+    // SAFETY: 仅查询当前前台窗口句柄及其所属 PID，不持有资源。
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
+            return;
+        }
+        let mut pid = 0u32;
+        let _ = GetWindowThreadProcessId(fg, Some(&mut pid));
+        if pid != 0 && pid != self_pid {
+            PREV_FOREGROUND_HWND.store(fg.0 as isize, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
+/// 激活胶囊窗口以接收搜索输入与键盘导航。
+pub fn focus_capsule(hwnd: isize) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{SW_SHOW, SetForegroundWindow, ShowWindow};
+    if hwnd == 0 {
+        return;
+    }
+    capture_previous_foreground();
+    set_capsule_activatable(hwnd, true);
+    ensure_layered_visible(hwnd);
+    let handle = HWND(hwnd as *mut core::ffi::c_void);
+    // SAFETY: handle 为本进程 UI 线程上存活的窗口句柄；仅激活并置前。
+    unsafe {
+        let _ = ShowWindow(handle, SW_SHOW);
+        let _ = SetForegroundWindow(handle);
+    }
+}
+
+/// 将键盘焦点交回展开胶囊前的前台窗口（用于收起与一键直贴）。
+pub fn restore_previous_foreground(capsule_hwnd: isize) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow;
+    set_capsule_activatable(capsule_hwnd, false);
+    let prev = PREV_FOREGROUND_HWND.swap(0, std::sync::atomic::Ordering::AcqRel);
+    if prev == 0 {
+        return;
+    }
+    // SAFETY: 若原窗口已关闭，`SetForegroundWindow` 安全返回 FALSE，无未定义行为。
+    unsafe {
+        let _ = SetForegroundWindow(HWND(prev as *mut core::ffi::c_void));
+    }
+}

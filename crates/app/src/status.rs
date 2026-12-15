@@ -68,6 +68,8 @@ pub struct ConnStatus {
     /// 光标穿过屏幕边界（入屏/交还）时的回调，界面据此播放穿越提示。
     crossing_listener: Mutex<Option<CrossingListener>>,
     drag_badge_listener: Mutex<Option<DragBadgeListener>>,
+    /// 快捷键呼出/收起顶部状态胶囊的回调。
+    capsule_listener: Mutex<Option<CapsuleListener>>,
     /// 当前会话对端的操作系统（ms_proto::OS_*；未知/旧版对端为 None）。
     peer_os: Mutex<Option<u8>>,
     /// 名称同步：界面 → 守护（待发给对端）。
@@ -93,6 +95,9 @@ pub enum DragBadgeState {
 
 /// 跨屏拖放图标回调（守护线程 → UI 事件循环）。
 pub type DragBadgeListener = Box<dyn Fn(DragBadgeState) + Send + Sync>;
+
+/// 快捷胶囊切换回调（守护线程 → UI 事件循环）。
+pub type CapsuleListener = Box<dyn Fn() + Send + Sync>;
 
 /// 本机与对端屏幕尺寸。
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -125,6 +130,7 @@ impl ConnStatus {
             pair_target: Mutex::new(None),
             crossing_listener: Mutex::new(None),
             drag_badge_listener: Mutex::new(None),
+            capsule_listener: Mutex::new(None),
             peer_os: Mutex::new(None),
             name_outbox: Mutex::new(Vec::new()),
             peer_reported_name: Mutex::new(None),
@@ -332,6 +338,24 @@ impl ConnStatus {
             .as_ref()
         {
             listener(x, y);
+        }
+    }
+
+    pub fn set_capsule_listener(&self, listener: Option<CapsuleListener>) {
+        *self
+            .capsule_listener
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = listener;
+    }
+
+    pub fn notify_capsule_toggle(&self) {
+        if let Some(listener) = self
+            .capsule_listener
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            listener();
         }
     }
 

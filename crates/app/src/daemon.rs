@@ -40,6 +40,7 @@ struct LiveSettings {
     edge_push: f64,
     return_push: f64,
     shortcuts: Option<(Shortcut, Shortcut)>,
+    capsule_shortcut: Option<Shortcut>,
     display_offset: f64,
 }
 
@@ -73,6 +74,9 @@ impl LiveSettings {
             shortcuts: c
                 .shortcuts_enabled
                 .then_some((c.switch_shortcut.binding(), c.lock_shortcut.binding())),
+            capsule_shortcut: (c.shortcuts_enabled
+                && c.capsule_mode != crate::config::CapsuleMode::Off)
+                .then_some(c.capsule_shortcut.binding()),
             display_offset: c.display_offset,
         }
     }
@@ -122,6 +126,55 @@ pub fn open_input_permission_settings() {
 pub fn write_clipboard(content: &ms_platform::ClipboardContent) -> Result<(), String> {
     let mut c = make_platform().clipboard().map_err(|e| e.to_string())?;
     c.write(content).map_err(|e| e.to_string())
+}
+
+/// 一键直贴：写入系统剪贴板（可选纯文本），并在短延迟后向当前前台窗口注入 Cmd+V / Ctrl+V。
+/// 返回 `Ok(true)` 表示已触发自动粘贴；返回 `Ok(false)` 表示无辅助功能权限，已降级为仅复制。
+pub fn paste_clipboard(
+    content: &ms_platform::ClipboardContent,
+    plain_text: bool,
+) -> Result<bool, String> {
+    let payload = if plain_text {
+        match content {
+            ms_platform::ClipboardContent::Html(h) => {
+                ms_platform::ClipboardContent::Text(ms_platform::html_to_text(h))
+            }
+            other => other.clone(),
+        }
+    } else {
+        content.clone()
+    };
+    write_clipboard(&payload)?;
+    if !input_permission_granted() {
+        return Ok(false);
+    }
+    std::thread::spawn(|| {
+        // 等快捷胶囊收起、系统把键盘焦点自然交回原前台窗口后再触发粘贴。
+        std::thread::sleep(std::time::Duration::from_millis(90));
+        let Ok(mut inject) = make_platform().input_inject() else {
+            return;
+        };
+        let modifier = if cfg!(target_os = "macos") {
+            ms_platform::HidKey(0xE3) // Left GUI (Command)
+        } else {
+            ms_platform::HidKey(0xE0) // Left Ctrl
+        };
+        let v_key = ms_platform::HidKey(0x19); // 'V'
+        let seq = [
+            (modifier, true),
+            (v_key, true),
+            (v_key, false),
+            (modifier, false),
+        ];
+        for (key, down) in seq {
+            if inject.key(key, down).is_err() {
+                let _ = inject.release_all();
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(12));
+        }
+    });
+    Ok(true)
 }
 
 fn parse_side(s: &str) -> Result<Edge, String> {
@@ -1672,6 +1725,7 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
     let mut receiver = InputReceiver::new(recv_stream);
     let mut key_stats = KeyLinkStats::default();
     let mut key_stats_logged = (KeyLinkStats::default(), 0u64);
+    let mut capsule_tracker = ms_core::input_map::ShortcutTracker::default();
 
     // 拖放图标：对端告知它正带着文件进入本机（DragCarry），或对端暂存的文件等本机松手。
     let mut peer_carry: Option<u32> = None;
@@ -1795,6 +1849,9 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
                     }
                     cur.apply(&mut engine);
                     inject.set_smooth_scroll(cur.smooth_scroll);
+                    if cur.capsule_shortcut != live.capsule_shortcut {
+                        capsule_tracker.reset();
+                    }
                     live = cur;
                     tracing::info!(
                         target: "mouseshare::app",
@@ -1831,6 +1888,13 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
             }
             Some((captured_at, ev)) = rx.recv() => {
                 let prev = engine.state();
+                if let InputEvent::Key { key, down } = ev
+                    && prev == ms_core::control::ControlState::Local
+                    && let Some(binding) = live.capsule_shortcut
+                    && capsule_tracker.update(key.0, down, binding)
+                {
+                    status.notify_capsule_toggle();
+                }
                 let mut dropped = if file_transfer { drag_tracker.on_local_event(&ev, prev) } else { None };
                 let mut out = feed_captured(&mut engine, captured_at, ev, &mut input_stats, &mut key_stats);
                 // 发送端合并：网络或循环短暂繁忙时，本机已积压的移动只发最新影子坐标，

@@ -691,7 +691,7 @@ pub(super) struct GlWindow {
     pub(super) gl: glow::Context,
 }
 
-/// 创建隐藏的透明浮层窗口与它自己的 GL 上下文。
+/// 创建隐藏的透明浮层窗口与它自己的 GL 上下文（鼠标穿透，用于穿越提示与拖放图标）。
 ///
 /// # Safety
 /// 调用 glutin 的 GL 上下文/表面创建 FFI；入参均为本函数构造的合法句柄。
@@ -700,6 +700,29 @@ pub(super) unsafe fn create_gl_window(
     event_loop: &ActiveEventLoop,
     title: &str,
     size: (f64, f64),
+) -> Result<GlWindow, String> {
+    // SAFETY: 转发给内部实现，所有句柄合法性约定一致。
+    unsafe { create_gl_window_inner(event_loop, title, size, false) }
+}
+
+/// 创建隐藏的可交互透明胶囊窗口与它自己的 GL 上下文（接受悬停与点击，用于顶部状态胶囊）。
+///
+/// # Safety
+/// 同 [`create_gl_window`]。
+pub(super) unsafe fn create_capsule_gl_window(
+    event_loop: &ActiveEventLoop,
+    title: &str,
+    size: (f64, f64),
+) -> Result<GlWindow, String> {
+    // SAFETY: 转发给内部实现，所有句柄合法性约定一致。
+    unsafe { create_gl_window_inner(event_loop, title, size, true) }
+}
+
+unsafe fn create_gl_window_inner(
+    event_loop: &ActiveEventLoop,
+    title: &str,
+    size: (f64, f64),
+    interactive: bool,
 ) -> Result<GlWindow, String> {
     let attrs = Window::default_attributes()
         .with_title(title)
@@ -800,14 +823,43 @@ pub(super) unsafe fn create_gl_window(
                 .unwrap_or(std::ptr::null())
         })
     };
-    let _ = window.set_cursor_hittest(false);
-    configure_native(&window);
+    if interactive {
+        configure_capsule_native(&window);
+    } else {
+        let _ = window.set_cursor_hittest(false);
+        configure_native(&window);
+    }
     Ok(GlWindow {
         window,
         gl_context,
         gl_surface,
         gl,
     })
+}
+
+fn configure_capsule_native(window: &Window) {
+    #[cfg(target_os = "macos")]
+    {
+        use winit::raw_window_handle::RawWindowHandle;
+        if let Ok(handle) = window.window_handle()
+            && let RawWindowHandle::AppKit(appkit) = handle.as_raw()
+        {
+            ms_platform_macos::window::configure_capsule(appkit.ns_view.as_ptr());
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use winit::raw_window_handle::RawWindowHandle;
+        if let Ok(handle) = window.window_handle()
+            && let RawWindowHandle::Win32(win32) = handle.as_raw()
+        {
+            ms_platform_windows::window::configure_capsule(win32.hwnd.get());
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = window;
+    }
 }
 
 /// 记录 GL 上下文所在显卡，排查双显卡机器上的跨显卡拷贝。

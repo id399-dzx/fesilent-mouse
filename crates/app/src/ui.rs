@@ -41,6 +41,7 @@ mod crossing_overlay;
 mod drag_badge;
 #[cfg(target_os = "macos")]
 mod drop_catcher;
+mod status_capsule;
 mod views;
 
 /// 独立 UI 预览不读取用户设置、不发起连接，也不申请输入权限。
@@ -882,10 +883,17 @@ fn build_tray_menu(running: bool) -> Menu {
         "连接设备"
     };
     let toggle = MenuItem::with_id("toggle", toggle_label, true, None);
+    let capsule = MenuItem::with_id("capsule", "展开快捷胶囊", true, None);
     let settings = MenuItem::with_id("settings", "打开工作空间…", true, None);
     let quit = MenuItem::with_id("quit", "退出 Fesilent Mouse", true, None);
     let menu = Menu::new();
-    let _ = menu.append_items(&[&toggle, &settings, &PredefinedMenuItem::separator(), &quit]);
+    let _ = menu.append_items(&[
+        &toggle,
+        &capsule,
+        &settings,
+        &PredefinedMenuItem::separator(),
+        &quit,
+    ]);
     menu
 }
 
@@ -934,6 +942,17 @@ enum UserEvent {
     Crossing(f64, f64),
     /// 跨屏拖放图标状态（T-508）。
     DragBadge(crate::status::DragBadgeState),
+    /// 快捷键或托盘切换顶部液态玻璃快捷胶囊。
+    ToggleCapsule,
+    /// 跨机剪贴板收到新内容：在顶部胶囊播放轻提示。
+    ClipSynced(cliphist::ClipNotice),
+    /// 传输完成/锁定变化等轻量胶囊微提示。
+    CapsuleNotice {
+        badge: String,
+        title: String,
+        detail: String,
+        accent_kind: u8,
+    },
     /// macOS：把本机正在进行的拖放交给接收窗口「接住」（T-508）。
     #[cfg(target_os = "macos")]
     CatchDrop,
@@ -955,6 +974,9 @@ struct App {
     current_overlay: Option<OverlayKind>,
     drag_badge: Option<drag_badge::DragBadge>,
     drag_badge_failed: bool,
+    /// 顶部液态玻璃状态胶囊与快控面板（Phase 2）。
+    status_capsule: Option<status_capsule::StatusCapsule>,
+    status_capsule_failed: bool,
     #[cfg(target_os = "macos")]
     drop_catcher: Option<drop_catcher::DropCatcher>,
     /// 主窗口自己的下一次唤醒时间：浮层定时器把事件循环叫醒时，主窗口未到期就不重绘。
@@ -979,6 +1001,14 @@ struct App {
     diag_result: Option<String>,
     /// 最近一次剪贴板历史回填的结果提示（T-808）。
     clip_result: Option<String>,
+    /// 主工作台共享记录页：搜索关键词、筛选标签、短语表单、备注编辑与缩略图缓存。
+    clip_search: String,
+    clip_filter: usize,
+    clip_adding_phrase: bool,
+    clip_phrase_draft: String,
+    clip_phrase_note: String,
+    clip_editing_note: Option<(u64, String)>,
+    clip_thumbs: std::collections::HashMap<u64, egui::TextureHandle>,
     section: views::Section,
     motion: views::MotionState,
     manual_connection: bool,
@@ -1079,13 +1109,18 @@ impl App {
                 _ => {}
             }
         }
-        // 剪贴板历史容量按配置生效（T-808；0=关闭，改 config.json 后重启生效）
-        cliphist::set_cap(
-            config
+        // 初始化跨机剪贴板工作台（容量、保留策略、收藏持久化目录；预览模式纯内存）。
+        {
+            let (cap, retention) = config
                 .lock()
-                .map(|c| c.clip_history)
-                .unwrap_or(cliphist::DEFAULT_CAP),
-        );
+                .map(|c| (c.clip_history, c.clip_retention))
+                .unwrap_or((cliphist::DEFAULT_CAP, cliphist::ClipRetention::SessionOnly));
+            let storage = (!ui_preview).then(cliphist::default_storage_dir).flatten();
+            cliphist::init(cap, retention, storage);
+            if ui_preview {
+                cliphist::seed_preview_samples();
+            }
+        }
         Self {
             proxy,
             args,
@@ -1096,6 +1131,8 @@ impl App {
             current_overlay: None,
             drag_badge: None,
             drag_badge_failed: false,
+            status_capsule: None,
+            status_capsule_failed: false,
             #[cfg(target_os = "macos")]
             drop_catcher: None,
             main_wake_at: None,
@@ -1113,6 +1150,13 @@ impl App {
             hide_requested: false,
             diag_result: None,
             clip_result: None,
+            clip_search: String::new(),
+            clip_filter: 0,
+            clip_adding_phrase: false,
+            clip_phrase_draft: String::new(),
+            clip_phrase_note: String::new(),
+            clip_editing_note: None,
+            clip_thumbs: std::collections::HashMap::new(),
             section: views::Section::Connection,
             motion: views::MotionState::new(),
             manual_connection,
@@ -1216,6 +1260,21 @@ impl App {
                     self.handle.is_running()
                 };
                 self.set_toggle_text(running);
+            }
+            "capsule" => {
+                let mode = self
+                    .config
+                    .lock()
+                    .map(|c| c.capsule_mode)
+                    .unwrap_or(config::CapsuleMode::AlwaysVisible);
+                if let Some(capsule) = self.status_capsule.as_mut() {
+                    let effective = if mode == config::CapsuleMode::Off {
+                        config::CapsuleMode::EventOnly
+                    } else {
+                        mode
+                    };
+                    capsule.toggle_expanded(effective);
+                }
             }
             "settings" => {
                 self.activate_window();
@@ -1453,6 +1512,245 @@ impl App {
         }
     }
 
+    /// 预先创建顶部液态玻璃状态胶囊窗口，并按用户设置同步常驻或隐藏形态。
+    fn ensure_status_capsule(&mut self, event_loop: &ActiveEventLoop) {
+        if self.status_capsule.is_none() && !self.status_capsule_failed && self.gl_window.is_some()
+        {
+            // SAFETY: 在事件循环回调（主线程、循环活跃）中创建胶囊 GL 上下文。
+            match unsafe { status_capsule::StatusCapsule::new(event_loop) } {
+                Ok(mut capsule) => {
+                    let mode = self
+                        .config
+                        .lock()
+                        .map(|c| c.capsule_mode)
+                        .unwrap_or(config::CapsuleMode::AlwaysVisible);
+                    capsule.sync_mode(mode);
+                    if self.ui_preview
+                        && let Ok(val) = std::env::var("FESILENT_UI_PREVIEW_CAPSULE")
+                    {
+                        capsule.apply_preview_override(val.trim());
+                    }
+                    self.status_capsule = Some(capsule);
+                    self.current_overlay = Some(OverlayKind::Capsule);
+                }
+                Err(error) => {
+                    tracing::warn!(target: "mouseshare::ui", %error, "顶部状态胶囊不可用，本次运行不再尝试");
+                    self.status_capsule_failed = true;
+                    self.current_overlay = Some(OverlayKind::Capsule);
+                }
+            }
+        }
+    }
+
+    fn capsule_snapshot(&self) -> status_capsule::CapsuleSnapshot {
+        let cfg = self
+            .config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let active_id = cfg.devices.active_target.clone();
+        let active_name = active_id
+            .as_deref()
+            .and_then(|id| cfg.devices.record(id))
+            .map(|r| r.name.clone())
+            .or_else(|| cfg.connect.clone());
+        let devices = cfg
+            .devices
+            .records
+            .iter()
+            .map(|r| (r.fingerprint.clone(), r.name.clone()))
+            .collect();
+        status_capsule::CapsuleSnapshot {
+            mode: cfg.capsule_mode,
+            click_action: cfg.clip_click_action,
+            shortcut_label: cfg.capsule_shortcut.label(),
+            running: self.handle.is_running(),
+            phase: self.handle.status.phase(),
+            control_state: self.handle.status.control_state(),
+            locked: self.handle.status.local_locked(),
+            rtt_ms: self.handle.status.rtt_ms(),
+            active_device_id: active_id,
+            active_device_name: active_name,
+            devices,
+        }
+    }
+
+    /// 执行用户在胶囊或主工作台触发的剪贴板直贴/复制动作。
+    pub(super) fn trigger_clip_action(
+        &mut self,
+        id: u64,
+        paste: bool,
+        plain_text: bool,
+        from_capsule: bool,
+    ) {
+        let Some(entry) = cliphist::snapshot().into_iter().find(|e| e.id == id) else {
+            return;
+        };
+        let Some(content) = entry.refill else {
+            self.clip_result = Some("该条目超过大小上限，仅保留预览。".into());
+            return;
+        };
+        let (mode, toasts_on) = self
+            .config
+            .lock()
+            .map(|c| (c.capsule_mode, c.capsule_toasts))
+            .unwrap_or((config::CapsuleMode::AlwaysVisible, true));
+        if from_capsule
+            && paste
+            && let Some(capsule) = self.status_capsule.as_mut()
+        {
+            capsule.collapse_for_paste(mode);
+        }
+        if self.ui_preview {
+            let msg = if paste {
+                "预览模式：已模拟一键直贴。".to_owned()
+            } else {
+                "预览模式：未写入系统剪贴板。".to_owned()
+            };
+            self.clip_result = Some(msg.clone());
+            if toasts_on && let Some(capsule) = self.status_capsule.as_mut() {
+                capsule.show_toast(
+                    status_capsule::CapsuleToast::info(
+                        "预览",
+                        "剪贴板操作",
+                        msg,
+                        egui::Color32::from_rgb(79, 70, 229),
+                    ),
+                    mode,
+                );
+            }
+            return;
+        }
+        let outcome: Result<String, String> = if paste {
+            match daemon::paste_clipboard(&content, plain_text) {
+                Ok(true) => Ok(if plain_text {
+                    "已以纯文本直贴到原窗口。".into()
+                } else {
+                    "已一键直贴到原窗口。".into()
+                }),
+                Ok(false) => Ok("已复制到剪贴板（授予辅助功能权限后可自动粘贴）。".into()),
+                Err(error) => Err(format!("粘贴失败：{error}")),
+            }
+        } else {
+            let payload = if plain_text {
+                match &content {
+                    ms_platform::ClipboardContent::Html(h) => {
+                        ms_platform::ClipboardContent::Text(ms_platform::html_to_text(h))
+                    }
+                    other => other.clone(),
+                }
+            } else {
+                content
+            };
+            daemon::write_clipboard(&payload)
+                .map(|()| "已复制到本机剪贴板，可以粘贴。".into())
+                .map_err(|error| format!("复制失败：{error}"))
+        };
+        match outcome {
+            Ok(msg) => {
+                self.clip_result = Some(msg.clone());
+                if !from_capsule
+                    && toasts_on
+                    && let Some(capsule) = self.status_capsule.as_mut()
+                {
+                    capsule.show_toast(
+                        status_capsule::CapsuleToast::info(
+                            "剪贴板",
+                            "操作完成",
+                            msg,
+                            egui::Color32::from_rgb(22, 163, 74),
+                        ),
+                        mode,
+                    );
+                }
+            }
+            Err(err) => {
+                self.clip_result = Some(err.clone());
+                if toasts_on && let Some(capsule) = self.status_capsule.as_mut() {
+                    capsule.show_toast(
+                        status_capsule::CapsuleToast::info(
+                            "失败",
+                            "剪贴板失败",
+                            err,
+                            egui::Color32::from_rgb(220, 38, 38),
+                        ),
+                        mode,
+                    );
+                }
+            }
+        }
+    }
+
+    fn handle_capsule_action(&mut self, action: status_capsule::CapsuleAction) {
+        use status_capsule::CapsuleAction;
+        match action {
+            CapsuleAction::None => {}
+            CapsuleAction::ToggleLock => {
+                let next = !self.handle.status.local_locked();
+                self.handle.status.request_local_lock(next);
+            }
+            CapsuleAction::ToggleRunning => {
+                self.on_menu("toggle");
+            }
+            CapsuleAction::SelectDevice(id) => {
+                let mut cfg = self
+                    .config
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                if cfg.devices.select(&id).is_ok() {
+                    if let Some(rec) = cfg.devices.record(&id) {
+                        if let Some(placement) = rec.placement {
+                            cfg.side = match placement.side {
+                                ms_proto::Edge::Left => "left",
+                                ms_proto::Edge::Top => "top",
+                                ms_proto::Edge::Bottom => "bottom",
+                                ms_proto::Edge::Right => "right",
+                            }
+                            .to_owned();
+                            cfg.display_offset = placement.offset_px;
+                        }
+                        cfg.connect = rec.address.clone();
+                        self.peer_ip = cfg.connect.clone().unwrap_or_default();
+                        self.manual_connection = !self.peer_ip.is_empty();
+                    }
+                    self.store_config(&cfg);
+                    if self.handle.is_running() {
+                        self.handle.stop();
+                        self.handle.start();
+                    }
+                }
+            }
+            CapsuleAction::OpenWorkspace => {
+                self.activate_window();
+                self.redraw();
+            }
+            CapsuleAction::PasteClip { id, plain_text } => {
+                self.trigger_clip_action(id, true, plain_text, true);
+            }
+            CapsuleAction::CopyClip { id, plain_text } => {
+                self.trigger_clip_action(id, false, plain_text, true);
+            }
+            CapsuleAction::DecideTransfer(id, approve) => {
+                transfers::center().decide(id, approve);
+            }
+            CapsuleAction::CancelTransfer(id) => {
+                transfers::center().cancel(id);
+            }
+        }
+    }
+
+    fn sync_capsule_mode_from_config(&mut self) {
+        let mode = self
+            .config
+            .lock()
+            .map(|c| c.capsule_mode)
+            .unwrap_or(config::CapsuleMode::AlwaysVisible);
+        if let Some(capsule) = self.status_capsule.as_mut() {
+            capsule.sync_mode(mode);
+        }
+    }
+
     /// 预先创建拖放图标窗口：首次拖到本机时不必当场建 GL 上下文（会卡一下）。
     fn ensure_drag_badge(&mut self, event_loop: &ActiveEventLoop) {
         // 主窗口建好之前不建：各窗口 GL 上下文的切换以主窗口为基准。
@@ -1525,6 +1823,7 @@ impl App {
 enum OverlayKind {
     Crossing,
     Badge,
+    Capsule,
 }
 
 fn prefers_reduced_motion_now() -> bool {
@@ -1559,6 +1858,7 @@ impl ApplicationHandler<UserEvent> for App {
         self.tray = build_tray();
         if self.gl_window.is_some() {
             self.ensure_drag_badge(event_loop);
+            self.ensure_status_capsule(event_loop);
         }
         #[cfg(target_os = "macos")]
         {
@@ -1629,6 +1929,39 @@ impl ApplicationHandler<UserEvent> for App {
             }
             return;
         }
+        if self.status_capsule.as_ref().is_some_and(|c| c.id() == id) {
+            let (mode, hover_expand) = self
+                .config
+                .lock()
+                .map(|c| (c.capsule_mode, c.capsule_hover_expand))
+                .unwrap_or((config::CapsuleMode::AlwaysVisible, true));
+            match event {
+                WindowEvent::RedrawRequested => {
+                    let snap = self.capsule_snapshot();
+                    let make_current = self.current_overlay != Some(OverlayKind::Capsule);
+                    let action = self
+                        .status_capsule
+                        .as_mut()
+                        .map(|c| c.draw(&snap, make_current))
+                        .unwrap_or(status_capsule::CapsuleAction::None);
+                    self.current_overlay = Some(OverlayKind::Capsule);
+                    self.handle_capsule_action(action);
+                }
+                WindowEvent::Resized(size) => {
+                    let make_current = self.current_overlay != Some(OverlayKind::Capsule);
+                    if let Some(capsule) = self.status_capsule.as_ref() {
+                        capsule.resized(size, make_current);
+                        self.current_overlay = Some(OverlayKind::Capsule);
+                    }
+                }
+                other => {
+                    if let Some(capsule) = self.status_capsule.as_mut() {
+                        capsule.on_window_event(&other, mode, hover_expand);
+                    }
+                }
+            }
+            return;
+        }
         match event {
             // 关窗 = 隐藏到托盘（不退出）
             WindowEvent::CloseRequested => {
@@ -1682,6 +2015,57 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::Crossing(x, y) => self.play_crossing(event_loop, x, y),
             UserEvent::DragBadge(files) => self.show_drag_badge(event_loop, files),
+            UserEvent::ToggleCapsule => {
+                self.ensure_status_capsule(event_loop);
+                let mode = self
+                    .config
+                    .lock()
+                    .map(|c| c.capsule_mode)
+                    .unwrap_or(config::CapsuleMode::AlwaysVisible);
+                if let Some(capsule) = self.status_capsule.as_mut() {
+                    capsule.toggle_expanded(mode);
+                }
+            }
+            UserEvent::ClipSynced(notice) => {
+                let (mode, toasts_on) = self
+                    .config
+                    .lock()
+                    .map(|c| (c.capsule_mode, c.capsule_toasts))
+                    .unwrap_or((config::CapsuleMode::AlwaysVisible, true));
+                if toasts_on && mode != config::CapsuleMode::Off {
+                    self.ensure_status_capsule(event_loop);
+                    if let Some(capsule) = self.status_capsule.as_mut() {
+                        capsule.show_toast(status_capsule::CapsuleToast::from_clip(&notice), mode);
+                    }
+                }
+            }
+            UserEvent::CapsuleNotice {
+                badge,
+                title,
+                detail,
+                accent_kind,
+            } => {
+                let (mode, toasts_on) = self
+                    .config
+                    .lock()
+                    .map(|c| (c.capsule_mode, c.capsule_toasts))
+                    .unwrap_or((config::CapsuleMode::AlwaysVisible, true));
+                if toasts_on && mode != config::CapsuleMode::Off {
+                    self.ensure_status_capsule(event_loop);
+                    let accent = match accent_kind {
+                        1 => egui::Color32::from_rgb(22, 163, 74),
+                        2 => egui::Color32::from_rgb(217, 119, 6),
+                        3 => egui::Color32::from_rgb(220, 38, 38),
+                        _ => egui::Color32::from_rgb(79, 70, 229),
+                    };
+                    if let Some(capsule) = self.status_capsule.as_mut() {
+                        capsule.show_toast(
+                            status_capsule::CapsuleToast::info(badge, title, detail, accent),
+                            mode,
+                        );
+                    }
+                }
+            }
             #[cfg(target_os = "macos")]
             UserEvent::CatchDrop => match self.drop_catcher.as_mut() {
                 Some(catcher) => catcher.catch(),
@@ -1756,6 +2140,15 @@ impl ApplicationHandler<UserEvent> for App {
                 overlay.request_frame();
             }
             wakes.extend(overlay.next_wake());
+        }
+        let (capsule_mode, capsule_hover) = self
+            .config
+            .lock()
+            .map(|c| (c.capsule_mode, c.capsule_hover_expand))
+            .unwrap_or((config::CapsuleMode::AlwaysVisible, true));
+        if let Some(capsule) = self.status_capsule.as_mut() {
+            capsule.tick(now, capsule_mode, capsule_hover);
+            wakes.extend(capsule.next_wake());
         }
         if let Some(wake) = wakes.into_iter().min() {
             let cf = match event_loop.control_flow() {
@@ -1954,6 +2347,20 @@ pub fn run(
                     let _ = proxy.send_event(UserEvent::DragBadge(files));
                 }
             })));
+        let capsule_proxy = std::sync::Mutex::new(proxy.clone());
+        app.handle
+            .status
+            .set_capsule_listener(Some(Box::new(move || {
+                if let Ok(proxy) = capsule_proxy.lock() {
+                    let _ = proxy.send_event(UserEvent::ToggleCapsule);
+                }
+            })));
+        let clip_proxy = std::sync::Mutex::new(proxy.clone());
+        cliphist::set_listener(Some(Box::new(move |notice| {
+            if let Ok(proxy) = clip_proxy.lock() {
+                let _ = proxy.send_event(UserEvent::ClipSynced(notice));
+            }
+        })));
     }
     // 演示用：FESILENT_DEMO_DRAG_BADGE=文件数 启动后在光标旁显示拖放图标（单机检查效果）。
     if let Some(files) = std::env::var("FESILENT_DEMO_DRAG_BADGE")
@@ -1998,6 +2405,8 @@ fn spawn_transfer_watcher(proxy: EventLoopProxy<UserEvent>, status: Arc<ConnStat
     std::thread::spawn(move || {
         let mut pairing_shown = None;
         let mut activity_shown = TrayActivity::Idle;
+        let mut locked_shown = status.local_locked();
+        let mut last_history_count = crate::transfers::center().history().len();
         loop {
             std::thread::sleep(Duration::from_millis(200));
             let activity = TrayActivity::from_status(status.connected(), status.control_state());
@@ -2007,7 +2416,59 @@ fn spawn_transfer_watcher(proxy: EventLoopProxy<UserEvent>, status: Arc<ConnStat
                 }
                 activity_shown = activity;
             }
+            let locked_now = status.local_locked();
+            if locked_now != locked_shown {
+                locked_shown = locked_now;
+                let (title, detail, accent_kind) = if locked_now {
+                    ("已锁在本机", "暂时锁定，鼠标不会穿越到对端", 2)
+                } else {
+                    ("已解除锁定", "恢复边缘穿越与跨屏互控", 1)
+                };
+                if proxy
+                    .send_event(UserEvent::CapsuleNotice {
+                        badge: "锁定".into(),
+                        title: title.into(),
+                        detail: detail.into(),
+                        accent_kind,
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+            }
             let center = crate::transfers::center();
+            let hist = center.history();
+            if hist.len() != last_history_count {
+                if hist.len() > last_history_count
+                    && let Some(newest) = hist.first()
+                {
+                    let (badge, title, accent_kind) = match newest.outcome {
+                        Phase::Done => (
+                            if newest.dir == Dir::Recv {
+                                "已接收"
+                            } else {
+                                "已发送"
+                            },
+                            "文件传输完成",
+                            1,
+                        ),
+                        Phase::Failed => ("传输失败", "文件传输失败", 3),
+                        _ => ("已取消", "传输已取消", 2),
+                    };
+                    if proxy
+                        .send_event(UserEvent::CapsuleNotice {
+                            badge: badge.into(),
+                            title: title.into(),
+                            detail: format!("{} · {}", newest.name, human_size(newest.bytes)),
+                            accent_kind,
+                        })
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+                last_history_count = hist.len();
+            }
             let pairing_pending = status.pending_pairing();
             if pairing_pending.is_some()
                 && pairing_pending != pairing_shown

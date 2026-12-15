@@ -67,6 +67,59 @@ fn default_lock_shortcut() -> ShortcutConfig {
         ..default_switch_shortcut()
     }
 }
+fn default_capsule_shortcut() -> ShortcutConfig {
+    ShortcutConfig {
+        key: 0x19, // V
+        ..default_switch_shortcut()
+    }
+}
+
+/// 顶部液态玻璃状态胶囊的显示形态（Phase 2）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CapsuleMode {
+    /// 常驻屏幕顶部极简胶囊，悬停或快捷键展开。
+    #[default]
+    AlwaysVisible,
+    /// 平时隐藏，仅在跨机复制/传输/锁定微提示或按快捷键时浮现。
+    EventOnly,
+    /// 关闭顶部状态胶囊。
+    Off,
+}
+
+impl CapsuleMode {
+    pub const ALL: [Self; 3] = [Self::AlwaysVisible, Self::EventOnly, Self::Off];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::AlwaysVisible => "顶部常驻",
+            Self::EventOnly => "仅事件浮现",
+            Self::Off => "关闭",
+        }
+    }
+}
+
+/// 点击剪贴板历史条目时的默认行为（Phase 2）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClipClickAction {
+    /// 写入剪贴板并自动收起胶囊，向原窗口注入 Cmd+V / Ctrl+V。
+    #[default]
+    Paste,
+    /// 仅写入本机剪贴板，由用户自行粘贴。
+    CopyOnly,
+}
+
+impl ClipClickAction {
+    pub const ALL: [Self; 2] = [Self::Paste, Self::CopyOnly];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Paste => "一键直贴",
+            Self::CopyOnly => "仅复制",
+        }
+    }
+}
 
 use crate::cli::Args;
 
@@ -181,6 +234,24 @@ pub struct Config {
     pub switch_shortcut: ShortcutConfig,
     #[serde(default = "default_lock_shortcut")]
     pub lock_shortcut: ShortcutConfig,
+    /// 呼出/收起顶部液态玻璃快捷胶囊的组合键（默认 Ctrl+Alt+V）。
+    #[serde(default = "default_capsule_shortcut")]
+    pub capsule_shortcut: ShortcutConfig,
+    /// 顶部液态玻璃状态胶囊显示模式（默认常驻）。
+    #[serde(default)]
+    pub capsule_mode: CapsuleMode,
+    /// 鼠标悬停顶部胶囊时自动展开快捷面板（默认开）。
+    #[serde(default = "default_true")]
+    pub capsule_hover_expand: bool,
+    /// 跨机复制、传输完成、临时锁定时在顶部胶囊播放轻提示（默认开）。
+    #[serde(default = "default_true")]
+    pub capsule_toasts: bool,
+    /// 点击剪贴板条目时的默认行为（默认一键直贴）。
+    #[serde(default)]
+    pub clip_click_action: ClipClickAction,
+    /// 普通剪贴板历史保留策略（默认退出清空；收藏夹始终持久化）。
+    #[serde(default)]
+    pub clip_retention: crate::cliphist::ClipRetention,
     #[serde(default)]
     pub onboarding_done: bool,
     #[serde(default)]
@@ -239,6 +310,12 @@ impl Default for Config {
             shortcuts_enabled: true,
             switch_shortcut: default_switch_shortcut(),
             lock_shortcut: default_lock_shortcut(),
+            capsule_shortcut: default_capsule_shortcut(),
+            capsule_mode: CapsuleMode::AlwaysVisible,
+            capsule_hover_expand: true,
+            capsule_toasts: true,
+            clip_click_action: ClipClickAction::Paste,
+            clip_retention: crate::cliphist::ClipRetention::SessionOnly,
             onboarding_done: false,
             devices: crate::devices::DeviceCatalog::default(),
             layout_profiles: Vec::new(),
@@ -374,6 +451,23 @@ impl Config {
             self.lock_shortcut = default_lock_shortcut();
             if self.lock_shortcut == self.switch_shortcut {
                 self.switch_shortcut = default_switch_shortcut();
+            }
+        }
+        if !self.capsule_shortcut.binding().valid()
+            || self.capsule_shortcut == self.switch_shortcut
+            || self.capsule_shortcut == self.lock_shortcut
+        {
+            self.capsule_shortcut = default_capsule_shortcut();
+            if self.capsule_shortcut == self.switch_shortcut
+                || self.capsule_shortcut == self.lock_shortcut
+            {
+                self.capsule_shortcut = ShortcutConfig {
+                    ctrl: true,
+                    alt: true,
+                    shift: true,
+                    meta: false,
+                    key: 0x19,
+                };
             }
         }
     }
