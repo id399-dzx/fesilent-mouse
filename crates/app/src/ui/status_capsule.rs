@@ -50,6 +50,10 @@ const BOTTOM_MARGIN: f64 = if cfg!(target_os = "macos") {
 const EDGE_PEEK_POLL: Duration = Duration::from_millis(120);
 /// 触碰边界刚浮现后的宽限停留时间，给用户移入胶囊的余裕。
 const EDGE_PEEK_GRACE: Duration = Duration::from_millis(1_400);
+/// 胶囊与对端穿越边重合时的边界轻停防误触时长。
+const SAME_EDGE_DWELL: Duration = Duration::from_millis(140);
+/// 切换显示器信号源的二次确认超时时长（防止误点切黑屏）。
+const INPUT_CONFIRM_TTL: Duration = Duration::from_secs(3);
 
 /// macOS 底层铺设系统原生实时磨砂模糊与系统柔影，外窗口紧贴玻璃边缘零留白；
 /// Windows 保留 10pt 透明投影区并用 GPU 高斯模糊柔影绘制。
@@ -289,7 +293,9 @@ pub(super) enum CapsuleAction {
     DisplayBrightnessDrag { id: String, percent: u8 },
     DisplayBrightnessRelease { id: String, percent: u8 },
     AllDisplaysBrightness { percent: u8, release: bool },
+    DisplayContrastDrag { id: String, percent: u8 },
     DisplayContrast { id: String, percent: u8 },
+    DisplayVolumeDrag { id: String, percent: u8 },
     DisplayVolume { id: String, percent: u8 },
     DisplayInputSource { id: String, code: u16 },
     ToggleKeepAwake,
@@ -405,8 +411,11 @@ pub(super) struct StatusCapsule {
     anchor_x: f32,
     drag_origin: Option<(f64, f64, f64, f64)>,
     edge_peek_grace: Option<Instant>,
+    edge_dwell_since: Option<Instant>,
+    compact_width: f64,
     deck_tab: DeckTab,
     expanded_display_id: Option<String>,
+    pending_input_confirm: Option<(String, u16, Instant)>,
     expand_spring: Spring,
     appear_spring: Spring,
     last_frame: Instant,
@@ -467,8 +476,11 @@ impl StatusCapsule {
             anchor_x: 0.5,
             drag_origin: None,
             edge_peek_grace: None,
+            edge_dwell_since: None,
+            compact_width: COMPACT_WIN.0,
             deck_tab: DeckTab::Clipboard,
             expanded_display_id: None,
+            pending_input_confirm: None,
             expand_spring: Spring::new(0.0),
             appear_spring: Spring::new(0.0),
             last_frame: now,
@@ -585,6 +597,17 @@ impl StatusCapsule {
         }
     }
 
+    /// 托盘左键或主设置页直达：展开/切换胶囊并直接切到「屏幕与外设」页签。
+    pub(super) fn toggle_screen_tab(&mut self, mode: CapsuleMode) {
+        if self.stage == Stage::Expanded && self.deck_tab == DeckTab::Screen {
+            self.collapse(mode, true);
+        } else {
+            self.deck_tab = DeckTab::Screen;
+            self.search_open = false;
+            self.enter_expanded(true);
+        }
+    }
+
     pub(super) fn show_toast(&mut self, toast: CapsuleToast, mode: CapsuleMode) {
         if mode == CapsuleMode::Off {
             return;
@@ -638,7 +661,9 @@ impl StatusCapsule {
         self.hover_enter_at = None;
         self.hover_leave_at = None;
         self.edge_peek_grace = None;
+        self.edge_dwell_since = None;
         self.drag_origin = None;
+        self.pending_input_confirm = None;
         self.next_wake = None;
         hide_native(&self.window);
         if restore_focus {
@@ -651,7 +676,7 @@ impl StatusCapsule {
         self.stage = stage;
         let (target_size, corner_radius) = match stage {
             Stage::Hidden => return,
-            Stage::Compact => (COMPACT_WIN, 16.0),
+            Stage::Compact => ((self.compact_width, COMPACT_WIN.1), 16.0),
             Stage::Toast => (TOAST_WIN, 22.0),
             Stage::Expanded => (EXPANDED_WIN, 22.0),
         };
@@ -815,7 +840,7 @@ impl StatusCapsule {
         self.edge = edge;
         self.anchor_x = anchor_x;
         let logical = match self.stage {
-            Stage::Compact => COMPACT_WIN,
+            Stage::Compact => (self.compact_width, COMPACT_WIN.1),
             Stage::Toast => TOAST_WIN,
             Stage::Expanded => EXPANDED_WIN,
             Stage::Hidden => return Some((edge, anchor_x)),
@@ -824,7 +849,7 @@ impl StatusCapsule {
         Some((edge, anchor_x))
     }
 
-    fn cursor_touches_edge_peek(&self) -> bool {
+    fn cursor_touches_edge_peek(&self, same_edge_as_peer: bool) -> bool {
         let Some((cx, cy)) = platform_cursor() else {
             return false;
         };
@@ -863,10 +888,11 @@ impl StatusCapsule {
             return false;
         }
         let target_cx = mx + mw * f64::from(self.anchor_x.clamp(0.05, 0.95));
+        let half_logical = if same_edge_as_peer { 90.0 } else { 200.0 };
         let half_band = if PHYSICAL_COORDS {
-            210.0 * scale
+            half_logical * scale
         } else {
-            210.0
+            half_logical
         };
         (cx - target_cx).abs() <= half_band
     }
@@ -966,13 +992,31 @@ impl StatusCapsule {
         }
     }
 
-    pub(super) fn tick(&mut self, now: Instant, mode: CapsuleMode, hover_expand: bool) {
+    pub(super) fn tick(
+        &mut self,
+        now: Instant,
+        mode: CapsuleMode,
+        hover_expand: bool,
+        same_edge_as_peer: bool,
+    ) {
         if mode == CapsuleMode::EdgePeek && !self.preview_locked {
             if self.stage == Stage::Hidden {
-                if self.cursor_touches_edge_peek() {
-                    self.edge_peek_grace = Some(now + EDGE_PEEK_GRACE);
-                    self.enter_stage(Stage::Compact, false);
+                if self.cursor_touches_edge_peek(same_edge_as_peer) {
+                    let ready = if same_edge_as_peer {
+                        let since = *self.edge_dwell_since.get_or_insert(now);
+                        now.saturating_duration_since(since) >= SAME_EDGE_DWELL
+                    } else {
+                        true
+                    };
+                    if ready {
+                        self.edge_dwell_since = None;
+                        self.edge_peek_grace = Some(now + EDGE_PEEK_GRACE);
+                        self.enter_stage(Stage::Compact, false);
+                    } else {
+                        self.next_wake = Some(now + Duration::from_millis(50));
+                    }
                 } else {
+                    self.edge_dwell_since = None;
                     self.next_wake = Some(now + EDGE_PEEK_POLL);
                 }
             } else if self.stage == Stage::Compact
@@ -1112,6 +1156,13 @@ impl StatusCapsule {
             Vec::new()
         };
         let active_transfer = active_transfer_summary();
+        let desired_compact_w = compact_width_for(snap, active_transfer.is_some());
+        if (self.compact_width - desired_compact_w).abs() > 1.0 {
+            self.compact_width = desired_compact_w;
+            if self.stage == Stage::Compact && self.drag_origin.is_none() {
+                self.place_anchored((self.compact_width, COMPACT_WIN.1));
+            }
+        }
         let recent_transfers = if stage == Stage::Expanded {
             transfers::center().history()
         } else {
@@ -1133,6 +1184,13 @@ impl StatusCapsule {
         let thumb_cache = &mut self.thumb_cache;
         let deck_tab = &mut self.deck_tab;
         let expanded_display_id = &mut self.expanded_display_id;
+        let pending_input_confirm = &mut self.pending_input_confirm;
+        if pending_input_confirm
+            .as_ref()
+            .is_some_and(|(_, _, due)| now >= *due)
+        {
+            *pending_input_confirm = None;
+        }
 
         egui_glow.run(window, |ctx| {
             if stage == Stage::Expanded {
@@ -1177,6 +1235,8 @@ impl StatusCapsule {
                             file_drop_hover,
                             deck_tab,
                             expanded_display_id,
+                            pending_input_confirm,
+                            now,
                             search_open,
                             search_query,
                             filter,
@@ -1510,6 +1570,23 @@ struct CompactEvent {
     drag_stopped: bool,
 }
 
+fn compact_width_for(snap: &CapsuleSnapshot, has_transfer: bool) -> f64 {
+    let base = if snap.phase == ConnectionPhase::Connected && !snap.locked {
+        if snap.active_device_battery.is_some() {
+            258.0
+        } else if has_transfer {
+            234.0
+        } else {
+            212.0
+        }
+    } else if snap.locked && snap.auto_lock_reason.is_some() {
+        232.0
+    } else {
+        186.0
+    };
+    if NATIVE_BLUR { base } else { base + 20.0 }
+}
+
 fn draw_compact_pill(
     ui: &mut egui::Ui,
     screen: Rect,
@@ -1520,7 +1597,7 @@ fn draw_compact_pill(
     let pill = if NATIVE_BLUR {
         screen
     } else {
-        Rect::from_center_size(screen.center(), Vec2::new(252.0, 32.0))
+        screen.shrink(10.0)
     };
     paint_frosted_shell(ui.painter(), pill, 16.0, alpha, true);
 
@@ -1714,6 +1791,8 @@ fn draw_expanded_deck(
     file_drop_hover: bool,
     deck_tab: &mut DeckTab,
     expanded_display_id: &mut Option<String>,
+    pending_input_confirm: &mut Option<(String, u16, Instant)>,
+    now: Instant,
     search_open: &mut bool,
     search_query: &mut String,
     filter: &mut ClipFilter,
@@ -1819,8 +1898,8 @@ fn draw_expanded_deck(
 
     ui.scope_builder(egui::UiBuilder::new().max_rect(top_bar), |ui| {
         ui.horizontal_centered(|ui| {
-            // 左侧状态徽章（晶莹液态玻璃小胶囊 + 彩色圆环 + 设备名）
-            egui::Frame::new()
+            // 左侧状态徽章（晶莹液态玻璃小胶囊 + 彩色圆环 + 设备名；本身也可按住拖动整个胶囊）
+            let status_resp = egui::Frame::new()
                 .fill(c_glass_chip(false))
                 .stroke(Stroke::new(1.0_f32, c_glass_rim()))
                 .corner_radius(11)
@@ -1842,7 +1921,14 @@ fn draw_expanded_deck(
                             draw_capsule_battery(ui, pct, charging, 1.0);
                         }
                     });
-                });
+                })
+                .response
+                .interact(Sense::drag())
+                .on_hover_text("按住此处或顶栏任意空白处拖动胶囊位置")
+                .on_hover_cursor(egui::CursorIcon::Grab);
+            out.drag_started |= status_resp.drag_started();
+            out.dragged |= status_resp.dragged();
+            out.drag_stopped |= status_resp.drag_stopped();
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 5.0;
@@ -2024,7 +2110,15 @@ fn draw_expanded_deck(
     // ── 2. 双栏内容区 ──
     let body = Rect::from_min_max(Pos2::new(inner.left(), top_bar.bottom() + 12.0), inner.max);
     if *deck_tab == DeckTab::Screen {
-        draw_screen_deck(ui, body, snap, expanded_display_id, &mut out);
+        draw_screen_deck(
+            ui,
+            body,
+            snap,
+            expanded_display_id,
+            pending_input_confirm,
+            now,
+            &mut out,
+        );
         return out;
     }
     let split_x = body.left() + (body.width() * 0.615).round();
@@ -2373,6 +2467,8 @@ fn draw_screen_deck(
     body: Rect,
     snap: &CapsuleSnapshot,
     expanded_display_id: &mut Option<String>,
+    pending_input_confirm: &mut Option<(String, u16, Instant)>,
+    now: Instant,
     out: &mut ExpandedOut,
 ) {
     let split_x = body.left() + (body.width() * 0.585).round();
@@ -2571,11 +2667,17 @@ fn draw_screen_deck(
                                     });
                                     if let Some((val, released)) =
                                         draw_glass_slider(ui, ("con", &disp.id), con, ACCENT_SKY)
-                                        && released
                                     {
-                                        out.action = CapsuleAction::DisplayContrast {
-                                            id: disp.id.clone(),
-                                            percent: val,
+                                        out.action = if released {
+                                            CapsuleAction::DisplayContrast {
+                                                id: disp.id.clone(),
+                                                percent: val,
+                                            }
+                                        } else {
+                                            CapsuleAction::DisplayContrastDrag {
+                                                id: disp.id.clone(),
+                                                percent: val,
+                                            }
                                         };
                                     }
 
@@ -2600,11 +2702,17 @@ fn draw_screen_deck(
                                     });
                                     if let Some((val, released)) =
                                         draw_glass_slider(ui, ("vol", &disp.id), vol, ACCENT_GREEN)
-                                        && released
                                     {
-                                        out.action = CapsuleAction::DisplayVolume {
-                                            id: disp.id.clone(),
-                                            percent: val,
+                                        out.action = if released {
+                                            CapsuleAction::DisplayVolume {
+                                                id: disp.id.clone(),
+                                                percent: val,
+                                            }
+                                        } else {
+                                            CapsuleAction::DisplayVolumeDrag {
+                                                id: disp.id.clone(),
+                                                percent: val,
+                                            }
                                         };
                                     }
 
@@ -2616,11 +2724,34 @@ fn draw_screen_deck(
                                         for &(code, label) in ms_platform::brightness::INPUT_SOURCES
                                         {
                                             let selected = disp.input_source == Some(code);
-                                            if dark_pill_button(ui, label, selected) {
-                                                out.action = CapsuleAction::DisplayInputSource {
-                                                    id: disp.id.clone(),
-                                                    code,
-                                                };
+                                            let confirming =
+                                                pending_input_confirm.as_ref().is_some_and(
+                                                    |(id, c, _)| id == &disp.id && *c == code,
+                                                );
+                                            let btn_text = if confirming {
+                                                format!("确认切 {label}?")
+                                            } else {
+                                                label.to_owned()
+                                            };
+                                            if dark_pill_button(
+                                                ui,
+                                                &btn_text,
+                                                selected || confirming,
+                                            ) {
+                                                if confirming {
+                                                    *pending_input_confirm = None;
+                                                    out.action =
+                                                        CapsuleAction::DisplayInputSource {
+                                                            id: disp.id.clone(),
+                                                            code,
+                                                        };
+                                                } else {
+                                                    *pending_input_confirm = Some((
+                                                        disp.id.clone(),
+                                                        code,
+                                                        now + INPUT_CONFIRM_TTL,
+                                                    ));
+                                                }
                                             }
                                         }
                                     });

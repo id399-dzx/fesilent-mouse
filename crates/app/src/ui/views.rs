@@ -1835,7 +1835,7 @@ impl App {
             peer_weight,
         );
         if editable {
-            painter.line_segment(frame.crossing_segment, Stroke::new(4.0_f32, PURPLE));
+            painter.line_segment(frame.crossing_segment, Stroke::new(4.0_f32, purple()));
         }
         // 两台设备之间：点击弹出对齐调整卡片（F-1067 二期）。
         let between = between_point(frame.windows_rect, frame.mac_rect, target_side);
@@ -1847,7 +1847,7 @@ impl App {
         if entry.hovered() {
             let tip =
                 egui::Rect::from_center_size(between + Vec2::new(0.0, 30.0), Vec2::new(64.0, 22.0));
-            painter.rect_filled(tip, 11.0, PURPLE);
+            painter.rect_filled(tip, 11.0, purple());
             painter.text(
                 tip.center(),
                 egui::Align2::CENTER_CENTER,
@@ -1876,7 +1876,9 @@ impl App {
                 frame.mac_rect.left_center() - Vec2::new(10.0, 0.0)
             };
             let beam_color = if connected {
-                PURPLE.gamma_multiply(frame.arrow_alpha)
+                purple().gamma_multiply(frame.arrow_alpha)
+            } else if is_dark() {
+                Color32::from_rgb(76, 86, 110).gamma_multiply(frame.arrow_alpha)
             } else {
                 Color32::from_rgb(196, 202, 214).gamma_multiply(frame.arrow_alpha)
             };
@@ -1884,11 +1886,12 @@ impl App {
             let mid = start.lerp(end, 0.5);
             if let Some(rtt) = self.handle.status.rtt_ms().filter(|_| connected) {
                 let badge = egui::Rect::from_center_size(mid, Vec2::new(50.0, 22.0));
-                painter.rect_filled(
-                    badge,
-                    11.0,
-                    Color32::WHITE.gamma_multiply(frame.arrow_alpha),
-                );
+                let badge_bg = if is_dark() {
+                    Color32::from_rgba_unmultiplied(24, 29, 44, 238)
+                } else {
+                    Color32::WHITE
+                };
+                painter.rect_filled(badge, 11.0, badge_bg.gamma_multiply(frame.arrow_alpha));
                 painter.rect_stroke(
                     badge,
                     11.0,
@@ -1900,7 +1903,7 @@ impl App {
                     egui::Align2::CENTER_CENTER,
                     format!("{rtt} ms"),
                     FontId::monospace(11.5),
-                    PURPLE.gamma_multiply(frame.arrow_alpha),
+                    purple().gamma_multiply(frame.arrow_alpha),
                 );
             } else {
                 painter.arrow(start, end - start, Stroke::new(1.5_f32, beam_color));
@@ -1971,7 +1974,14 @@ impl App {
                     }
                     egui::Frame::new()
                         .fill(Color32::TRANSPARENT)
-                        .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 230)))
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            if is_dark() {
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 58)
+                            } else {
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 230)
+                            },
+                        ))
                         .corner_radius(22)
                         .inner_margin(22)
                         .show(ui, |ui| {
@@ -1984,7 +1994,7 @@ impl App {
                                     ui.label(
                                         RichText::new(align_unavailable_text(cfg, self.handle.status.crossing_mode()))
                                             .size(12.5)
-                                            .color(MUTED),
+                                            .color(muted()),
                                     );
                                 }
                                 Some(p) => {
@@ -1997,7 +2007,7 @@ impl App {
                                             "沿边拖动对端屏幕（对端版本较旧，只在本机显示参考线）。"
                                         })
                                         .size(12.5)
-                                        .color(MUTED),
+                                        .color(muted()),
                                     );
                                     ui.add_space(12.0);
                                     self.draw_align_canvas(ui, p, side, editable, cfg, dirty);
@@ -2044,15 +2054,27 @@ impl App {
                         blur_c: 1.5,
                         blur_e: 2.8,
                         blur_sigma_pt: 9.0,
-                        frost: 0.74,
-                        frost_center: [0.99, 0.995, 1.0],
-                        frost_edge: [0.91, 0.93, 0.97],
-                        surface_rgb: [0.93, 0.94, 0.97],
-                        rim: 0.72,
-                        caustic: 0.07,
+                        frost: if is_dark() { 0.80 } else { 0.74 },
+                        frost_center: if is_dark() {
+                            [0.10, 0.13, 0.21]
+                        } else {
+                            [0.99, 0.995, 1.0]
+                        },
+                        frost_edge: if is_dark() {
+                            [0.06, 0.08, 0.14]
+                        } else {
+                            [0.91, 0.93, 0.97]
+                        },
+                        surface_rgb: if is_dark() {
+                            [0.08, 0.10, 0.17]
+                        } else {
+                            [0.93, 0.94, 0.97]
+                        },
+                        rim: if is_dark() { 0.56 } else { 0.72 },
+                        caustic: if is_dark() { 0.05 } else { 0.07 },
                         inner: 0.06,
-                        top_refl: 0.18,
-                        shadow_opacity: 0.18,
+                        top_refl: if is_dark() { 0.14 } else { 0.18 },
+                        shadow_opacity: if is_dark() { 0.36 } else { 0.18 },
                         shadow_soft_pt: 18.0,
                         shadow_off_pt: 9.0,
                         stretch: Vec2::splat(1.0),
@@ -2100,7 +2122,7 @@ impl App {
         let (canvas, _) =
             ui.allocate_exact_size(Vec2::new(ui.available_width(), 300.0), egui::Sense::hover());
         let painter = ui.painter().with_clip_rect(canvas);
-        painter.rect_filled(canvas, 16, BACKGROUND);
+        painter.rect_filled(canvas, 16, background());
         let align_now = if editable {
             cfg.physical_align_pos
         } else {
@@ -2151,18 +2173,24 @@ impl App {
         let rects =
             workspace::physical_rects(canvas, side, p.own, p.peer, start(align_shown)).rects;
         let inches = |(along, across): (f32, f32)| along.hypot(across) / 25.4;
+        let dark = is_dark();
+        let own_fill = if dark {
+            Color32::from_rgb(28, 34, 50)
+        } else {
+            Color32::WHITE
+        };
         for (rect, label, fill, stroke) in [
             (
                 rects.windows,
                 format!("本机 · {:.1} 英寸", inches(p.own)),
-                Color32::WHITE,
-                BORDER,
+                own_fill,
+                border(),
             ),
             (
                 rects.mac,
                 format!("对端 · {:.1} 英寸", inches(p.peer)),
-                PURPLE_WASH,
-                PURPLE_BORDER,
+                purple_wash(),
+                purple_border(),
             ),
         ] {
             painter.rect_filled(rect, 10, fill);
@@ -2177,24 +2205,29 @@ impl App {
                 egui::Align2::CENTER_CENTER,
                 label,
                 FontId::proportional(12.5),
-                INK,
+                ink(),
             );
         }
         painter.line_segment(
             overlap_segment(rects.windows, rects.mac, side),
-            Stroke::new(4.0_f32, PURPLE),
+            Stroke::new(4.0_f32, purple()),
         );
         if !editable {
-            painter.rect_filled(canvas, 16, Color32::from_white_alpha(150));
+            let mask = if dark {
+                Color32::from_rgba_unmultiplied(12, 15, 24, 155)
+            } else {
+                Color32::from_white_alpha(150)
+            };
+            painter.rect_filled(canvas, 16, mask);
             let pill = egui::Rect::from_center_size(
                 canvas.center_bottom() - Vec2::new(0.0, 30.0),
                 Vec2::new(176.0, 30.0),
             );
-            painter.rect_filled(pill, 15.0, Color32::WHITE);
+            painter.rect_filled(pill, 15.0, own_fill);
             painter.rect_stroke(
                 pill,
                 15.0,
-                Stroke::new(1.0_f32, BORDER),
+                Stroke::new(1.0_f32, border()),
                 egui::StrokeKind::Inside,
             );
             painter.text(
@@ -2202,7 +2235,7 @@ impl App {
                 egui::Align2::CENTER_CENTER,
                 "请在主控设备上调整",
                 FontId::proportional(13.5),
-                INK,
+                ink(),
             );
         }
     }
@@ -2279,8 +2312,18 @@ impl App {
             });
         }
 
-        // 3. 底部整宽：快捷键与修饰键
-        ui.add_space(12.0);
+        // 3. 体验双列 Bento：左「胶囊与外观」，右「屏幕与防误触」
+        ui.add_space(CARD_GAP);
+        bento_row(ui, "controls_experience", &[1.0, 1.0], 360.0, |ui, col| {
+            if col == 0 {
+                self.draw_capsule_and_theme_card(ui, cfg, dirty);
+            } else {
+                self.draw_screen_and_guard_card(ui, cfg, dirty);
+            }
+        });
+
+        // 4. 底部整宽：纯粹的「快捷键与修饰键」
+        ui.add_space(CARD_GAP);
         self.draw_shortcuts(ui, cfg, dirty);
     }
 
@@ -2680,155 +2723,6 @@ impl App {
                     AMBER,
                 );
             }
-            ui.add_space(12.0);
-            // Phase 2：顶部液态玻璃状态胶囊配置
-            let now = ui.ctx().input(|input| input.time);
-            let reduced_motion = self.motion.prefers_reduced_motion(now);
-            surface_well(ui, |ui| {
-                ui.allocate_ui_with_layout(
-                    Vec2::new(ui.available_width(), 28.0),
-                    Layout::left_to_right(Align::Center),
-                    |ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        ui.label(medium_text("顶部液态玻璃胶囊", 14.5));
-                        tag_pill(
-                            ui,
-                            cfg.capsule_mode.label(),
-                            if cfg.capsule_mode == config::CapsuleMode::Off {
-                                muted()
-                            } else {
-                                PURPLE
-                            },
-                            if cfg.capsule_mode == config::CapsuleMode::Off {
-                                track()
-                            } else {
-                                purple_wash()
-                            },
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if cfg.capsule_mode != config::CapsuleMode::Off
-                                && compact_button(ui, "展开预览").clicked()
-                                && let Some(capsule) = self.status_capsule.as_mut()
-                            {
-                                capsule.toggle_expanded(cfg.capsule_mode);
-                            }
-                        });
-                    },
-                );
-                ui.add_space(2.0);
-                ui.label(
-                    RichText::new(
-                        "支持自由拖动停靠屏幕顶部/底部，可设常驻、触碰边界唤出或隐藏，内置剪贴板与屏幕/外设快控。",
-                    )
-                    .size(12.0)
-                    .color(muted()),
-                );
-                ui.add_space(8.0);
-                let mode_labels: Vec<&str> =
-                    config::CapsuleMode::ALL.iter().map(|m| m.label()).collect();
-                let mode_idx = config::CapsuleMode::ALL
-                    .iter()
-                    .position(|m| *m == cfg.capsule_mode);
-                if let Some(chosen) = draw_segmented_pill(
-                    ui,
-                    &mut self.motion.capsule_mode_pill,
-                    &mode_labels,
-                    mode_idx,
-                    Vec2::new(72.0, 28.0),
-                    now,
-                    reduced_motion,
-                ) && let Some(&next_mode) = config::CapsuleMode::ALL.get(chosen)
-                    && next_mode != cfg.capsule_mode
-                {
-                    cfg.capsule_mode = next_mode;
-                    *dirty = true;
-                }
-                if cfg.capsule_mode != config::CapsuleMode::Off {
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("停靠位置")
-                                .font(medium_font(13.0))
-                                .color(ink()),
-                        );
-                        ui.add_space(8.0);
-                        let edge_labels: Vec<&str> =
-                            config::CapsuleEdge::ALL.iter().map(|e| e.label()).collect();
-                        let edge_idx = config::CapsuleEdge::ALL
-                            .iter()
-                            .position(|e| *e == cfg.capsule_edge);
-                        if let Some(chosen) = draw_segmented_pill(
-                            ui,
-                            &mut self.motion.capsule_edge_pill,
-                            &edge_labels,
-                            edge_idx,
-                            Vec2::new(76.0, 26.0),
-                            now,
-                            reduced_motion,
-                        ) && let Some(&next_edge) = config::CapsuleEdge::ALL.get(chosen)
-                            && next_edge != cfg.capsule_edge
-                        {
-                            cfg.capsule_edge = next_edge;
-                            *dirty = true;
-                        }
-                        ui.add_space(6.0);
-                        if (cfg.capsule_anchor_x - 0.5).abs() > 0.02
-                            && compact_button(ui, "重置居中").clicked()
-                        {
-                            cfg.capsule_anchor_x = 0.5;
-                            *dirty = true;
-                        }
-                    });
-                    ui.add_space(8.0);
-                    if setting_toggle_row(
-                        ui,
-                        "悬停自动展开快控面板",
-                        "指针停留在胶囊 160ms 后自动展开，移开后自动收起；按住胶囊可拖动换位。",
-                        &mut cfg.capsule_hover_expand,
-                    ) {
-                        *dirty = true;
-                    }
-                    ui.add_space(6.0);
-                    if setting_toggle_row(
-                        ui,
-                        "跨机事件微提示",
-                        "跨机复制、文件传输完成或临时锁定时，在顶部胶囊短暂弹出提示。",
-                        &mut cfg.capsule_toasts,
-                    ) {
-                        *dirty = true;
-                    }
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("点击剪贴板条目")
-                                .font(medium_font(13.0))
-                                .color(ink()),
-                        );
-                        ui.add_space(8.0);
-                        let click_labels: Vec<&str> = config::ClipClickAction::ALL
-                            .iter()
-                            .map(|a| a.label())
-                            .collect();
-                        let click_idx = config::ClipClickAction::ALL
-                            .iter()
-                            .position(|a| *a == cfg.clip_click_action);
-                        if let Some(chosen) = draw_segmented_pill(
-                            ui,
-                            &mut self.motion.clip_click_pill,
-                            &click_labels,
-                            click_idx,
-                            Vec2::new(76.0, 26.0),
-                            now,
-                            reduced_motion,
-                        ) && let Some(&next_act) = config::ClipClickAction::ALL.get(chosen)
-                            && next_act != cfg.clip_click_action
-                        {
-                            cfg.clip_click_action = next_act;
-                            *dirty = true;
-                        }
-                    });
-                }
-            });
             ui.add_space(10.0);
             if setting_toggle_row(
                 ui,
@@ -2849,123 +2743,276 @@ impl App {
                     *dirty = true;
                 }
             }
-            ui.add_space(10.0);
-            if setting_toggle_row(
-                ui,
-                "穿越提示",
-                "鼠标穿过屏幕边界时，在落点播放液态突破动画并短暂圈出光标，一眼找到箭头。",
-                &mut cfg.crossing_effect,
-            ) {
-                *dirty = true;
-            }
-            ui.add_space(10.0);
-            if setting_toggle_row(
-                ui,
-                "边缘推挤蓄力光弧",
-                "贴边继续推挤期间，在屏幕边缘显示随推力拱起的液态玻璃光弧，直观感知即将穿越。",
-                &mut cfg.edge_tension_effect,
-            ) {
-                *dirty = true;
-            }
-            ui.add_space(12.0);
-            // Phase 1：外观主题与全屏/按应用自动防误触
-            surface_well(ui, |ui| {
-                ui.label(medium_text("外观主题与自动防误触", 14.5));
-                ui.add_space(2.0);
-                ui.label(
-                    RichText::new("支持跟随系统自动切换浅色/深色液态玻璃；全屏游戏、视频或指定应用在前台时自动锁在本机。")
-                        .size(12.0)
-                        .color(muted()),
-                );
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("外观主题")
-                            .font(medium_font(13.0))
-                            .color(ink()),
-                    );
-                    ui.add_space(8.0);
-                    let theme_labels: Vec<&str> =
-                        config::ThemeMode::ALL.iter().map(|m| m.label()).collect();
-                    let theme_idx = config::ThemeMode::ALL
-                        .iter()
-                        .position(|m| *m == cfg.theme_mode);
-                    if let Some(chosen) = draw_segmented_pill(
+        });
+    }
+
+    /// 操控页独立 Bento 卡：液态玻璃状态胶囊 + 浅色/深色外观主题。
+    fn draw_capsule_and_theme_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        cfg: &mut Config,
+        dirty: &mut bool,
+    ) {
+        let now = ui.ctx().input(|input| input.time);
+        let reduced_motion = self.motion.prefers_reduced_motion(now);
+        let peer_side = Side::from_config(&cfg.side);
+        let same_edge = matches!(
+            (cfg.capsule_edge, peer_side),
+            (config::CapsuleEdge::Top, Side::Top) | (config::CapsuleEdge::Bottom, Side::Bottom)
+        );
+        card(ui, "", "", |ui| {
+            ui.allocate_ui_with_layout(
+                Vec2::new(ui.available_width(), 28.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.label(medium_text("胶囊与外观", 16.0));
+                    tag_pill(
                         ui,
-                        &mut self.motion.theme_mode_pill,
-                        &theme_labels,
-                        theme_idx,
-                        Vec2::new(76.0, 26.0),
-                        now,
-                        reduced_motion,
-                    ) && let Some(&next_theme) = config::ThemeMode::ALL.get(chosen)
-                        && next_theme != cfg.theme_mode
-                    {
-                        cfg.theme_mode = next_theme;
-                        *dirty = true;
-                    }
-                });
-                ui.add_space(8.0);
-                if setting_toggle_row(
-                    ui,
-                    "全屏独占应用自动锁在本机",
-                    "检测到全屏游戏、全屏视频或演示应用在前台时，临时阻止边缘穿越；离开后自动恢复。",
-                    &mut cfg.auto_lock_fullscreen,
-                ) {
-                    *dirty = true;
-                }
-                ui.add_space(8.0);
+                        cfg.capsule_mode.label(),
+                        if cfg.capsule_mode == config::CapsuleMode::Off {
+                            muted()
+                        } else {
+                            purple()
+                        },
+                        if cfg.capsule_mode == config::CapsuleMode::Off {
+                            track()
+                        } else {
+                            purple_wash()
+                        },
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if cfg.capsule_mode != config::CapsuleMode::Off
+                            && compact_button(ui, "展开胶囊").clicked()
+                            && let Some(capsule) = self.status_capsule.as_mut()
+                        {
+                            capsule.toggle_expanded(cfg.capsule_mode);
+                        }
+                    });
+                },
+            );
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new(
+                    "液态玻璃主题外观与灵动状态胶囊；支持自由拖动停靠，左键点托盘可直达快控。",
+                )
+                .size(12.0)
+                .color(muted()),
+            );
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new(
-                        "按前台应用名称自动锁定（逗号分隔，如 Parsec, Moonlight, Valorant）",
-                    )
-                    .size(12.0)
-                    .color(muted()),
+                    RichText::new("外观主题")
+                        .font(medium_font(13.0))
+                        .color(ink()),
                 );
-                ui.add_space(4.0);
-                let resp = ui.add_sized(
-                    Vec2::new(ui.available_width(), 30.0),
-                    egui::TextEdit::singleline(&mut self.auto_lock_apps_draft)
-                        .hint_text("留空表示仅按全屏规则；不区分大小写子串匹配")
-                        .margin(egui::Margin::symmetric(10, 6)),
-                );
-                if resp.changed() {
-                    cfg.auto_lock_apps = self
-                        .auto_lock_apps_draft
-                        .split([',', '，', ';', '；'])
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned)
-                        .collect();
+                ui.add_space(8.0);
+                let theme_labels: Vec<&str> =
+                    config::ThemeMode::ALL.iter().map(|m| m.label()).collect();
+                let theme_idx = config::ThemeMode::ALL
+                    .iter()
+                    .position(|m| *m == cfg.theme_mode);
+                if let Some(chosen) = draw_segmented_pill(
+                    ui,
+                    &mut self.motion.theme_mode_pill,
+                    &theme_labels,
+                    theme_idx,
+                    Vec2::new(74.0, 26.0),
+                    now,
+                    reduced_motion,
+                ) && let Some(&next_theme) = config::ThemeMode::ALL.get(chosen)
+                    && next_theme != cfg.theme_mode
+                {
+                    cfg.theme_mode = next_theme;
                     *dirty = true;
                 }
             });
             ui.add_space(10.0);
-            self.draw_screen_controls_well(ui, cfg, dirty);
+            ui.label(
+                RichText::new("胶囊显示模式")
+                    .font(medium_font(13.0))
+                    .color(ink()),
+            );
+            ui.add_space(5.0);
+            let mode_labels: Vec<&str> =
+                config::CapsuleMode::ALL.iter().map(|m| m.label()).collect();
+            let mode_idx = config::CapsuleMode::ALL
+                .iter()
+                .position(|m| *m == cfg.capsule_mode);
+            if let Some(chosen) = draw_segmented_pill(
+                ui,
+                &mut self.motion.capsule_mode_pill,
+                &mode_labels,
+                mode_idx,
+                Vec2::new(72.0, 28.0),
+                now,
+                reduced_motion,
+            ) && let Some(&next_mode) = config::CapsuleMode::ALL.get(chosen)
+                && next_mode != cfg.capsule_mode
+            {
+                cfg.capsule_mode = next_mode;
+                *dirty = true;
+            }
+            if cfg.capsule_mode != config::CapsuleMode::Off {
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("停靠边缘")
+                            .font(medium_font(13.0))
+                            .color(ink()),
+                    );
+                    ui.add_space(8.0);
+                    let edge_labels: Vec<&str> =
+                        config::CapsuleEdge::ALL.iter().map(|e| e.label()).collect();
+                    let edge_idx = config::CapsuleEdge::ALL
+                        .iter()
+                        .position(|e| *e == cfg.capsule_edge);
+                    if let Some(chosen) = draw_segmented_pill(
+                        ui,
+                        &mut self.motion.capsule_edge_pill,
+                        &edge_labels,
+                        edge_idx,
+                        Vec2::new(76.0, 26.0),
+                        now,
+                        reduced_motion,
+                    ) && let Some(&next_edge) = config::CapsuleEdge::ALL.get(chosen)
+                        && next_edge != cfg.capsule_edge
+                    {
+                        cfg.capsule_edge = next_edge;
+                        *dirty = true;
+                    }
+                    if (cfg.capsule_anchor_x - 0.5).abs() > 0.02 {
+                        ui.add_space(4.0);
+                        if compact_button(ui, "重置居中").clicked() {
+                            cfg.capsule_anchor_x = 0.5;
+                            *dirty = true;
+                        }
+                    }
+                });
+                if cfg.capsule_mode == config::CapsuleMode::EdgePeek && same_edge {
+                    ui.add_space(8.0);
+                    surface_well(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(
+                                    "与跨屏方向同边：已收窄触发区并需停留 140ms 才唤出。",
+                                )
+                                .size(11.8)
+                                .color(AMBER),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if compact_button(ui, "换到对侧").clicked() {
+                                    cfg.capsule_edge = match cfg.capsule_edge {
+                                        config::CapsuleEdge::Top => config::CapsuleEdge::Bottom,
+                                        config::CapsuleEdge::Bottom => config::CapsuleEdge::Top,
+                                    };
+                                    *dirty = true;
+                                }
+                            });
+                        });
+                    });
+                }
+                ui.add_space(8.0);
+                if setting_toggle_row(
+                    ui,
+                    "悬停自动展开快控面板",
+                    "指针停留 160ms 自动展开，移开自动收起；拖动顶栏可自由换位。",
+                    &mut cfg.capsule_hover_expand,
+                ) {
+                    *dirty = true;
+                }
+                ui.add_space(6.0);
+                if setting_toggle_row(
+                    ui,
+                    "跨机事件微提示",
+                    "跨机复制、文件传输完成或临时锁定时，在胶囊短暂弹出提示。",
+                    &mut cfg.capsule_toasts,
+                ) {
+                    *dirty = true;
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("点击剪贴板条目")
+                            .font(medium_font(13.0))
+                            .color(ink()),
+                    );
+                    ui.add_space(8.0);
+                    let click_labels: Vec<&str> = config::ClipClickAction::ALL
+                        .iter()
+                        .map(|a| a.label())
+                        .collect();
+                    let click_idx = config::ClipClickAction::ALL
+                        .iter()
+                        .position(|a| *a == cfg.clip_click_action);
+                    if let Some(chosen) = draw_segmented_pill(
+                        ui,
+                        &mut self.motion.clip_click_pill,
+                        &click_labels,
+                        click_idx,
+                        Vec2::new(76.0, 26.0),
+                        now,
+                        reduced_motion,
+                    ) && let Some(&next_act) = config::ClipClickAction::ALL.get(chosen)
+                        && next_act != cfg.clip_click_action
+                    {
+                        cfg.clip_click_action = next_act;
+                        *dirty = true;
+                    }
+                });
+            }
         });
     }
 
-    /// 操控页「屏幕功能与外设电量」设置区：保持亮屏、息屏、物理对准、DDC/CI 参数与跨机外设电量。
-    fn draw_screen_controls_well(&mut self, ui: &mut egui::Ui, cfg: &mut Config, dirty: &mut bool) {
+    /// 操控页独立 Bento 卡：屏幕快控入口、防休眠、穿越视觉反馈与全屏/应用自动防误触。
+    /// 详细的亮度/对比度/音量/信号源滑条与外设电量统一收归液态玻璃胶囊「屏幕与外设」页签。
+    fn draw_screen_and_guard_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        cfg: &mut Config,
+        dirty: &mut bool,
+    ) {
         self.ensure_brightness_service();
-        let panel_state = self
+        let display_count = self
             .brightness
             .as_ref()
-            .map(|s| s.snapshot())
-            .unwrap_or_default();
-        let active_id = cfg.devices.active_target.as_deref();
-        let peripherals = self.merged_peripherals(active_id);
+            .map(|s| s.snapshot().displays.len())
+            .unwrap_or(0);
+        let peripheral_count = self
+            .merged_peripherals(cfg.devices.active_target.as_deref())
+            .len();
+        let summary_tag = match (display_count, peripheral_count) {
+            (0, 0) => "胶囊统一控制".to_owned(),
+            (d, 0) => format!("{d} 块屏"),
+            (0, p) => format!("{p} 件外设"),
+            (d, p) => format!("{d} 块屏 · {p} 件外设"),
+        };
 
-        surface_well(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(medium_text("屏幕功能与外设电量", 14.0));
-                tag_pill(ui, "与胶囊实时同步", purple(), purple_wash());
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if compact_button(ui, "刷新硬件").clicked()
-                        && let Some(service) = &self.brightness
-                    {
-                        service.refresh();
-                    }
+        card(ui, "", "", |ui| {
+            ui.allocate_ui_with_layout(
+                Vec2::new(ui.available_width(), 28.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.label(medium_text("屏幕与防误触", 16.0));
+                    tag_pill(ui, &summary_tag, purple(), purple_wash());
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if compact_button(ui, "打开胶囊调屏").clicked() {
+                            let _ = self.proxy.send_event(UserEvent::OpenCapsuleScreen);
+                        }
+                    });
+                },
+            );
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new("显示器亮度、对比度、音量、信号源与外设电量统一在胶囊中即时调节。")
+                    .size(12.0)
+                    .color(muted()),
+            );
+            ui.add_space(8.0);
+            surface_well(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
                     if compact_button(ui, "立即息屏").clicked() && !self.ui_preview {
                         crate::brightness::sleep_display();
                     }
@@ -2973,16 +3020,13 @@ impl App {
                         self.section = Section::Connection;
                         self.align_card_open = true;
                     }
+                    if compact_button(ui, "刷新硬件").clicked()
+                        && let Some(service) = &self.brightness
+                    {
+                        service.refresh();
+                    }
                 });
             });
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new(
-                    "统一管理显示器亮度、对比度、显示器音量、信号源切换、防休眠以及本机与对端外设电量。",
-                )
-                .size(12.0)
-                .color(muted()),
-            );
             ui.add_space(8.0);
             if setting_toggle_row(
                 ui,
@@ -2996,143 +3040,54 @@ impl App {
                 *dirty = true;
             }
             ui.add_space(8.0);
-
-            if panel_state.displays.is_empty() {
-                ui.label(
-                    RichText::new(if panel_state.loading {
-                        "正在读取显示器与 DDC/CI 参数…"
-                    } else {
-                        "暂未检测到可调节的显示器，可点击右上角「刷新硬件」。"
-                    })
+            if setting_toggle_row(
+                ui,
+                "穿越落点提示",
+                "鼠标穿过屏幕边界时，在落点播放液态突破动画并短暂圈出光标。",
+                &mut cfg.crossing_effect,
+            ) {
+                *dirty = true;
+            }
+            ui.add_space(8.0);
+            if setting_toggle_row(
+                ui,
+                "边缘推挤蓄力光弧",
+                "贴边继续推挤期间，在屏幕边缘显示随推力拱起的液态玻璃光弧。",
+                &mut cfg.edge_tension_effect,
+            ) {
+                *dirty = true;
+            }
+            ui.add_space(8.0);
+            if setting_toggle_row(
+                ui,
+                "全屏独占应用自动锁在本机",
+                "全屏游戏、全屏视频或演示在前台时自动阻止边缘穿越，离开后恢复。",
+                &mut cfg.auto_lock_fullscreen,
+            ) {
+                *dirty = true;
+            }
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new("按前台应用名自动锁定（逗号分隔，如 Parsec, Valorant）")
                     .size(12.0)
                     .color(muted()),
-                );
-            } else {
-                for disp in &panel_state.displays {
-                    ui.add_space(4.0);
-                    egui::Frame::new()
-                        .fill(surface_subtle())
-                        .stroke(Stroke::new(1.0_f32, border_subtle()))
-                        .corner_radius(10)
-                        .inner_margin(egui::Margin::symmetric(10, 8))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(medium_text(&disp.name, 13.0));
-                                if disp.is_external {
-                                    tag_pill(ui, "外接 DDC", muted(), track());
-                                }
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if let Some(pct) = disp.percent {
-                                        ui.label(
-                                            RichText::new(format!("亮度 {pct}%"))
-                                                .monospace()
-                                                .size(12.0)
-                                                .color(ink()),
-                                        );
-                                    }
-                                });
-                            });
-                            if let Some(reason) = &disp.unsupported {
-                                ui.label(RichText::new(reason).size(11.5).color(muted()));
-                            } else {
-                                ui.add_space(4.0);
-                                let mut bri = f64::from(disp.percent.unwrap_or(50));
-                                let slider_id = format!("ws_bri_{}", disp.id);
-                                let resp =
-                                    glass_slider(ui, &slider_id, &mut bri, 0.0..=100.0, Some(1.0));
-                                if resp.changed()
-                                    && let Some(service) = &self.brightness
-                                {
-                                    let v = bri.round().clamp(0.0, 100.0) as u8;
-                                    if resp.drag_stopped() {
-                                        service.release(&disp.id, v);
-                                    } else {
-                                        service.drag(&disp.id, v);
-                                    }
-                                }
-                                if disp.is_external {
-                                    ui.add_space(4.0);
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
-                                        if let Some(c) = disp.contrast {
-                                            ui.label(
-                                                RichText::new(format!("对比度 {c}%"))
-                                                    .size(11.5)
-                                                    .color(muted()),
-                                            );
-                                            for preset in [30u8, 50, 75, 100] {
-                                                if compact_button(ui, &format!("{preset}%"))
-                                                    .clicked()
-                                                    && let Some(service) = &self.brightness
-                                                {
-                                                    service.set_contrast(&disp.id, preset);
-                                                }
-                                            }
-                                        }
-                                        if let Some(v) = disp.volume {
-                                            ui.add_space(6.0);
-                                            ui.label(
-                                                RichText::new(format!("音量 {v}%"))
-                                                    .size(11.5)
-                                                    .color(muted()),
-                                            );
-                                        }
-                                    });
-                                    ui.add_space(4.0);
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
-                                        ui.label(
-                                            RichText::new("输入信号源").size(11.5).color(muted()),
-                                        );
-                                        for &(code, label) in ms_platform::brightness::INPUT_SOURCES
-                                        {
-                                            let selected = disp.input_source == Some(code);
-                                            let text = if selected {
-                                                format!("● {label}")
-                                            } else {
-                                                label.to_owned()
-                                            };
-                                            if compact_button(ui, &text).clicked()
-                                                && let Some(service) = &self.brightness
-                                            {
-                                                service.set_input_source(&disp.id, code);
-                                            }
-                                        }
-                                    });
-                                }
-                            }
-                        });
-                }
-            }
-
-            if !peripherals.is_empty() {
-                ui.add_space(8.0);
-                ui.label(medium_text("无线外设电量（本机 + 对端）", 12.8));
-                ui.add_space(4.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(10.0, 6.0);
-                    for p in &peripherals {
-                        egui::Frame::new()
-                            .fill(surface_subtle())
-                            .stroke(Stroke::new(1.0_f32, border_subtle()))
-                            .corner_radius(9)
-                            .inner_margin(egui::Margin::symmetric(8, 5))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 5.0;
-                                    ui.label(RichText::new(&p.name).size(12.0).color(ink()));
-                                    if p.from_peer {
-                                        tag_pill(ui, "对端", purple(), purple_wash());
-                                    }
-                                    if let Some(pct) = p.percent {
-                                        battery_inline_pill(ui, pct, false);
-                                    } else if p.wired {
-                                        ui.label(RichText::new("有线").size(11.5).color(muted()));
-                                    }
-                                });
-                            });
-                    }
-                });
+            );
+            ui.add_space(4.0);
+            let resp = ui.add_sized(
+                Vec2::new(ui.available_width(), 30.0),
+                egui::TextEdit::singleline(&mut self.auto_lock_apps_draft)
+                    .hint_text("留空表示仅按全屏规则；不区分大小写子串匹配")
+                    .margin(egui::Margin::symmetric(10, 6)),
+            );
+            if resp.changed() {
+                cfg.auto_lock_apps = self
+                    .auto_lock_apps_draft
+                    .split([',', '，', ';', '；'])
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+                *dirty = true;
             }
         });
     }
@@ -4373,7 +4328,11 @@ impl App {
                         .fill(Color32::TRANSPARENT)
                         .stroke(Stroke::new(
                             1.0_f32,
-                            Color32::from_rgba_unmultiplied(255, 255, 255, 230),
+                            if is_dark() {
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 58)
+                            } else {
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 230)
+                            },
                         ))
                         .corner_radius(22)
                         .inner_margin(22)
@@ -4385,7 +4344,7 @@ impl App {
                             ui.label("请核对两台电脑上的配对码是否一致。");
                             ui.label(RichText::new(&address).small().monospace().color(muted()));
                             ui.add_space(12.0);
-                            ui.label(RichText::new(&sas).monospace().size(34.0).color(PURPLE));
+                            ui.label(RichText::new(&sas).monospace().size(34.0).color(purple()));
                             ui.add_space(12.0);
                             ui.add_enabled_ui(open, |ui| {
                                 ui.horizontal(|ui| {
@@ -4418,15 +4377,27 @@ impl App {
                         blur_c: 1.5,
                         blur_e: 2.8,
                         blur_sigma_pt: 9.0,
-                        frost: 0.74,
-                        frost_center: [0.99, 0.995, 1.0],
-                        frost_edge: [0.91, 0.93, 0.97],
-                        surface_rgb: [0.93, 0.94, 0.97],
-                        rim: 0.72,
-                        caustic: 0.07,
+                        frost: if is_dark() { 0.80 } else { 0.74 },
+                        frost_center: if is_dark() {
+                            [0.10, 0.13, 0.21]
+                        } else {
+                            [0.99, 0.995, 1.0]
+                        },
+                        frost_edge: if is_dark() {
+                            [0.06, 0.08, 0.14]
+                        } else {
+                            [0.91, 0.93, 0.97]
+                        },
+                        surface_rgb: if is_dark() {
+                            [0.08, 0.10, 0.17]
+                        } else {
+                            [0.93, 0.94, 0.97]
+                        },
+                        rim: if is_dark() { 0.56 } else { 0.72 },
+                        caustic: if is_dark() { 0.05 } else { 0.07 },
                         inner: 0.06,
-                        top_refl: 0.18,
-                        shadow_opacity: 0.18,
+                        top_refl: if is_dark() { 0.14 } else { 0.18 },
+                        shadow_opacity: if is_dark() { 0.36 } else { 0.18 },
                         shadow_soft_pt: 18.0,
                         shadow_off_pt: 9.0,
                         stretch: Vec2::splat(1.0),
@@ -4509,7 +4480,11 @@ impl App {
                         .fill(Color32::TRANSPARENT)
                         .stroke(Stroke::new(
                             1.0_f32,
-                            Color32::from_rgba_unmultiplied(255, 255, 255, 230),
+                            if is_dark() {
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 58)
+                            } else {
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 230)
+                            },
                         ))
                         .corner_radius(22)
                         .inner_margin(22)
@@ -4569,15 +4544,27 @@ impl App {
                         blur_c: 1.5,
                         blur_e: 2.8,
                         blur_sigma_pt: 9.0,
-                        frost: 0.74,
-                        frost_center: [0.99, 0.995, 1.0],
-                        frost_edge: [0.91, 0.93, 0.97],
-                        surface_rgb: [0.93, 0.94, 0.97],
-                        rim: 0.72,
-                        caustic: 0.07,
+                        frost: if is_dark() { 0.80 } else { 0.74 },
+                        frost_center: if is_dark() {
+                            [0.10, 0.13, 0.21]
+                        } else {
+                            [0.99, 0.995, 1.0]
+                        },
+                        frost_edge: if is_dark() {
+                            [0.06, 0.08, 0.14]
+                        } else {
+                            [0.91, 0.93, 0.97]
+                        },
+                        surface_rgb: if is_dark() {
+                            [0.08, 0.10, 0.17]
+                        } else {
+                            [0.93, 0.94, 0.97]
+                        },
+                        rim: if is_dark() { 0.56 } else { 0.72 },
+                        caustic: if is_dark() { 0.05 } else { 0.07 },
                         inner: 0.06,
-                        top_refl: 0.18,
-                        shadow_opacity: 0.18,
+                        top_refl: if is_dark() { 0.14 } else { 0.18 },
+                        shadow_opacity: if is_dark() { 0.36 } else { 0.18 },
                         shadow_soft_pt: 18.0,
                         shadow_off_pt: 9.0,
                         stretch: Vec2::splat(1.0),
@@ -4747,8 +4734,22 @@ fn draw_screen(
     use crate::device_model::DeviceForm;
     let active_weight = active_weight.clamp(0.0, 1.0);
     let panel = screen_panel(rect, visual.form, visual.aspect);
-    let body = Color32::from_rgb(212, 217, 227);
-    let body_dark = Color32::from_rgb(190, 196, 209);
+    let dark = is_dark();
+    let body = if dark {
+        Color32::from_rgb(72, 78, 96)
+    } else {
+        Color32::from_rgb(212, 217, 227)
+    };
+    let body_dark = if dark {
+        Color32::from_rgb(50, 56, 70)
+    } else {
+        Color32::from_rgb(190, 196, 209)
+    };
+    let led_color = if dark {
+        Color32::from_rgb(172, 186, 220)
+    } else {
+        Color32::WHITE
+    };
 
     // 硬件（先画，屏幕面板压在上面）
     let stand = |painter: &egui::Painter| {
@@ -4819,7 +4820,7 @@ fn draw_screen(
             painter.circle_filled(
                 egui::pos2(mini.left() + 5.0, mini.center().y),
                 0.9,
-                Color32::WHITE,
+                led_color,
             );
         }
         DeviceForm::Tower => {
@@ -4839,7 +4840,7 @@ fn draw_screen(
             painter.circle_filled(
                 egui::pos2(tower.center().x, tower.top() + 6.0),
                 1.4,
-                Color32::WHITE,
+                led_color,
             );
         }
         DeviceForm::Display => {
@@ -4851,16 +4852,30 @@ fn draw_screen(
     painter.rect_filled(
         panel.translate(Vec2::new(0.0, 5.0)).expand(2.0),
         14,
-        Color32::from_rgba_unmultiplied(15, 23, 42, (12.0 + 12.0 * active_weight) as u8),
+        Color32::from_rgba_unmultiplied(
+            5,
+            8,
+            18,
+            if dark {
+                (44.0 + 34.0 * active_weight) as u8
+            } else {
+                (12.0 + 12.0 * active_weight) as u8
+            },
+        ),
     );
     if active_weight > 0.01 {
         painter.rect_filled(
             panel.expand(3.5 + 2.0 * active_weight),
             16,
-            PURPLE.gamma_multiply(0.09 * active_weight),
+            purple().gamma_multiply(if dark { 0.22 } else { 0.09 } * active_weight),
         );
     }
-    painter.rect_filled(panel, 13, Color32::WHITE);
+    let panel_fill = if dark {
+        Color32::from_rgb(26, 31, 46)
+    } else {
+        Color32::WHITE
+    };
+    painter.rect_filled(panel, 13, panel_fill);
     // 一体机：屏幕下方铝制下巴
     let glass_area = if visual.form == DeviceForm::AllInOne {
         let chin_h = (panel.height() * 0.17).clamp(10.0, 16.0);
@@ -4874,14 +4889,23 @@ fn draw_screen(
                 sw: 13,
                 se: 13,
             },
-            Color32::from_rgb(226, 230, 238),
+            if dark {
+                Color32::from_rgb(54, 60, 76)
+            } else {
+                Color32::from_rgb(226, 230, 238)
+            },
         );
         egui::Rect::from_min_max(panel.min, egui::pos2(panel.right(), chin.top()))
     } else {
         panel
     };
     let bezel = glass_area.shrink(3.5);
-    painter.rect_filled(bezel, 9.5, surface_subtle());
+    let bezel_fill = if dark {
+        Color32::from_rgb(18, 22, 34)
+    } else {
+        surface_subtle()
+    };
+    painter.rect_filled(bezel, 9.5, bezel_fill);
     if let Some((pct, charging)) = visual.battery {
         let pct_str = format!("{pct}%");
         let font = FontId::monospace(10.0);
@@ -4908,12 +4932,18 @@ fn draw_screen(
         paint_battery_icon(painter, icon_rect, pct, charging, muted(), 0.92);
         painter.galley(text_pos, text_galley, pct_col);
     }
+    let idle_stroke = if dark {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 38)
+    } else {
+        Color32::from_rgb(208, 213, 224)
+    };
+    let active_stroke = if dark { purple() } else { PRIMARY };
     painter.rect_stroke(
         panel,
         13,
         Stroke::new(
             motion::lerp_f32(1.15, 1.85, active_weight),
-            motion::lerp_color(Color32::from_rgb(208, 213, 224), PRIMARY, active_weight),
+            motion::lerp_color(idle_stroke, active_stroke, active_weight),
         ),
         egui::StrokeKind::Inside,
     );
@@ -4975,7 +5005,7 @@ fn draw_screen(
             egui::Align2::CENTER_CENTER,
             "正在使用",
             medium_font(11.5),
-            PURPLE.gamma_multiply(active_alpha),
+            purple().gamma_multiply(active_alpha),
         );
     }
 

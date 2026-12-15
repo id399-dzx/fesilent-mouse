@@ -1162,6 +1162,8 @@ enum UserEvent {
     DragBadge(crate::status::DragBadgeState),
     /// 快捷键或托盘切换顶部液态玻璃快捷胶囊。
     ToggleCapsule,
+    /// 打开或切换胶囊直达「屏幕与外设」页签（托盘左键与主设置页共用，统一唯一浮层）。
+    OpenCapsuleScreen,
     /// 跨机剪贴板收到新内容：在顶部胶囊播放轻提示。
     ClipSynced(cliphist::ClipNotice),
     /// 传输完成/锁定变化等轻量胶囊微提示。
@@ -2283,10 +2285,22 @@ impl App {
                     }
                 }
             }
+            CapsuleAction::DisplayContrastDrag { id, percent } => {
+                self.ensure_brightness_service();
+                if let Some(service) = &self.brightness {
+                    service.drag_contrast(&id, percent);
+                }
+            }
             CapsuleAction::DisplayContrast { id, percent } => {
                 self.ensure_brightness_service();
                 if let Some(service) = &self.brightness {
                     service.set_contrast(&id, percent);
+                }
+            }
+            CapsuleAction::DisplayVolumeDrag { id, percent } => {
+                self.ensure_brightness_service();
+                if let Some(service) = &self.brightness {
+                    service.drag_volume(&id, percent);
                 }
             }
             CapsuleAction::DisplayVolume { id, percent } => {
@@ -2860,7 +2874,28 @@ impl ApplicationHandler<UserEvent> for App {
         match event {
             UserEvent::QuitReady => event_loop.exit(),
             UserEvent::Menu(id) => self.on_menu(&id),
-            UserEvent::TrayClick(icon) => self.toggle_panel(event_loop, icon),
+            UserEvent::TrayClick(_icon) => {
+                self.ensure_status_capsule(event_loop);
+                let mode = self
+                    .config
+                    .lock()
+                    .map(|c| c.capsule_mode)
+                    .unwrap_or(config::CapsuleMode::AlwaysVisible);
+                if let Some(capsule) = self.status_capsule.as_mut() {
+                    capsule.toggle_screen_tab(mode);
+                }
+            }
+            UserEvent::OpenCapsuleScreen => {
+                self.ensure_status_capsule(event_loop);
+                let mode = self
+                    .config
+                    .lock()
+                    .map(|c| c.capsule_mode)
+                    .unwrap_or(config::CapsuleMode::AlwaysVisible);
+                if let Some(capsule) = self.status_capsule.as_mut() {
+                    capsule.toggle_screen_tab(mode);
+                }
+            }
             UserEvent::PanelRepaint => {
                 if let Some(panel) = &self.panel {
                     panel.request_redraw();
@@ -3059,13 +3094,20 @@ impl ApplicationHandler<UserEvent> for App {
             #[cfg(not(target_os = "windows"))]
             wakes.extend(overlay.next_wake());
         }
-        let (capsule_mode, capsule_hover) = self
+        let (capsule_mode, capsule_hover, same_edge) = self
             .config
             .lock()
-            .map(|c| (c.capsule_mode, c.capsule_hover_expand))
-            .unwrap_or((config::CapsuleMode::AlwaysVisible, true));
+            .map(|c| {
+                let same = self.handle.is_running()
+                    && matches!(
+                        (c.capsule_edge, c.side.as_str()),
+                        (config::CapsuleEdge::Top, "top") | (config::CapsuleEdge::Bottom, "bottom")
+                    );
+                (c.capsule_mode, c.capsule_hover_expand, same)
+            })
+            .unwrap_or((config::CapsuleMode::AlwaysVisible, true, false));
         if let Some(capsule) = self.status_capsule.as_mut() {
-            capsule.tick(now, capsule_mode, capsule_hover);
+            capsule.tick(now, capsule_mode, capsule_hover, same_edge);
             #[cfg(not(target_os = "windows"))]
             wakes.extend(capsule.next_wake());
         }

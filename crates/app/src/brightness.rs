@@ -161,13 +161,29 @@ pub struct PanelState {
     pub batteries_read: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum VcpProp {
+    Brightness,
+    Contrast,
+    Volume,
+}
+
 enum Command {
     Refresh,
-    Drag { id: String, percent: u8 },
-    Release { id: String, percent: u8 },
-    SetContrast { id: String, percent: u8 },
-    SetVolume { id: String, percent: u8 },
-    SetInputSource { id: String, code: u16 },
+    Drag {
+        id: String,
+        prop: VcpProp,
+        percent: u8,
+    },
+    Release {
+        id: String,
+        prop: VcpProp,
+        percent: u8,
+    },
+    SetInputSource {
+        id: String,
+        code: u16,
+    },
 }
 
 /// 后台亮度服务：独占平台亮度接口，界面只发命令、读快照，不等硬件。
@@ -220,23 +236,40 @@ impl BrightnessService {
         let _ = self.battery_tx.send(());
     }
 
-    /// 拖动中：节流写入。
+    /// 拖动中：节流写入亮度。
     pub fn drag(&self, id: &str, percent: u8) {
         let _ = self.tx.send(Command::Drag {
             id: id.to_string(),
+            prop: VcpProp::Brightness,
             percent,
         });
     }
 
-    /// 松手：立即写最终值。
+    /// 松手：立即写最终亮度值。
     pub fn release(&self, id: &str, percent: u8) {
         let _ = self.tx.send(Command::Release {
             id: id.to_string(),
+            prop: VcpProp::Brightness,
             percent,
         });
     }
 
-    /// 设置外接显示器对比度（0..=100，VCP 0x12）。
+    /// 拖动中：节流写入外接显示器对比度（VCP 0x12）。
+    pub fn drag_contrast(&self, id: &str, percent: u8) {
+        let pct = percent.min(100);
+        if let Ok(mut s) = self.state.lock()
+            && let Some(d) = s.displays.iter_mut().find(|d| d.id == id)
+        {
+            d.contrast = Some(pct);
+        }
+        let _ = self.tx.send(Command::Drag {
+            id: id.to_string(),
+            prop: VcpProp::Contrast,
+            percent: pct,
+        });
+    }
+
+    /// 设置外接显示器对比度最终值（0..=100，VCP 0x12）。
     pub fn set_contrast(&self, id: &str, percent: u8) {
         let pct = percent.min(100);
         if let Ok(mut s) = self.state.lock()
@@ -244,13 +277,29 @@ impl BrightnessService {
         {
             d.contrast = Some(pct);
         }
-        let _ = self.tx.send(Command::SetContrast {
+        let _ = self.tx.send(Command::Release {
             id: id.to_string(),
+            prop: VcpProp::Contrast,
             percent: pct,
         });
     }
 
-    /// 设置外接显示器音量（0..=100，VCP 0x62）。
+    /// 拖动中：节流写入外接显示器音量（VCP 0x62）。
+    pub fn drag_volume(&self, id: &str, percent: u8) {
+        let pct = percent.min(100);
+        if let Ok(mut s) = self.state.lock()
+            && let Some(d) = s.displays.iter_mut().find(|d| d.id == id)
+        {
+            d.volume = Some(pct);
+        }
+        let _ = self.tx.send(Command::Drag {
+            id: id.to_string(),
+            prop: VcpProp::Volume,
+            percent: pct,
+        });
+    }
+
+    /// 设置外接显示器音量最终值（0..=100，VCP 0x62）。
     pub fn set_volume(&self, id: &str, percent: u8) {
         let pct = percent.min(100);
         if let Ok(mut s) = self.state.lock()
@@ -258,8 +307,9 @@ impl BrightnessService {
         {
             d.volume = Some(pct);
         }
-        let _ = self.tx.send(Command::SetVolume {
+        let _ = self.tx.send(Command::Release {
             id: id.to_string(),
+            prop: VcpProp::Volume,
             percent: pct,
         });
     }
@@ -349,16 +399,30 @@ fn worker(
     changed: &dyn Fn(),
 ) {
     use std::collections::HashMap;
-    let mut throttles: HashMap<String, Throttle> = HashMap::new();
-    let mut pending: HashMap<String, u8> = HashMap::new();
-    let update = |id: &str, percent: u8| {
+    let mut throttles: HashMap<(String, VcpProp), Throttle> = HashMap::new();
+    let mut pending: HashMap<(String, VcpProp), u8> = HashMap::new();
+    let update = |id: &str, prop: VcpProp, percent: u8| {
         if let Ok(mut s) = state.lock()
             && let Some(d) = s.displays.iter_mut().find(|d| d.id == id)
         {
-            d.percent = Some(percent);
-            d.estimated = false;
+            match prop {
+                VcpProp::Brightness => {
+                    d.percent = Some(percent);
+                    d.estimated = false;
+                }
+                VcpProp::Contrast => d.contrast = Some(percent),
+                VcpProp::Volume => d.volume = Some(percent),
+            }
         }
     };
+    let apply_vcp =
+        |d: &mut dyn ms_platform::brightness::Brightness, id: &str, prop: VcpProp, value: u8| {
+            match prop {
+                VcpProp::Brightness => d.set(id, value),
+                VcpProp::Contrast => d.set_contrast(id, value),
+                VcpProp::Volume => d.set_volume(id, value),
+            }
+        };
     loop {
         let command = if pending.is_empty() {
             match rx.recv() {
@@ -384,48 +448,21 @@ fn worker(
                 }
                 changed();
             }
-            Some(Command::Drag { id, percent }) => {
-                pending.insert(id, percent);
+            Some(Command::Drag { id, prop, percent }) => {
+                pending.insert((id, prop), percent);
             }
-            Some(Command::Release { id, percent }) => {
-                pending.remove(&id);
-                let value = throttles.entry(id.clone()).or_default().release(percent);
+            Some(Command::Release { id, prop, percent }) => {
+                let key = (id.clone(), prop);
+                pending.remove(&key);
+                let value = throttles.entry(key).or_default().release(percent);
                 if let Some(d) = device.as_mut() {
-                    match d.set(&id, value) {
+                    match apply_vcp(&mut **d, &id, prop, value) {
                         Ok(()) => {
-                            tracing::info!(target: "mouseshare::ui", %id, percent = value, "亮度：已设置");
-                            update(&id, value);
+                            tracing::info!(target: "mouseshare::ui", %id, ?prop, percent = value, "显示器参数：已设置");
+                            update(&id, prop, value);
                         }
                         Err(error) => {
-                            tracing::warn!(target: "mouseshare::ui", %id, %error, "亮度：设置失败");
-                        }
-                    }
-                }
-                changed();
-                continue;
-            }
-            Some(Command::SetContrast { id, percent }) => {
-                if let Some(d) = device.as_mut() {
-                    match d.set_contrast(&id, percent) {
-                        Ok(()) => {
-                            tracing::info!(target: "mouseshare::ui", %id, percent, "对比度：已设置");
-                        }
-                        Err(error) => {
-                            tracing::warn!(target: "mouseshare::ui", %id, %error, "对比度：设置失败");
-                        }
-                    }
-                }
-                changed();
-                continue;
-            }
-            Some(Command::SetVolume { id, percent }) => {
-                if let Some(d) = device.as_mut() {
-                    match d.set_volume(&id, percent) {
-                        Ok(()) => {
-                            tracing::info!(target: "mouseshare::ui", %id, percent, "显示器音量：已设置");
-                        }
-                        Err(error) => {
-                            tracing::warn!(target: "mouseshare::ui", %id, %error, "显示器音量：设置失败");
+                            tracing::warn!(target: "mouseshare::ui", %id, ?prop, %error, "显示器参数：设置失败");
                         }
                     }
                 }
@@ -448,28 +485,32 @@ fn worker(
             }
             None => {}
         }
-        // 写出被节流挡下的拖动值（每块显示器只写最新一个）。
+        // 写出被节流挡下的拖动值（每块显示器每项参数只写最新一个）。
         let now = Instant::now();
-        let ids: Vec<String> = pending.keys().cloned().collect();
-        for id in ids {
-            let Some(&percent) = pending.get(&id) else {
+        let keys: Vec<(String, VcpProp)> = pending.keys().cloned().collect();
+        for key in keys {
+            let Some(&percent) = pending.get(&key) else {
                 continue;
             };
-            if let Some(value) = throttles.entry(id.clone()).or_default().offer(now, percent) {
-                pending.remove(&id);
+            if let Some(value) = throttles
+                .entry(key.clone())
+                .or_default()
+                .offer(now, percent)
+            {
+                pending.remove(&key);
                 if let Some(d) = device.as_mut() {
-                    match d.set(&id, value) {
-                        Ok(()) => update(&id, value),
+                    match apply_vcp(&mut **d, &key.0, key.1, value) {
+                        Ok(()) => update(&key.0, key.1, value),
                         Err(error) => {
-                            tracing::warn!(target: "mouseshare::ui", %id, %error, "亮度：拖动中设置失败");
+                            tracing::warn!(target: "mouseshare::ui", id = %key.0, prop = ?key.1, %error, "显示器参数：拖动中设置失败");
                         }
                     }
                 }
             } else if throttles
-                .get(&id)
+                .get(&key)
                 .is_some_and(|t| t.last_value == Some(percent))
             {
-                pending.remove(&id);
+                pending.remove(&key);
             }
         }
     }
