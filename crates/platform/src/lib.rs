@@ -4,6 +4,8 @@
 //! ms-platform-windows / ms-platform-macos。坐标与键码约定见 SPEC.md §8：
 //! 左上原点、y 向下、f64 物理像素；键码统一 USB HID Usage ID（page 0x07）。
 
+pub mod battery;
+pub mod brightness;
 pub mod scroll;
 pub mod smooth_scroll;
 pub mod stub;
@@ -53,6 +55,16 @@ pub struct VirtualScreen {
     pub rect: Rect,
     /// 主屏缩放比（UI 提示用；坐标本身已是物理像素）
     pub scale: f32,
+}
+
+/// 一块显示器的像素矩形（与 [`VirtualScreen::rect`] 同一坐标系）与物理尺寸（F-1067）。
+/// 毫米为 0 表示读不到，`source` 写来源或读不到的原因（日志用）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct PhysicalMonitor {
+    pub rect: Rect,
+    pub width_mm: f64,
+    pub height_mm: f64,
+    pub source: String,
 }
 
 /// 捕获层产出的原始输入事件。
@@ -308,6 +320,10 @@ pub trait ScreenInfo: Send {
     fn coordinate_scale(&mut self) -> f32 {
         1.0
     }
+    /// 各显示器的像素矩形与物理尺寸（F-1067）。默认返回空：该平台不提供时按比例穿屏。
+    fn monitors_physical(&mut self) -> Vec<PhysicalMonitor> {
+        Vec::new()
+    }
 }
 
 /// 开机自启。
@@ -332,6 +348,16 @@ pub trait Platform {
     fn screen_info(&self) -> Result<Box<dyn ScreenInfo>>;
     fn autostart(&self) -> Result<Box<dyn Autostart>>;
     fn secure_store(&self) -> Result<Box<dyn SecureStore>>;
+
+    /// 外设电量（F-1068 二期）；默认不支持。
+    fn batteries(&self) -> Option<Box<dyn battery::Batteries>> {
+        None
+    }
+
+    /// 显示器亮度（F-1068）；默认不支持。
+    fn brightness(&self) -> Option<Box<dyn brightness::Brightness>> {
+        None
+    }
 
     /// 跨屏拖放桥（T-508）；默认不支持。
     fn drag(&self) -> Box<dyn DragBridge> {

@@ -7,6 +7,7 @@ pub mod engine;
 pub mod input_map;
 pub mod kb_layout;
 pub mod layout;
+pub mod physical;
 pub mod pipeline;
 pub mod safety;
 pub mod shadow;

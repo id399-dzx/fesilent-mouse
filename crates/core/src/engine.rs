@@ -107,6 +107,12 @@ pub struct Engine {
     wins_collision: bool,
     display_offset: f64,
     consumed_shortcut_keys: [bool; 256],
+    /// 按物理尺寸穿屏（F-1067）：开关与两端显示器尺寸；对端未收到前为 None。
+    physical_align: bool,
+    /// 两端沿相邻边的对齐位置（0 顶/左对齐，0.5 居中，1 底/右对齐）。
+    physical_align_pos: f64,
+    own_physical: Vec<crate::physical::Monitor>,
+    peer_physical: Option<Vec<crate::physical::Monitor>>,
 }
 
 impl Engine {
@@ -144,6 +150,10 @@ impl Engine {
             wins_collision: false,
             display_offset: 0.0,
             consumed_shortcut_keys: [false; 256],
+            physical_align: true,
+            physical_align_pos: 0.5,
+            own_physical: Vec::new(),
+            peer_physical: None,
         }
     }
 
@@ -215,6 +225,66 @@ impl Engine {
 
     pub fn set_display_offset(&mut self, offset: f64) {
         self.display_offset = if offset.is_finite() { offset } else { 0.0 };
+    }
+
+    /// 本端各显示器的像素矩形与毫米尺寸（不可信尺寸视为未知，F-1067）。
+    pub fn set_own_physical(&mut self, monitors: Vec<crate::physical::Monitor>) {
+        self.own_physical = crate::physical::sanitized(monitors);
+    }
+
+    /// 对端报来的显示器尺寸（ALPN v11 DisplayPhysical，F-1067）。
+    pub fn set_peer_physical(&mut self, monitors: Vec<crate::physical::Monitor>) {
+        self.peer_physical = Some(crate::physical::sanitized(monitors));
+    }
+
+    /// 是否按物理尺寸换算本端发起的穿屏（设置开关，默认开）。
+    pub fn set_physical_align(&mut self, on: bool) {
+        self.physical_align = on;
+    }
+
+    /// 两端沿相邻边的对齐位置（设置滑块；越界或非数值按居中）。
+    pub fn set_physical_align_pos(&mut self, align: f64) {
+        self.physical_align_pos = crate::physical::normalize_align(align);
+    }
+
+    /// 两端几何快照（对端尺寸收到前为 None），供空间排列按比例画与算参考线。
+    pub fn layout_snapshot(&self) -> Option<crate::physical::LayoutSnapshot> {
+        Some(crate::physical::LayoutSnapshot {
+            own: self.own_physical.clone(),
+            peer: self.peer_physical.clone()?,
+            own_rect: self.own_rect,
+            peer_rect: self.peer_rect,
+            side: self.layout.peer_position,
+        })
+    }
+
+    /// 当前穿屏换算方式与原因。
+    pub fn crossing_mode(&self) -> crate::physical::CrossingMode {
+        use crate::physical::{CrossingMode, edge_inches};
+        if !self.physical_align {
+            return CrossingMode::Ratio {
+                reason: "已在设置中关闭",
+            };
+        }
+        let side = self.layout.peer_position;
+        let Some(own_inches) = edge_inches(&self.own_physical, &self.own_rect, side) else {
+            return CrossingMode::Ratio {
+                reason: "本机尺寸未知",
+            };
+        };
+        let peer_inches = self
+            .peer_physical
+            .as_deref()
+            .and_then(|peer| edge_inches(peer, &self.peer_rect, crate::layout::opposite(side)));
+        match peer_inches {
+            Some(peer_inches) => CrossingMode::Physical {
+                own_inches,
+                peer_inches,
+            },
+            None => CrossingMode::Ratio {
+                reason: "对端尺寸未知",
+            },
+        }
     }
 
     pub fn local_locked(&self) -> bool {
@@ -407,7 +477,26 @@ impl Engine {
                 self.edge_push_accum = 0.0;
                 return;
             };
-            if self.display_offset != 0.0 {
+            // F-1067：两端尺寸都已知且开关开着时按毫米换算；否则保持原比例 / 像素偏移逻辑。
+            let physical = if self.physical_align {
+                self.peer_physical.as_deref().and_then(|peer| {
+                    crate::physical::physical_entry_ratio(
+                        &self.own_physical,
+                        peer,
+                        &self.own_rect,
+                        &self.peer_rect,
+                        self.local_pos,
+                        self.layout.peer_position,
+                        self.display_offset,
+                        self.physical_align_pos,
+                    )
+                })
+            } else {
+                None
+            };
+            if let Some(ratio) = physical {
+                info.ratio = ratio;
+            } else if self.display_offset != 0.0 {
                 let Some(ratio) = crate::layout::offset_entry_ratio(
                     &self.own_rect,
                     &self.peer_rect,
@@ -788,6 +877,113 @@ mod tests {
             w,
             h,
         }
+    }
+
+    // ── F-1067 按物理尺寸穿屏 ──
+    // 本端 13.6″（1470×956 点，303×197mm），对端 27″（2560×1440，597×336mm）在右。
+
+    fn physical_pair() -> Engine {
+        let mut engine = Engine::new(
+            rect(1470.0, 956.0),
+            rect(2560.0, 1440.0),
+            Layout {
+                peer_position: Edge::Right,
+            },
+            EdgeConfig {
+                threshold: 2.0,
+                corner_dead: 10.0,
+            },
+        );
+        engine.set_own_physical(vec![crate::physical::Monitor {
+            rect: rect(1470.0, 956.0),
+            width_mm: 303.0,
+            height_mm: 197.0,
+        }]);
+        engine
+    }
+
+    fn peer_27() -> Vec<crate::physical::Monitor> {
+        vec![crate::physical::Monitor {
+            rect: rect(2560.0, 1440.0),
+            width_mm: 597.0,
+            height_mm: 336.0,
+        }]
+    }
+
+    fn cross_at(engine: &mut Engine, y: f64) -> f32 {
+        let out = engine.feed_local(InputEvent::MouseMove {
+            dx: 600.0,
+            dy: 0.0,
+            ax: 1469.0,
+            ay: y,
+        });
+        match out
+            .to_peer
+            .iter()
+            .find(|m| matches!(m, Msg::EnterScreen(_)))
+        {
+            Some(Msg::EnterScreen(e)) => e.ratio,
+            _ => panic!("应发 EnterScreen"),
+        }
+    }
+
+    #[test]
+    fn 物理换算开启时入口比例按毫米() {
+        let mut engine = physical_pair();
+        engine.set_peer_physical(peer_27());
+        let ratio = cross_at(&mut engine, 20.0);
+        let expected = (20.0 * 197.0 / 956.0 + 69.5) / 336.0;
+        assert!((f64::from(ratio) - expected).abs() < 1e-4, "{ratio}");
+        assert!(matches!(
+            engine.crossing_mode(),
+            crate::physical::CrossingMode::Physical { .. }
+        ));
+    }
+
+    #[test]
+    fn 关闭开关或缺对端信息时按比例() {
+        let mut off = physical_pair();
+        off.set_peer_physical(peer_27());
+        off.set_physical_align(false);
+        let ratio = cross_at(&mut off, 20.0);
+        assert!((f64::from(ratio) - 20.0 / 956.0).abs() < 1e-4, "{ratio}");
+        assert_eq!(
+            off.crossing_mode(),
+            crate::physical::CrossingMode::Ratio {
+                reason: "已在设置中关闭"
+            }
+        );
+        let mut unknown = physical_pair();
+        unknown.set_peer_physical(vec![crate::physical::Monitor {
+            rect: rect(2560.0, 1440.0),
+            width_mm: 597.0,
+            height_mm: 597.0, // 与像素宽高比不符 → 视为未知
+        }]);
+        let ratio = cross_at(&mut unknown, 20.0);
+        assert!((f64::from(ratio) - 20.0 / 956.0).abs() < 1e-4, "{ratio}");
+    }
+
+    #[test]
+    fn 对齐位置滑块生效() {
+        let mut engine = physical_pair();
+        engine.set_peer_physical(peer_27());
+        engine.set_physical_align_pos(1.0); // 底边对齐：本端顶在对端 139mm 处
+        let ratio = cross_at(&mut engine, 20.0);
+        let expected = (20.0 * 197.0 / 956.0 + 139.0) / 336.0;
+        assert!((f64::from(ratio) - expected).abs() < 1e-4, "{ratio}");
+    }
+
+    #[test]
+    fn 新会话未收到物理信息前按比例() {
+        let mut engine = physical_pair();
+        assert_eq!(
+            engine.crossing_mode(),
+            crate::physical::CrossingMode::Ratio {
+                reason: "对端尺寸未知"
+            }
+        );
+        let ratio = cross_at(&mut engine, 20.0);
+        assert!((f64::from(ratio) - 20.0 / 956.0).abs() < 1e-4, "{ratio}");
     }
 
     /// A 在右、B 在左：A 把鼠标推到右边缘 → 进入 REMOTE、发 EnterScreen；

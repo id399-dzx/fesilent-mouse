@@ -78,6 +78,14 @@ pub struct ConnStatus {
     shelf_send_outbox: Mutex<Vec<std::path::PathBuf>>,
     /// 当前会话对端的操作系统（ms_proto::OS_*；未知/旧版对端为 None）。
     peer_os: Mutex<Option<u8>>,
+    /// 当前会话的穿屏换算方式（F-1067；未连接为 None）。
+    crossing_mode: Mutex<Option<ms_core::physical::CrossingMode>>,
+    /// 两端几何快照与对端是否支持参考线（F-1067 二期；对端尺寸未到时为 None）。
+    physical_layout: Mutex<Option<(ms_core::physical::LayoutSnapshot, bool)>>,
+    /// 界面 → 守护：待发给对端的参考线（只留最新一条）。
+    align_guide_outbox: Mutex<Option<ms_proto::AlignGuide>>,
+    /// 守护 → 界面：对端发来的参考线。
+    align_guide_listener: Mutex<Option<AlignGuideListener>>,
     /// 名称同步：界面 → 守护（待发给对端）。
     name_outbox: Mutex<Vec<ms_proto::DeviceName>>,
     /// 名称同步：守护 → 界面（对端报来的自己的名字）。
@@ -101,6 +109,10 @@ pub enum DragBadgeState {
 
 /// 跨屏拖放图标回调（守护线程 → UI 事件循环）。
 pub type DragBadgeListener = Box<dyn Fn(DragBadgeState) + Send + Sync>;
+pub type AlignGuideListener = Box<dyn Fn(ms_proto::AlignGuide) + Send + Sync>;
+
+/// 参考线保留时长：松手后本机线保留、接收端无更新自动收起都用它（F-1067 二期）。
+pub const GUIDE_HOLD: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// 快捷胶囊切换回调（守护线程 → UI 事件循环）。
 pub type CapsuleListener = Box<dyn Fn() + Send + Sync>;
@@ -144,6 +156,10 @@ impl ConnStatus {
             auto_lock_reason: Mutex::new(None),
             shelf_send_outbox: Mutex::new(Vec::new()),
             peer_os: Mutex::new(None),
+            crossing_mode: Mutex::new(None),
+            physical_layout: Mutex::new(None),
+            align_guide_outbox: Mutex::new(None),
+            align_guide_listener: Mutex::new(None),
             name_outbox: Mutex::new(Vec::new()),
             peer_reported_name: Mutex::new(None),
             local_rename_request: Mutex::new(None),
@@ -431,6 +447,64 @@ impl ConnStatus {
         *self.peer_os.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    pub fn set_crossing_mode(&self, mode: Option<ms_core::physical::CrossingMode>) {
+        *self.crossing_mode.lock().unwrap_or_else(|e| e.into_inner()) = mode;
+    }
+
+    /// 当前会话的穿屏换算方式（按物理尺寸或按比例及原因）。
+    pub fn crossing_mode(&self) -> Option<ms_core::physical::CrossingMode> {
+        *self.crossing_mode.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn set_physical_layout(&self, layout: Option<(ms_core::physical::LayoutSnapshot, bool)>) {
+        *self
+            .physical_layout
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = layout;
+    }
+
+    /// 两端几何快照与对端是否支持参考线。
+    pub fn physical_layout(&self) -> Option<(ms_core::physical::LayoutSnapshot, bool)> {
+        self.physical_layout
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// 界面放入一条待发参考线（覆盖未发出的旧的）。
+    pub fn push_align_guide(&self, guide: ms_proto::AlignGuide) {
+        *self
+            .align_guide_outbox
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(guide);
+    }
+
+    pub fn take_align_guide(&self) -> Option<ms_proto::AlignGuide> {
+        self.align_guide_outbox
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
+
+    pub fn set_align_guide_listener(&self, listener: Option<AlignGuideListener>) {
+        *self
+            .align_guide_listener
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = listener;
+    }
+
+    /// 对端发来参考线（或会话结束时收起）。
+    pub fn notify_align_guide(&self, guide: ms_proto::AlignGuide) {
+        if let Some(listener) = self
+            .align_guide_listener
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            listener(guide);
+        }
+    }
+
     pub fn set_drag_badge_listener(&self, listener: Option<DragBadgeListener>) {
         *self
             .drag_badge_listener
@@ -647,6 +721,21 @@ impl Default for ConnStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 参考线发件箱只留最新一条() {
+        let status = ConnStatus::new();
+        assert_eq!(status.take_align_guide(), None);
+        let guide = |ratio| ms_proto::AlignGuide {
+            edge: ms_proto::Edge::Left,
+            ratio,
+            on: true,
+        };
+        status.push_align_guide(guide(0.1));
+        status.push_align_guide(guide(0.2));
+        assert_eq!(status.take_align_guide(), Some(guide(0.2)));
+        assert_eq!(status.take_align_guide(), None);
+    }
 
     #[test]
     fn 未连接时摘要无rtt() {

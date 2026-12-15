@@ -120,6 +120,34 @@ pub struct PlatformInfo {
     pub os: u8,
 }
 
+/// 显示器物理尺寸（ALPN v11 起，握手交换 ScreenInfo / PlatformInfo 之后各发一次；F-1067）：
+/// 发起穿屏的一端据此按毫米换算对端入口。`rect` 与 `ScreenInfo.virtual_rect` 同一坐标系
+/// （Mac 为点、Windows 为物理像素）；`width_mm`/`height_mm` 为 0 表示未知。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DisplayPhysical {
+    pub monitors: Vec<MonitorPhysical>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct MonitorPhysical {
+    pub rect: Rect,
+    pub width_mm: f32,
+    pub height_mm: f32,
+}
+
+/// 对齐参考线（ALPN v12 起，F-1067 二期）：主控端在空间排列里拖动对端屏幕时发送，
+/// 对端在入口边 `edge` 的 `ratio` 处显示一条参考线（语义同 EnterScreen）；`on=false` 收起。
+/// 接收端 3 秒没收到更新自动收起。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct AlignGuide {
+    pub edge: Edge,
+    pub ratio: f32,
+    pub on: bool,
+}
+
+/// `DisplayPhysical` 最多携带的显示器数，多余由发送端截断。
+pub const MAX_PHYSICAL_MONITORS: usize = 16;
+
 pub const OS_WINDOWS: u8 = 1;
 pub const OS_MACOS: u8 = 2;
 pub const OS_LINUX: u8 = 3;

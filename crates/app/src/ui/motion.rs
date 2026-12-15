@@ -68,6 +68,8 @@ pub(in crate::ui) struct MotionState {
     pub(super) peer_focus: AnimatedScalar,
     pub(super) status: StatusMotion,
     pub(super) pairing_modal: ModalMotion,
+    /// 对齐调整卡片（F-1067 二期）：自两台设备中间生长弹出。
+    pub(super) align_modal: ModalMotion,
     pub(super) forget_modal: ModalMotion,
     pub(super) progress: ProgressMotion,
     pub(super) device_list: ListMotion,
@@ -97,6 +99,7 @@ impl MotionState {
             peer_focus: AnimatedScalar::new(STATUS_DURATION),
             status: StatusMotion::new(),
             pairing_modal: ModalMotion::new(),
+            align_modal: ModalMotion::new(),
             forget_modal: ModalMotion::new(),
             progress: ProgressMotion::new(),
             device_list: ListMotion::new(),

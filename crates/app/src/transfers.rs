@@ -308,6 +308,22 @@ impl TransferCenter {
         }
     }
 
+    /// Windows 拖放图标只需要进度，不复制名称、错误和历史条目。
+    #[cfg(target_os = "windows")]
+    pub(crate) fn receive_progress(&self) -> Option<f32> {
+        self.with(|list| {
+            let mut total = 0_u128;
+            let mut done = 0_u128;
+            for entry in list {
+                if entry.dir == Dir::Recv && entry.phase == Phase::Active {
+                    total += u128::from(entry.total.max(1));
+                    done += u128::from(entry.transferred.min(entry.total));
+                }
+            }
+            (total != 0).then(|| (done as f64 / total as f64) as f32)
+        })
+    }
+
     /// UI：取列表快照渲染。速率/剩余时间仅对传输中的条目有值（T-809）。
     pub fn snapshot(&self) -> Vec<View> {
         self.with(|list| {
@@ -443,6 +459,27 @@ fn prune_finished(list: &mut Vec<Entry>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn badge_counts_only_active_receives_and_clamps_bytes() {
+        let center = TransferCenter::new();
+        let send = center.begin("send".into(), 50, Dir::Send);
+        center.update(send.id, 25);
+        assert_eq!(center.receive_progress(), None);
+        let empty = center.begin("empty".into(), 0, Dir::Recv);
+        assert_eq!(center.receive_progress(), Some(0.0));
+        let a = center.begin("a".into(), 3, Dir::Recv);
+        let b = center.begin("b".into(), 4, Dir::Recv);
+        center.update(a.id, 10);
+        center.update(b.id, 1);
+        assert_eq!(center.receive_progress(), Some(0.5));
+        center.set_phase(a.id, Phase::Done);
+        center.set_phase(empty.id, Phase::Cancelled);
+        assert_eq!(center.receive_progress(), Some(0.25));
+        center.set_phase(b.id, Phase::Failed);
+        assert_eq!(center.receive_progress(), None);
+    }
 
     #[test]
     fn 失败原因同时进入界面和历史且迟到失败不覆盖终态() {

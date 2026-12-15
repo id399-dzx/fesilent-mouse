@@ -187,11 +187,48 @@ fn 全消息样本_roundtrip_且编号锁定() {
             .into(),
             0x19,
         ),
+        (
+            DisplayPhysical {
+                monitors: vec![
+                    MonitorPhysical {
+                        rect: Rect {
+                            x: 0.0,
+                            y: 0.0,
+                            w: 2560.0,
+                            h: 1440.0,
+                        },
+                        width_mm: 597.0,
+                        height_mm: 336.0,
+                    },
+                    MonitorPhysical {
+                        rect: Rect {
+                            x: -1920.0,
+                            y: 0.0,
+                            w: 1920.0,
+                            h: 1080.0,
+                        },
+                        width_mm: 0.0,
+                        height_mm: 0.0,
+                    },
+                ],
+            }
+            .into(),
+            0x1A,
+        ),
+        (
+            AlignGuide {
+                edge: Edge::Left,
+                ratio: 0.42,
+                on: true,
+            }
+            .into(),
+            0x1B,
+        ),
     ];
     assert_eq!(
         samples.len(),
-        29,
-        "SPEC §3 共 29 种消息（含 v3 DeviceInfo、v4 DeviceName、v6 DragDrop、v7 DragHold/DragPull、v8 DragCarry、v9 PlatformInfo、v10 MouseMoveStamped），缺一不可"
+        31,
+        "SPEC §3 共 31 种消息（含 v3 DeviceInfo、v4 DeviceName、v6 DragDrop、v7 DragHold/DragPull、v8 DragCarry、v9 PlatformInfo、v10 MouseMoveStamped、v11 DisplayPhysical、v12 AlignGuide），缺一不可"
     );
     for (msg, expect_code) in samples {
         assert_eq!(msg.msg_type(), expect_code, "{msg:?} 编号与 SPEC §3 不符");

@@ -4,7 +4,11 @@
 //! T-004 骨架阶段：Platform 工厂返回通用 stub；
 //! 真实实现自 T-103（捕获）/T-105（注入）起逐能力替换。
 
+// 去重逻辑在任意平台跑单测；IOKit 实现只在 macOS 编译。
+#[cfg(any(target_os = "macos", test))]
+pub mod battery;
 pub mod breaker;
+pub mod brightness;
 pub mod event_decode;
 pub mod inject_state;
 pub mod keymap;
@@ -101,6 +105,12 @@ mod imp {
         }
         fn drag(&self) -> Box<dyn DragBridge> {
             Box::new(crate::drag::MacDrag)
+        }
+        fn brightness(&self) -> Option<Box<dyn ms_platform::brightness::Brightness>> {
+            Some(Box::new(crate::brightness::MacBrightness::new()))
+        }
+        fn batteries(&self) -> Option<Box<dyn ms_platform::battery::Batteries>> {
+            Some(Box::new(crate::battery::MacBatteries::new()))
         }
         fn has_input_permission(&self) -> bool {
             crate::permission::is_trusted()

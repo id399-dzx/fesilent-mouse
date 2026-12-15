@@ -7,7 +7,8 @@
 //! 键盘钩子看门狗（TECH-REVIEW A-3）：回调一旦超时（Win10 1709+ 固定 1 秒），系统会
 //! 静默摘除低级钩子且不通知——表现为鼠标照常、键盘却不再转发到对端。捕获线程另用
 //! Raw Input（`RIDEV_INPUTSINK`，系统不会摘除）作参照：每个物理按下与钩子看到的物理
-//! 按下对账，钩子连续漏掉 [`KBD_MISS_LIMIT`] 个即判定被摘，立即卸载并重装。
+//! 按下对账，钩子连续漏掉 [`crate::hook_watch::KBD_MISS_LIMIT`] 个即判定被摘，立即卸载并重装。
+//! 重装后仍收不到时不再反复重装，只记录一次前台窗口与权限（F-1063，见 hook_watch）。
 
 use std::cell::{Cell, RefCell};
 use std::sync::Arc;
@@ -32,12 +33,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::event_decode::{key_down, mouse_button, wheel, wm};
+use crate::hook_watch::{HookWatch, MissAction, hook_lost};
 use crate::keymap::{scancode_to_hid, vk_modifier_to_hid};
 
 const LLKHF_EXTENDED: u32 = 0x01;
 const HC_ACTION: i32 = 0;
-/// 钩子连续漏掉这么多个物理按下即判定已被系统摘除。
-const KBD_MISS_LIMIT: u64 = 2;
 /// RAWKEYBOARD.Flags 的抬起位。
 const RI_KEY_BREAK: u16 = 1;
 
@@ -48,11 +48,47 @@ thread_local! {
     /// 钩子看到的物理按下数 / Raw Input 看到的物理按下数。
     static HOOK_DOWNS: Cell<u64> = const { Cell::new(0) };
     static RAW_DOWNS: Cell<u64> = const { Cell::new(0) };
+    /// 钩子回调收到的按下：全部 / 被当成本程序注入而放过 / 带「注入」标记（F-1063 诊断）。
+    static CALL_DOWNS: Cell<u64> = const { Cell::new(0) };
+    static OWN_DOWNS: Cell<u64> = const { Cell::new(0) };
+    static INJECTED_DOWNS: Cell<u64> = const { Cell::new(0) };
+    /// 本轮漏键处理到哪一步（重装一次；仍收不到则只报告一次，F-1063）。
+    static WATCH: RefCell<HookWatch> = RefCell::new(HookWatch::default());
 }
 
-/// Raw Input 对账：钩子落后超过上限就重装键盘钩子。纯函数，便于单测。
-fn hook_lost(raw_downs: u64, hook_downs: u64) -> bool {
-    raw_downs.saturating_sub(hook_downs) >= KBD_MISS_LIMIT
+/// 当前前台窗口的一行描述（诊断日志用）。
+fn foreground_summary() -> (String, String) {
+    let fg = crate::foreground::foreground();
+    let elevated = match fg.elevated {
+        Some(true) => "是",
+        Some(false) => "否",
+        None => "读不到（多半是管理员权限）",
+    };
+    (format!("{} (pid {})", fg.exe, fg.pid), elevated.to_string())
+}
+
+/// 累计按下计数（诊断用）：物理按下（Raw Input）/ 钩子计入 / 钩子回调全部 / 本程序注入 / 带注入标记。
+/// 两行日志之间的差值说明漏掉的按键去了哪：回调没被调用、被当成自家注入，还是被别的软件改成注入。
+fn down_counters() -> String {
+    format!(
+        "raw={} hook={} calls={} own={} injected={}",
+        RAW_DOWNS.get(),
+        HOOK_DOWNS.get(),
+        CALL_DOWNS.get(),
+        OWN_DOWNS.get(),
+        INJECTED_DOWNS.get()
+    )
+}
+
+/// 钩子重装后仍收不到按键：不是被系统摘除，记录前台窗口与计数供定位（F-1063）。
+fn report_hook_starved() {
+    let (foreground, elevated) = foreground_summary();
+    tracing::warn!(
+        target: "mouseshare::win",
+        %foreground, foreground_admin = %elevated, self_admin = ?crate::foreground::self_elevated(),
+        counters = %down_counters(),
+        "键盘钩子重装后仍收不到按键（不是被系统摘除）"
+    );
 }
 
 /// 重装键盘钩子（在捕获线程上调用）。
@@ -71,7 +107,8 @@ fn reinstall_keyboard_hook() {
         ) {
             Ok(hook) => {
                 KBD_HOOK.set((hook.0 as isize, hmod));
-                tracing::warn!(target: "mouseshare::win", "键盘钩子已被系统摘除（回调超时），已重新安装");
+                let (foreground, elevated) = foreground_summary();
+                tracing::warn!(target: "mouseshare::win", %foreground, foreground_admin = %elevated, counters = %down_counters(), "键盘钩子漏掉按键（疑被系统摘除），已重新安装");
             }
             Err(error) => {
                 tracing::error!(target: "mouseshare::win", %error, "键盘钩子重装失败");
@@ -120,7 +157,14 @@ unsafe extern "system" fn watch_proc(
                 RAW_DOWNS.set(RAW_DOWNS.get() + 1);
                 // 钩子在系统投递 Raw Input 之前回调：此刻钩子应已数到这一下。
                 if hook_lost(RAW_DOWNS.get(), HOOK_DOWNS.get()) {
-                    reinstall_keyboard_hook();
+                    match WATCH.with_borrow_mut(HookWatch::on_lost) {
+                        MissAction::Reinstall => reinstall_keyboard_hook(),
+                        MissAction::ReportStuck => {
+                            report_hook_starved();
+                            HOOK_DOWNS.set(RAW_DOWNS.get());
+                        }
+                        MissAction::Nothing => HOOK_DOWNS.set(RAW_DOWNS.get()),
+                    }
                 } else if HOOK_DOWNS.get() > RAW_DOWNS.get() {
                     HOOK_DOWNS.set(RAW_DOWNS.get());
                 }
@@ -198,6 +242,15 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
     if code == HC_ACTION {
         // SAFETY: 低级键盘钩子 lparam 指向有效 KBDLLHOOKSTRUCT
         let kb = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
+        let physical_down = key_down(wparam.0 as u32) == Some(true);
+        if physical_down {
+            CALL_DOWNS.set(CALL_DOWNS.get() + 1);
+            if is_own_event(kb.dwExtraInfo as u64) {
+                OWN_DOWNS.set(OWN_DOWNS.get() + 1);
+            } else if kb.flags.0 & LLKHF_INJECTED.0 != 0 {
+                INJECTED_DOWNS.set(INJECTED_DOWNS.get() + 1);
+            }
+        }
         if is_own_event(kb.dwExtraInfo as u64) {
             // 自家注入交给本机 OS，不进入 sink/快捷键，也不能被当前 grab 吞掉。
             // SAFETY: 仍在系统钩子回调中，原样透传有效参数给后续钩子。
@@ -208,6 +261,7 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
         // 看门狗对账：只数真实键盘的按下（其它软件注入的不计）。
         if key_down(message) == Some(true) && kb.flags.0 & LLKHF_INJECTED.0 == 0 {
             HOOK_DOWNS.set(HOOK_DOWNS.get() + 1);
+            WATCH.with_borrow_mut(HookWatch::on_hook_key);
         }
         // 修饰键优先用 vkCode（左右区分可靠），其余键用 scanCode+extended
         if let Some(down) = key_down(message)
@@ -436,7 +490,7 @@ impl InputCapture for WinCapture {
                 }
                 tid_slot.store(current_thread_id(), Ordering::Release);
                 let _ = tx.send(Ok(()));
-                tracing::info!(target: "mouseshare::win", "低级钩子已安装");
+                tracing::info!(target: "mouseshare::win", self_admin = ?crate::foreground::self_elevated(), "低级钩子已安装");
 
                 // 消息循环（钩子必须有消息循环才会被回调）
                 // SAFETY: 标准消息循环，GetMessageW 返回 0(WM_QUIT)/-1(错误) 时退出
@@ -481,6 +535,21 @@ impl InputCapture for WinCapture {
         if grab {
             // 进入 grab：要求钩子下一帧重建位移基准，避免从本地旧位置跳变
             self.grab_reset.store(true, Ordering::Release);
+            // F-1063：本程序窗口在前台时钩子收不到按键，先把前台交还给他人窗口或桌面。
+            match crate::foreground::yield_foreground_if_own() {
+                crate::foreground::Handoff::NotOwn => {}
+                crate::foreground::Handoff::Done(to) => tracing::info!(
+                    target: "mouseshare::win", %to,
+                    "前台是本程序窗口，已把前台交给其他窗口（避免键盘收不到，F-1063）"
+                ),
+                crate::foreground::Handoff::Failed(reason) => tracing::warn!(
+                    target: "mouseshare::win", %reason,
+                    "前台是本程序窗口，交还前台失败：键盘可能无法转发（F-1063）"
+                ),
+            }
+            // 记录此刻按键会发往哪个程序（F-1063 诊断）。
+            let (foreground, elevated) = foreground_summary();
+            tracing::info!(target: "mouseshare::win", %foreground, foreground_admin = %elevated, "开始转发键鼠，当前前台窗口");
         }
         Ok(())
     }
@@ -534,17 +603,4 @@ impl Drop for WinCapture {
 fn current_thread_id() -> u32 {
     // SAFETY: 无副作用查询当前线程 ID
     unsafe { windows::Win32::System::Threading::GetCurrentThreadId() }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::hook_lost;
-
-    #[test]
-    fn 钩子连续漏掉两个物理按下才判定被摘() {
-        assert!(!hook_lost(1, 0));
-        assert!(hook_lost(2, 0));
-        assert!(!hook_lost(5, 4));
-        assert!(!hook_lost(3, 5));
-    }
 }

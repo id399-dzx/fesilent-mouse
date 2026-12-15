@@ -13,6 +13,7 @@ png.workspace = true
 # Windows 原生依赖只在目标平台引入，保证 macOS 上 workspace 全量可编译
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.59", features = [
+    "Win32_Security",
     "Win32_Security_Cryptography",
     "Win32_Foundation",
     "Win32_Storage_FileSystem",
@@ -34,6 +35,18 @@ windows = { version = "0.59", features = [
     "Win32_UI_HiDpi",
     "Win32_UI_Shell",
     "Win32_UI_Shell_Common",
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Devices_Display",
+    "Win32_Devices_HumanInterfaceDevice",
+    "Win32_Devices_Properties",
+    "Win32_System_IO",
+    "Foundation",
+    "Foundation_Collections",
+    "Devices_Bluetooth",
+    "Devices_Bluetooth_GenericAttributeProfile",
+    "Devices_Enumeration",
+    "Storage_Streams",
+    "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_NetworkManagement_QoS",
     "Win32_Networking_WinSock",

@@ -22,7 +22,7 @@ use glutin::context::NotCurrentGlContext as _;
 use glutin::display::{GetGlDisplay as _, GlDisplay as _};
 use glutin::prelude::GlSurface as _;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
-use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
+use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use winit::application::ApplicationHandler;
 use winit::event::{StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
@@ -37,6 +37,7 @@ use crate::diag;
 use crate::status::{ConnStatus, ConnectionPhase};
 use crate::transfers::{self, Dir, Phase};
 
+mod align_guide;
 mod crossing_overlay;
 mod drag_badge;
 #[cfg(target_os = "macos")]
@@ -334,12 +335,26 @@ impl GlutinWindowContext {
             }
         }
 
+        // SAFETY: 同本函数约定。
+        unsafe { Self::new_with(event_loop, win_attrs, want_material, want_material) }
+    }
+
+    /// 按给定窗口属性创建 GL 窗口（主窗口与托盘面板共用）。
+    ///
+    /// # Safety
+    /// 同 [`Self::new`]。
+    unsafe fn new_with(
+        event_loop: &ActiveEventLoop,
+        win_attrs: winit::window::WindowAttributes,
+        transparent: bool,
+        want_material: bool,
+    ) -> Result<Self, String> {
         let template = glutin::config::ConfigTemplateBuilder::new()
             .prefer_hardware_accelerated(None)
             .with_depth_size(0)
             .with_stencil_size(0)
-            .with_alpha_size(if want_material { 8 } else { 0 })
-            .with_transparency(want_material);
+            .with_alpha_size(if transparent { 8 } else { 0 })
+            .with_transparency(transparent);
 
         let (mut window, gl_config) = glutin_winit::DisplayBuilder::new()
             .with_preference(glutin_winit::ApiPreference::FallbackEgl)
@@ -349,7 +364,7 @@ impl GlutinWindowContext {
                 #[allow(clippy::expect_used)]
                 let first = it.next().expect("无可用 GL 配置");
                 // 需要原生材质时优先选支持透明的配置；没有则用第一个（保持不透明）。
-                if want_material && first.supports_transparency() != Some(true) {
+                if transparent && first.supports_transparency() != Some(true) {
                     it.find(|config| config.supports_transparency() == Some(true))
                         .unwrap_or(first)
                 } else {
@@ -922,8 +937,35 @@ impl TrayActivity {
     }
 }
 
+/// Windows 任务栏为浅色（F-1066）：白色托盘图形在浅色底上看不清，改画深色。
+/// mac 菜单栏用模板图标由系统反色，不受影响。
+static LIGHT_TASKBAR: AtomicBool = AtomicBool::new(false);
+/// 浅色任务栏上的图形颜色（接近 Windows 浅色模式图标的墨色）。
+const TRAY_INK_ON_LIGHT: [u8; 3] = [28, 28, 30];
+
+/// 只换图形颜色、保留透明度（原图为白色图形 + 透明背景）。
+fn tint_shape(rgba: &mut [u8], rgb: [u8; 3]) {
+    for pixel in rgba.as_chunks_mut::<4>().0 {
+        pixel[..3].copy_from_slice(&rgb);
+    }
+}
+
+/// Windows：读一次任务栏深浅色，变化时返回 true（托盘图标需重画）。
+#[cfg(target_os = "windows")]
+fn refresh_taskbar_theme() -> bool {
+    let light = ms_platform_windows::system_info::taskbar_is_light();
+    let changed = LIGHT_TASKBAR.swap(light, Ordering::Relaxed) != light;
+    if changed {
+        tracing::info!(target: "mouseshare::ui", light_taskbar = light, "托盘图标按任务栏深浅色切换");
+    }
+    changed
+}
+
 fn tray_icon_for(activity: TrayActivity) -> Option<Icon> {
     let (mut rgba, width, height) = load_icon_rgba(include_bytes!("../icons/tray.png"))?;
+    if LIGHT_TASKBAR.load(Ordering::Relaxed) {
+        tint_shape(&mut rgba, TRAY_INK_ON_LIGHT);
+    }
     if activity.shows_dot() {
         draw_activity_dot(&mut rgba, width, height);
     }
@@ -982,6 +1024,38 @@ fn build_tray_menu(running: bool) -> Menu {
     menu
 }
 
+fn platform_batteries() -> Option<Box<dyn ms_platform::battery::Batteries>> {
+    use ms_platform::Platform as _;
+    #[cfg(target_os = "macos")]
+    {
+        ms_platform_macos::MacPlatform::new().batteries()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        ms_platform_windows::WinPlatform::new().batteries()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        None
+    }
+}
+
+fn platform_brightness() -> Option<Box<dyn ms_platform::brightness::Brightness>> {
+    use ms_platform::Platform as _;
+    #[cfg(target_os = "macos")]
+    {
+        ms_platform_macos::MacPlatform::new().brightness()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        ms_platform_windows::WinPlatform::new().brightness()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        None
+    }
+}
+
 fn platform_autostart() -> Option<Box<dyn ms_platform::Autostart>> {
     use ms_platform::Platform as _;
     #[cfg(target_os = "macos")]
@@ -996,6 +1070,27 @@ fn platform_autostart() -> Option<Box<dyn ms_platform::Autostart>> {
     {
         None
     }
+}
+
+/// Windows：开机自启已写入，但被系统「启动应用」禁用（F-1065）。设置页据此提示。
+pub(crate) static AUTOSTART_BLOCKED: AtomicBool = AtomicBool::new(false);
+
+/// Windows：启动时核对开机自启——指向旧位置则改成当前程序，被「启动应用」禁用则记日志并提示。
+/// `launched_at_login`：本次是否由开机自启拉起（自启命令带 `--tray`）。
+#[cfg(target_os = "windows")]
+fn check_windows_autostart(launched_at_login: bool) {
+    let Ok(mut autostart) = ms_platform_windows::autostart::WinAutostart::new() else {
+        tracing::warn!(target: "mouseshare::ui", "开机自启检查失败：取不到程序路径");
+        return;
+    };
+    let check = autostart.check_and_repair();
+    tracing::info!(
+        target: "mouseshare::ui",
+        run = ?check.run, approved = check.approved, repaired = check.repaired,
+        effective = check.effective(), launched_at_login,
+        "开机自启检查"
+    );
+    AUTOSTART_BLOCKED.store(check.run.is_some() && !check.approved, Ordering::Relaxed);
 }
 
 fn autostart_enabled() -> bool {
@@ -1040,6 +1135,12 @@ enum UserEvent {
         detail: String,
         accent_kind: u8,
     },
+    /// 对端请求显示 / 收起对齐参考线（F-1067 二期）。
+    AlignGuide(ms_proto::AlignGuide),
+    /// 左键点了托盘图标（图标的物理像素矩形）：切换快捷面板（F-1068）。
+    TrayClick(egui::Rect),
+    /// 快捷面板需要重画（亮度读写完成或 egui 请求）。
+    PanelRepaint,
     /// macOS：把本机正在进行的拖放交给接收窗口「接住」（T-508）。
     #[cfg(target_os = "macos")]
     CatchDrop,
@@ -1064,6 +1165,16 @@ struct App {
     /// 顶部液态玻璃状态胶囊与快控面板（Phase 2）。
     status_capsule: Option<status_capsule::StatusCapsule>,
     status_capsule_failed: bool,
+    /// 对齐参考线浮层（懒创建）与待处理的本机显示请求（界面绘制时置位，事件循环里执行）。
+    align_guide: Option<align_guide::AlignGuide>,
+    align_guide_failed: bool,
+    pending_guide: Option<GuideCommand>,
+    /// 对齐调整卡片是否打开（点击空间排列两设备之间弹出）。
+    align_card_open: bool,
+    /// 托盘快捷面板与后台亮度服务（第一次打开时创建，F-1068）。
+    panel: Option<views::tray_panel::TrayPanel>,
+    panel_failed: bool,
+    brightness: Option<crate::brightness::BrightnessService>,
     #[cfg(target_os = "macos")]
     drop_catcher: Option<drop_catcher::DropCatcher>,
     /// 主窗口自己的下一次唤醒时间：浮层定时器把事件循环叫醒时，主窗口未到期就不重绘。
@@ -1175,6 +1286,37 @@ impl App {
                     handle.running.store(true, Ordering::Release);
                     handle.status.set_connected(true);
                     handle.status.set_rtt_ms(3);
+                    handle.status.set_crossing_mode(Some(
+                        ms_core::physical::CrossingMode::Physical {
+                            own_inches: 14.0,
+                            peer_inches: 37.0,
+                        },
+                    ));
+                    // 预览：14″ 笔记本（本机）在左、37″ 显示器（对端）在右，供空间排列按比例画。
+                    let mon = |w: f64, h: f64, wmm: f64, hmm: f64| ms_core::physical::Monitor {
+                        rect: ms_platform::Rect {
+                            x: 0.0,
+                            y: 0.0,
+                            w,
+                            h,
+                        },
+                        width_mm: wmm,
+                        height_mm: hmm,
+                    };
+                    let (own, peer) = (
+                        mon(2880.0, 1800.0, 302.0, 189.0),
+                        mon(3840.0, 2160.0, 819.6, 468.9),
+                    );
+                    handle.status.set_physical_layout(Some((
+                        ms_core::physical::LayoutSnapshot {
+                            own: vec![own],
+                            peer: vec![peer],
+                            own_rect: own.rect,
+                            peer_rect: peer.rect,
+                            side: ms_proto::Edge::Right,
+                        },
+                        true,
+                    )));
                     if preview_promo() {
                         populate_promo_nearby(&handle.status);
                         handle.status.set_peer_fingerprint([1; 32]);
@@ -1270,6 +1412,18 @@ impl App {
             drag_badge_failed: false,
             status_capsule: None,
             status_capsule_failed: false,
+            align_guide: None,
+            align_guide_failed: false,
+            pending_guide: None,
+            panel: None,
+            panel_failed: false,
+            brightness: None,
+            // 预览可直接打开对齐卡片检查样式（FESILENT_UI_PREVIEW_ALIGN_CARD=1）。
+            align_card_open: ui_preview
+                && std::env::var("FESILENT_UI_PREVIEW_ALIGN_CARD")
+                    .ok()
+                    .as_deref()
+                    == Some("1"),
             #[cfg(target_os = "macos")]
             drop_catcher: None,
             main_wake_at: None,
@@ -1295,7 +1449,12 @@ impl App {
             clip_editing_note: None,
             clip_thumbs: std::collections::HashMap::new(),
             auto_lock_apps_draft,
-            section: views::Section::Connection,
+            // 预览可直接打开指定页面检查布局（FESILENT_UI_PREVIEW_SECTION=controls 等）。
+            section: if ui_preview {
+                views::Section::from_preview_env()
+            } else {
+                views::Section::Connection
+            },
             motion: views::MotionState::new(),
             manual_connection,
             connection_notice: None,
@@ -1531,7 +1690,8 @@ impl App {
             }
         }
         egui_glow.paint(gl_window.window());
-        if self.ui_preview {
+        // 托盘面板打开时截图请求留给面板（预览检查面板样式）。
+        if self.ui_preview && !self.panel.as_ref().is_some_and(|p| p.is_open()) {
             capture_frame_if_requested(self.gl.as_deref(), gl_window.window());
         }
         gl_window.swap_buffers();
@@ -1550,6 +1710,8 @@ impl App {
 fn build_tray() -> Option<TrayIcon> {
     let mut tb = TrayIconBuilder::new()
         .with_menu(Box::new(build_tray_menu(false)))
+        // 左键弹快捷面板，右键仍是菜单（F-1068）。
+        .with_menu_on_left_click(false)
         .with_tooltip("Fesilent Mouse");
     if let Some(ic) = load_tray_icon() {
         tb = tb.with_icon(ic);
@@ -2015,6 +2177,63 @@ impl App {
     }
 
     /// 预先创建拖放图标窗口：首次拖到本机时不必当场建 GL 上下文（会卡一下）。
+    /// 左键托盘图标：打开 / 收起快捷面板。面板与亮度服务第一次打开时创建（F-1068）。
+    fn toggle_panel(&mut self, event_loop: &ActiveEventLoop, icon: egui::Rect) {
+        if let Some(panel) = self.panel.as_mut()
+            && panel.is_open()
+        {
+            panel.hide();
+            return;
+        }
+        if self.gl_window.is_none() {
+            return;
+        }
+        if self.panel.is_none() && !self.panel_failed {
+            // SAFETY: 在事件循环回调（主线程、循环活跃）中创建面板 GL 上下文。
+            match unsafe { views::tray_panel::TrayPanel::new(event_loop, self.proxy.clone()) } {
+                Ok(panel) => {
+                    tracing::info!(target: "mouseshare::ui", "托盘面板已创建");
+                    self.panel = Some(panel);
+                }
+                Err(error) => {
+                    tracing::warn!(target: "mouseshare::ui", %error, "托盘面板不可用，本次运行不再尝试");
+                    self.panel_failed = true;
+                }
+            }
+            // 创建会切换当前 GL 上下文：让主窗口下次绘制前切回。
+            self.current_overlay = Some(OverlayKind::Panel);
+        }
+        if self.brightness.is_none() {
+            let proxy = std::sync::Mutex::new(self.proxy.clone());
+            let preview = self.ui_preview;
+            self.brightness = Some(crate::brightness::BrightnessService::spawn(
+                move || {
+                    if preview {
+                        Some(crate::brightness::preview_backend())
+                    } else {
+                        platform_brightness()
+                    }
+                },
+                move || {
+                    if preview {
+                        Some(crate::brightness::preview_batteries())
+                    } else {
+                        platform_batteries()
+                    }
+                },
+                move || {
+                    if let Ok(proxy) = proxy.lock() {
+                        let _ = proxy.send_event(UserEvent::PanelRepaint);
+                    }
+                },
+            ));
+        }
+        if let (Some(panel), Some(service)) = (self.panel.as_mut(), &self.brightness) {
+            service.refresh();
+            panel.show_near(event_loop, icon);
+        }
+    }
+
     fn ensure_drag_badge(&mut self, event_loop: &ActiveEventLoop) {
         // 主窗口建好之前不建：各窗口 GL 上下文的切换以主窗口为基准。
         if self.drag_badge.is_none() && !self.drag_badge_failed && self.gl_window.is_some() {
@@ -2029,6 +2248,46 @@ impl App {
                     self.drag_badge_failed = true;
                     // 失败前可能已切到新窗口的 GL 上下文：让主窗口下次绘制前切回。
                     self.current_overlay = Some(OverlayKind::Badge);
+                }
+            }
+        }
+    }
+
+    /// 显示 / 收起参考线；浮层第一次用到时创建，失败则本次运行不再尝试（F-1067 二期）。
+    fn apply_guide(&mut self, event_loop: &ActiveEventLoop, command: GuideCommand) {
+        match command {
+            GuideCommand::Hide => {
+                if let Some(guide) = self.align_guide.as_mut() {
+                    guide.hide();
+                }
+            }
+            GuideCommand::Show {
+                placement,
+                hold_until,
+            } => {
+                // 与拖动图标相同：主窗口 GL 初始化前不建浮层（否则会抢先占用 GL 上下文，
+                // 预览冒烟实测偶发 GL_INVALID_OPERATION），请求留到下一轮。
+                if self.gl_window.is_none() {
+                    self.pending_guide = Some(command);
+                    return;
+                }
+                if self.align_guide.is_none() && !self.align_guide_failed {
+                    // SAFETY: 在事件循环回调（主线程、循环活跃）中创建浮层 GL 上下文。
+                    match unsafe { align_guide::AlignGuide::new(event_loop) } {
+                        Ok(guide) => {
+                            tracing::info!(target: "mouseshare::ui", "对齐参考线浮层已创建");
+                            self.align_guide = Some(guide);
+                        }
+                        Err(error) => {
+                            tracing::warn!(target: "mouseshare::ui", %error, "对齐参考线浮层不可用，本次运行不再尝试");
+                            self.align_guide_failed = true;
+                        }
+                    }
+                    // 创建会切换当前 GL 上下文：让主窗口下次绘制前切回。
+                    self.current_overlay = Some(OverlayKind::Guide);
+                }
+                if let Some(guide) = self.align_guide.as_mut() {
+                    guide.show(placement, hold_until);
                 }
             }
         }
@@ -2087,6 +2346,34 @@ enum OverlayKind {
     Crossing,
     Badge,
     Capsule,
+    Guide,
+    Panel,
+}
+
+/// 本机参考线的显示请求（空间排列拖动时由界面发出）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum GuideCommand {
+    Show {
+        placement: align_guide::GuidePlacement,
+        hold_until: Option<std::time::Instant>,
+    },
+    Hide,
+}
+
+/// 对端发来的参考线 → 本机屏幕上的贴边点（入口边 + 比例，语义同 EnterScreen）。
+fn guide_placement_on(
+    rect: &ms_platform::Rect,
+    edge: ms_proto::Edge,
+    ratio: f32,
+) -> align_guide::GuidePlacement {
+    let r = f64::from(ratio.clamp(0.0, 1.0));
+    let (x, y) = match edge {
+        ms_proto::Edge::Left => (rect.x, rect.y + r * rect.h),
+        ms_proto::Edge::Right => (rect.x + rect.w, rect.y + r * rect.h),
+        ms_proto::Edge::Top => (rect.x + r * rect.w, rect.y),
+        ms_proto::Edge::Bottom => (rect.x + r * rect.w, rect.y + rect.h),
+    };
+    align_guide::GuidePlacement { edge, x, y }
 }
 
 fn prefers_reduced_motion_now() -> bool {
@@ -2122,6 +2409,18 @@ impl ApplicationHandler<UserEvent> for App {
         if self.gl_window.is_some() {
             self.ensure_drag_badge(event_loop);
             self.ensure_status_capsule(event_loop);
+        }
+        // 预览：FESILENT_UI_PREVIEW_PANEL=1 启动即打开托盘面板（假装点了主显示器右上角的图标）。
+        if self.ui_preview
+            && std::env::var("FESILENT_UI_PREVIEW_PANEL").ok().as_deref() == Some("1")
+            && let Some(monitor) = event_loop.primary_monitor()
+        {
+            let (p, s) = (monitor.position(), monitor.size());
+            let icon = egui::Rect::from_min_size(
+                egui::pos2((p.x + s.width as i32 - 160) as f32, p.y as f32 + 2.0),
+                egui::vec2(44.0, 44.0),
+            );
+            self.toggle_panel(event_loop, icon);
         }
         #[cfg(target_os = "macos")]
         {
@@ -2160,6 +2459,10 @@ impl ApplicationHandler<UserEvent> for App {
         {
             match event {
                 WindowEvent::RedrawRequested => {
+                    #[cfg(target_os = "windows")]
+                    if !overlay.frame_due(std::time::Instant::now()) {
+                        return;
+                    }
                     overlay.draw(self.current_overlay != Some(OverlayKind::Crossing));
                     self.current_overlay = Some(OverlayKind::Crossing);
                 }
@@ -2179,6 +2482,47 @@ impl ApplicationHandler<UserEvent> for App {
             }
             return;
         }
+        if let Some(panel) = self.panel.as_mut()
+            && panel.id() == id
+        {
+            match event {
+                WindowEvent::RedrawRequested => {
+                    if let Some(service) = &self.brightness {
+                        let close =
+                            panel.draw(self.current_overlay != Some(OverlayKind::Panel), service);
+                        self.current_overlay = Some(OverlayKind::Panel);
+                        if close {
+                            panel.hide();
+                        }
+                    }
+                }
+                WindowEvent::Focused(focused) => panel.on_focus(focused),
+                WindowEvent::CloseRequested => panel.hide(),
+                WindowEvent::Resized(size) => {
+                    panel.resize(size);
+                    panel.request_redraw();
+                }
+                other => {
+                    if panel.on_window_event(&other) {
+                        panel.request_redraw();
+                    }
+                }
+            }
+            return;
+        }
+        if let Some(guide) = self.align_guide.as_mut()
+            && guide.id() == id
+        {
+            match event {
+                WindowEvent::RedrawRequested => {
+                    guide.draw(self.current_overlay != Some(OverlayKind::Guide));
+                    self.current_overlay = Some(OverlayKind::Guide);
+                }
+                WindowEvent::Resized(size) => guide.resized(size),
+                _ => {}
+            }
+            return;
+        }
         if let Some(badge) = self.drag_badge.as_mut()
             && badge.id() == id
         {
@@ -2188,6 +2532,10 @@ impl ApplicationHandler<UserEvent> for App {
                     self.current_overlay = Some(OverlayKind::Badge);
                 }
                 WindowEvent::Resized(size) => badge.resized(size),
+                #[cfg(target_os = "windows")]
+                WindowEvent::ScaleFactorChanged { .. } | WindowEvent::Occluded(false) => {
+                    badge.refresh_if_visible();
+                }
                 _ => {}
             }
             return;
@@ -2280,6 +2628,12 @@ impl ApplicationHandler<UserEvent> for App {
         match event {
             UserEvent::QuitReady => event_loop.exit(),
             UserEvent::Menu(id) => self.on_menu(&id),
+            UserEvent::TrayClick(icon) => self.toggle_panel(event_loop, icon),
+            UserEvent::PanelRepaint => {
+                if let Some(panel) = &self.panel {
+                    panel.request_redraw();
+                }
+            }
             UserEvent::Repaint(delay) => {
                 self.repaint_after = delay;
                 if delay.is_zero()
@@ -2346,6 +2700,26 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                 }
             }
+            UserEvent::AlignGuide(guide) => {
+                let command = if guide.on {
+                    self.handle
+                        .status
+                        .physical_layout()
+                        .map(|(layout, _)| GuideCommand::Show {
+                            placement: guide_placement_on(
+                                &layout.own_rect,
+                                guide.edge,
+                                guide.ratio,
+                            ),
+                            // 接收端 3 秒无更新自动收起（断线兜底）。
+                            hold_until: Some(std::time::Instant::now() + crate::status::GUIDE_HOLD),
+                        })
+                        .unwrap_or(GuideCommand::Hide)
+                } else {
+                    GuideCommand::Hide
+                };
+                self.apply_guide(event_loop, command);
+            }
             #[cfg(target_os = "macos")]
             UserEvent::CatchDrop => match self.drop_catcher.as_mut() {
                 Some(catcher) => catcher.catch(),
@@ -2405,9 +2779,23 @@ impl ApplicationHandler<UserEvent> for App {
     /// 事件循环常因其他消息醒来（WaitCancelled），这里每轮都会检查。
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let now = std::time::Instant::now();
+        if let Some(command) = self.pending_guide.take() {
+            self.apply_guide(event_loop, command);
+        }
+        if let Some(guide) = self.align_guide.as_mut() {
+            guide.tick(now);
+            if guide.needs_draw() {
+                guide.draw(self.current_overlay != Some(OverlayKind::Guide));
+                self.current_overlay = Some(OverlayKind::Guide);
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
         let mut wakes = Vec::new();
+        #[cfg(not(target_os = "windows"))]
+        wakes.extend(self.align_guide.as_ref().and_then(|g| g.next_wake()));
         if let Some(badge) = self.drag_badge.as_mut() {
             badge.tick(now);
+            #[cfg(not(target_os = "windows"))]
             wakes.extend(badge.next_wake());
         }
         #[cfg(target_os = "macos")]
@@ -2417,8 +2805,17 @@ impl ApplicationHandler<UserEvent> for App {
         }
         if let Some(overlay) = self.crossing_overlay.as_mut() {
             if overlay.frame_due(now) {
+                // Windows 消息繁忙时 WM_PAINT 可能迟迟不到。到期直接绘制一帧，
+                // 不在重绘队列中等待，也不改变主窗口的休眠策略。
+                #[cfg(target_os = "windows")]
+                {
+                    overlay.draw(self.current_overlay != Some(OverlayKind::Crossing));
+                    self.current_overlay = Some(OverlayKind::Crossing);
+                }
+                #[cfg(not(target_os = "windows"))]
                 overlay.request_frame();
             }
+            #[cfg(not(target_os = "windows"))]
             wakes.extend(overlay.next_wake());
         }
         let (capsule_mode, capsule_hover) = self
@@ -2428,9 +2825,23 @@ impl ApplicationHandler<UserEvent> for App {
             .unwrap_or((config::CapsuleMode::AlwaysVisible, true));
         if let Some(capsule) = self.status_capsule.as_mut() {
             capsule.tick(now, capsule_mode, capsule_hover);
+            #[cfg(not(target_os = "windows"))]
             wakes.extend(capsule.next_wake());
         }
-        if let Some(wake) = wakes.into_iter().min() {
+        // Windows 直接取各浮层最早期限，避免每轮消息处理都分配 Vec。
+        #[cfg(target_os = "windows")]
+        let wake = [
+            self.align_guide.as_ref().and_then(|g| g.next_wake()),
+            self.drag_badge.as_ref().and_then(|b| b.next_wake()),
+            self.crossing_overlay.as_ref().and_then(|o| o.next_wake()),
+            self.status_capsule.as_ref().and_then(|c| c.next_wake()),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
+        #[cfg(not(target_os = "windows"))]
+        let wake = wakes.into_iter().min();
+        if let Some(wake) = wake {
             let cf = match event_loop.control_flow() {
                 ControlFlow::Poll => ControlFlow::Poll,
                 ControlFlow::Wait => ControlFlow::WaitUntil(wake),
@@ -2549,6 +2960,13 @@ pub fn run(
     };
     let proxy = event_loop.create_proxy();
 
+    #[cfg(target_os = "windows")]
+    if !ui_preview_enabled() {
+        check_windows_autostart(args.tray);
+        let _ = refresh_taskbar_theme();
+        tracing::info!(target: "mouseshare::ui", light_taskbar = LIGHT_TASKBAR.load(Ordering::Relaxed), "托盘图标配色");
+    }
+
     #[cfg(target_os = "macos")]
     if !ui_preview_enabled() {
         let reopen_proxy = proxy.clone();
@@ -2592,6 +3010,24 @@ pub fn run(
     MenuEvent::set_event_handler(Some(move |ev: MenuEvent| {
         let _ = p_menu.send_event(UserEvent::Menu(ev.id.as_ref().to_string()));
     }));
+    // 左键托盘图标（松开时）→ 快捷面板（F-1068）。
+    let p_tray = std::sync::Mutex::new(proxy.clone());
+    TrayIconEvent::set_event_handler(Some(move |ev: TrayIconEvent| {
+        if let TrayIconEvent::Click {
+            button: MouseButton::Left,
+            button_state: MouseButtonState::Up,
+            rect,
+            ..
+        } = ev
+            && let Ok(proxy) = p_tray.lock()
+        {
+            let icon = egui::Rect::from_min_size(
+                egui::pos2(rect.position.x as f32, rect.position.y as f32),
+                egui::vec2(rect.size.width as f32, rect.size.height as f32),
+            );
+            let _ = proxy.send_event(UserEvent::TrayClick(icon));
+        }
+    }));
 
     #[cfg(debug_assertions)]
     if !ui_preview_enabled() {
@@ -2619,6 +3055,14 @@ pub fn run(
                     .unwrap_or(false)
             })));
         }
+        let guide_proxy = std::sync::Mutex::new(proxy.clone());
+        app.handle
+            .status
+            .set_align_guide_listener(Some(Box::new(move |guide| {
+                if let Ok(proxy) = guide_proxy.lock() {
+                    let _ = proxy.send_event(UserEvent::AlignGuide(guide));
+                }
+            })));
         let badge_proxy = std::sync::Mutex::new(proxy.clone());
         app.handle
             .status
@@ -2666,6 +3110,41 @@ pub fn run(
                 landing.send_event(UserEvent::DragBadge(crate::status::DragBadgeState::Landing));
         });
     }
+    // 演示用：FESILENT_DEMO_ALIGN_GUIDE="x,y" 在该点（贴右边）显示对齐参考线 3 秒（单机检查浮层）。
+    if let Some((x, y)) = std::env::var("FESILENT_DEMO_ALIGN_GUIDE")
+        .ok()
+        .and_then(|v| {
+            let mut it = v.split(',').filter_map(|x| x.trim().parse::<f64>().ok());
+            Some((it.next()?, it.next()?))
+        })
+    {
+        let w = (x * 2.0).max(1.0);
+        app.handle.status.set_physical_layout(Some((
+            ms_core::physical::LayoutSnapshot {
+                own: Vec::new(),
+                peer: Vec::new(),
+                own_rect: ms_platform::Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    w,
+                    h: y * 2.0,
+                },
+                peer_rect: ms_platform::Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    w,
+                    h: y * 2.0,
+                },
+                side: ms_proto::Edge::Right,
+            },
+            true,
+        )));
+        let _ = proxy.send_event(UserEvent::AlignGuide(ms_proto::AlignGuide {
+            edge: ms_proto::Edge::Right,
+            ratio: 0.5,
+            on: true,
+        }));
+    }
     // 演示用：FESILENT_DEMO_CROSSING="x,y" 每 2.5 秒在该点播放一次穿越提示（单机检查效果）。
     if let Some((x, y)) = std::env::var("FESILENT_DEMO_CROSSING").ok().and_then(|v| {
         let mut it = v.split(',').filter_map(|x| x.trim().parse::<f64>().ok());
@@ -2695,10 +3174,20 @@ fn spawn_transfer_watcher(proxy: EventLoopProxy<UserEvent>, status: Arc<ConnStat
         let mut activity_shown = TrayActivity::Idle;
         let mut locked_shown = status.local_locked();
         let mut last_history_count = crate::transfers::center().history().len();
+        #[cfg(target_os = "windows")]
+        let mut tick: u32 = 0;
         loop {
             std::thread::sleep(Duration::from_millis(200));
             let activity = TrayActivity::from_status(status.connected(), status.control_state());
-            if activity != activity_shown {
+            // 每 2 秒看一次任务栏深浅色；用户切换主题后图标随之换色。
+            #[cfg(target_os = "windows")]
+            let theme_changed = {
+                tick = tick.wrapping_add(1);
+                tick.is_multiple_of(10) && refresh_taskbar_theme()
+            };
+            #[cfg(not(target_os = "windows"))]
+            let theme_changed = false;
+            if activity != activity_shown || theme_changed {
                 if proxy.send_event(UserEvent::TrayActivity(activity)).is_err() {
                     return;
                 }
@@ -2809,6 +3298,17 @@ mod tests {
         assert!(!TrayActivity::Connected.shows_dot() && !TrayActivity::Idle.shows_dot());
 
         let (plain, width, height) = load_icon_rgba(include_bytes!("../icons/tray.png")).unwrap();
+        let mut inked = plain.clone();
+        tint_shape(&mut inked, TRAY_INK_ON_LIGHT);
+        for (a, b) in plain
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(inked.as_chunks::<4>().0)
+        {
+            assert_eq!(a[3], b[3], "换色不改透明度");
+            assert_eq!(b[..3], TRAY_INK_ON_LIGHT, "图形换成深色");
+        }
         let mut dotted = plain.clone();
         draw_activity_dot(&mut dotted, width, height);
         assert_eq!(dotted.len(), plain.len());
