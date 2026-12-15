@@ -10,10 +10,10 @@ pub fn ddc_checksum(bytes: &[u8]) -> u8 {
     bytes.iter().fold(0x6E ^ 0x51, |acc, b| acc ^ b)
 }
 
-/// 「设置 VCP 0x10」写包：长度 0x84、操作码 0x03、代码、值高低字节、校验和。
-pub fn set_brightness_packet(value: u16) -> [u8; 6] {
+/// 「设置指定 VCP 码」写包：长度 0x84、操作码 0x03、代码、值高低字节、校验和。
+pub fn set_vcp_packet(vcp: u8, value: u16) -> [u8; 6] {
     let [hi, lo] = value.to_be_bytes();
-    let body = [0x84, 0x03, 0x10, hi, lo];
+    let body = [0x84, 0x03, vcp, hi, lo];
     [
         body[0],
         body[1],
@@ -24,22 +24,36 @@ pub fn set_brightness_packet(value: u16) -> [u8; 6] {
     ]
 }
 
-/// 「读取 VCP 0x10」请求包。
-pub fn get_brightness_request() -> [u8; 4] {
-    let body = [0x82, 0x01, 0x10];
+/// 「设置 VCP 0x10」写包。
+pub fn set_brightness_packet(value: u16) -> [u8; 6] {
+    set_vcp_packet(0x10, value)
+}
+
+/// 「读取指定 VCP 码」请求包。
+pub fn get_vcp_request(vcp: u8) -> [u8; 4] {
+    let body = [0x82, 0x01, vcp];
     [body[0], body[1], body[2], ddc_checksum(&body)]
 }
 
-/// 解析 VCP 读回：按「0x02 结果 0x10 类型 最大高 最大低 当前高 当前低」定位（I²C 读回的
-/// 前导字节因适配器而异，不依赖固定偏移）。返回 (当前值, 最大值)。
-pub fn parse_vcp_reply(buf: &[u8]) -> Option<(u16, u16)> {
+/// 「读取 VCP 0x10」请求包。
+pub fn get_brightness_request() -> [u8; 4] {
+    get_vcp_request(0x10)
+}
+
+/// 解析指定 VCP 读回：按「0x02 结果 <vcp> 类型 最大高 最大低 当前高 当前低」定位。
+pub fn parse_vcp_reply_for(buf: &[u8], vcp: u8) -> Option<(u16, u16)> {
     buf.windows(8).find_map(|w| {
-        (w[0] == 0x02 && w[1] == 0x00 && w[2] == 0x10).then(|| {
+        (w[0] == 0x02 && w[1] == 0x00 && w[2] == vcp).then(|| {
             let max = u16::from_be_bytes([w[4], w[5]]);
             let cur = u16::from_be_bytes([w[6], w[7]]);
             (cur, max)
         })
     })
+}
+
+/// 解析 VCP 0x10 读回。
+pub fn parse_vcp_reply(buf: &[u8]) -> Option<(u16, u16)> {
+    parse_vcp_reply_for(buf, 0x10)
 }
 
 #[cfg(target_os = "macos")]
@@ -51,11 +65,12 @@ mod imp {
     use std::time::Duration;
 
     use ms_platform::brightness::{
-        Brightness, DisplayBrightness, percent_from_vcp, vcp_from_percent,
+        Brightness, DisplayBrightness, VCP_BRIGHTNESS, VCP_CONTRAST, VCP_INPUT_SOURCE, VCP_VOLUME,
+        percent_from_vcp, vcp_from_percent,
     };
     use ms_platform::{PlatformError, Result};
 
-    use super::{get_brightness_request, parse_vcp_reply, set_brightness_packet};
+    use super::{get_vcp_request, parse_vcp_reply_for, set_vcp_packet};
 
     type CFTypeRef = *const c_void;
     type IoObject = u32;
@@ -179,8 +194,10 @@ mod imp {
     /// 一块外接显示器的 AV 服务（持有 CF 对象，Drop 时释放）。
     struct External {
         service: CFTypeRef,
-        /// 最近一次读到 / 写入的 (当前, 最大)。
+        /// 最近一次读到 / 写入的亮度 (当前, 最大)。
         last: Option<(u16, u16)>,
+        contrast_max: u16,
+        volume_max: u16,
     }
 
     impl Drop for External {
@@ -246,6 +263,8 @@ mod imp {
                             self.externals.push(External {
                                 service: created,
                                 last: None,
+                                contrast_max: 100,
+                                volume_max: 100,
                             });
                         }
                     }
@@ -258,9 +277,9 @@ mod imp {
             }
         }
 
-        fn read(&self, service: CFTypeRef) -> Option<(u16, u16)> {
+        fn read_vcp(&self, service: CFTypeRef, vcp: u8) -> Option<(u16, u16)> {
             let av = self.av.as_ref()?;
-            let mut request = get_brightness_request();
+            let mut request = get_vcp_request(vcp);
             let mut reply = [0u8; 12];
             // SAFETY: service 为有效 AV 服务；缓冲区长度如实传入。
             unsafe {
@@ -286,7 +305,35 @@ mod imp {
                     return None;
                 }
             }
-            parse_vcp_reply(&reply).filter(|(_, max)| *max > 0)
+            parse_vcp_reply_for(&reply, vcp)
+        }
+
+        fn write_vcp(&self, service: CFTypeRef, vcp: u8, value: u16) -> Result<()> {
+            let av = self
+                .av
+                .as_ref()
+                .ok_or_else(|| PlatformError::Api("IOAVService 不可用".into()))?;
+            let mut packet = set_vcp_packet(vcp, value);
+            // 同 m1ddc：写两次，间隔 10 ms，部分显示器第一次会丢。
+            let mut status = 0;
+            for _ in 0..2 {
+                std::thread::sleep(Duration::from_millis(10));
+                // SAFETY: service 有效；缓冲区长度如实传入。
+                status = unsafe {
+                    (av.write)(
+                        service,
+                        DDC_ADDRESS,
+                        DDC_REGISTER,
+                        packet.as_mut_ptr(),
+                        packet.len() as u32,
+                    )
+                };
+            }
+            if status == 0 {
+                Ok(())
+            } else {
+                Err(PlatformError::Api(format!("DDC 写入失败：{status:#x}")))
+            }
         }
     }
 
@@ -325,6 +372,10 @@ mod imp {
                             percent: ok.then(|| (value.clamp(0.0, 1.0) * 100.0).round() as u8),
                             estimated: false,
                             unsupported: (!ok).then(|| "系统未提供内建屏亮度".to_string()),
+                            is_external: false,
+                            contrast: None,
+                            volume: None,
+                            input_source: None,
                         }
                     }
                     None => DisplayBrightness {
@@ -333,6 +384,10 @@ mod imp {
                         percent: None,
                         estimated: false,
                         unsupported: Some("系统未提供内建屏亮度接口".into()),
+                        is_external: false,
+                        contrast: None,
+                        volume: None,
+                        input_source: None,
                     },
                 };
                 tracing::info!(target: "mouseshare::mac", name = %entry.name, percent = ?entry.percent, unsupported = ?entry.unsupported, "亮度：内建屏");
@@ -346,16 +401,37 @@ mod imp {
             let count = self.externals.len();
             let mut reads = Vec::with_capacity(count);
             for ext in &self.externals {
-                reads.push(self.read(ext.service));
+                let bri = self
+                    .read_vcp(ext.service, VCP_BRIGHTNESS)
+                    .filter(|(_, m)| *m > 0);
+                let con = self
+                    .read_vcp(ext.service, VCP_CONTRAST)
+                    .filter(|(_, m)| *m > 0);
+                let vol = self
+                    .read_vcp(ext.service, VCP_VOLUME)
+                    .filter(|(_, m)| *m > 0);
+                let inp = self
+                    .read_vcp(ext.service, VCP_INPUT_SOURCE)
+                    .map(|(cur, _)| cur & 0x00FF)
+                    .filter(|c| *c != 0);
+                reads.push((bri, con, vol, inp));
             }
-            for (index, (ext, read)) in self.externals.iter_mut().zip(reads).enumerate() {
+            for (index, (ext, (bri, con, vol, inp))) in
+                self.externals.iter_mut().zip(reads).enumerate()
+            {
                 let name = if count > 1 {
                     format!("外接显示器 {}", index + 1)
                 } else {
                     "外接显示器".to_string()
                 };
-                if read.is_some() {
-                    ext.last = read;
+                if bri.is_some() {
+                    ext.last = bri;
+                }
+                if let Some((_, max)) = con {
+                    ext.contrast_max = max;
+                }
+                if let Some((_, max)) = vol {
+                    ext.volume_max = max;
                 }
                 let entry = DisplayBrightness {
                     id: format!("ext:{index}"),
@@ -363,10 +439,14 @@ mod imp {
                     percent: ext
                         .last
                         .map(|(cur, max)| percent_from_vcp(cur.into(), max.into())),
-                    estimated: read.is_none() && ext.last.is_some(),
+                    estimated: bri.is_none() && ext.last.is_some(),
                     unsupported: None,
+                    is_external: true,
+                    contrast: con.map(|(cur, max)| percent_from_vcp(cur.into(), max.into())),
+                    volume: vol.map(|(cur, max)| percent_from_vcp(cur.into(), max.into())),
+                    input_source: inp,
                 };
-                tracing::info!(target: "mouseshare::mac", name = %entry.name, percent = ?entry.percent, read_ok = read.is_some(), "亮度：外接显示器（DDC）");
+                tracing::info!(target: "mouseshare::mac", name = %entry.name, percent = ?entry.percent, contrast = ?entry.contrast, volume = ?entry.volume, input = ?entry.input_source, read_ok = bri.is_some(), "亮度：外接显示器（DDC）");
                 out.push(entry);
             }
             out
@@ -391,38 +471,64 @@ mod imp {
                 .strip_prefix("ext:")
                 .and_then(|n| n.parse().ok())
                 .ok_or_else(|| PlatformError::Api(format!("未知显示器 {id}")))?;
-            let av = self
-                .av
-                .as_ref()
-                .ok_or_else(|| PlatformError::Api("IOAVService 不可用".into()))?;
-            let ext = self
-                .externals
-                .get_mut(index)
-                .ok_or_else(|| PlatformError::Api(format!("显示器 {id} 已不存在")))?;
-            let max = ext.last.map_or(100, |(_, max)| max);
+            let (service, max) = {
+                let ext = self
+                    .externals
+                    .get(index)
+                    .ok_or_else(|| PlatformError::Api(format!("显示器 {id} 已不存在")))?;
+                (ext.service, ext.last.map_or(100, |(_, max)| max))
+            };
             let value = vcp_from_percent(percent, max.into()) as u16;
-            let mut packet = set_brightness_packet(value);
-            // 同 m1ddc：写两次，间隔 10 ms，部分显示器第一次会丢。
-            let mut status = 0;
-            for _ in 0..2 {
-                std::thread::sleep(Duration::from_millis(10));
-                // SAFETY: service 有效；缓冲区长度如实传入。
-                status = unsafe {
-                    (av.write)(
-                        ext.service,
-                        DDC_ADDRESS,
-                        DDC_REGISTER,
-                        packet.as_mut_ptr(),
-                        packet.len() as u32,
-                    )
-                };
-            }
-            if status == 0 {
+            self.write_vcp(service, VCP_BRIGHTNESS, value)?;
+            if let Some(ext) = self.externals.get_mut(index) {
                 ext.last = Some((value, max));
-                Ok(())
-            } else {
-                Err(PlatformError::Api(format!("DDC 写入失败：{status:#x}")))
             }
+            Ok(())
+        }
+
+        fn set_contrast(&mut self, id: &str, percent: u8) -> Result<()> {
+            let index: usize = id
+                .strip_prefix("ext:")
+                .and_then(|n| n.parse().ok())
+                .ok_or_else(|| PlatformError::Api("内建屏不支持对比度调节".into()))?;
+            let (service, max) = {
+                let ext = self
+                    .externals
+                    .get(index)
+                    .ok_or_else(|| PlatformError::Api(format!("显示器 {id} 已不存在")))?;
+                (ext.service, ext.contrast_max)
+            };
+            let value = vcp_from_percent(percent, max.into()) as u16;
+            self.write_vcp(service, VCP_CONTRAST, value)
+        }
+
+        fn set_volume(&mut self, id: &str, percent: u8) -> Result<()> {
+            let index: usize = id
+                .strip_prefix("ext:")
+                .and_then(|n| n.parse().ok())
+                .ok_or_else(|| PlatformError::Api("内建屏请使用系统音量调节".into()))?;
+            let (service, max) = {
+                let ext = self
+                    .externals
+                    .get(index)
+                    .ok_or_else(|| PlatformError::Api(format!("显示器 {id} 已不存在")))?;
+                (ext.service, ext.volume_max)
+            };
+            let value = vcp_from_percent(percent, max.into()) as u16;
+            self.write_vcp(service, VCP_VOLUME, value)
+        }
+
+        fn set_input_source(&mut self, id: &str, code: u16) -> Result<()> {
+            let index: usize = id
+                .strip_prefix("ext:")
+                .and_then(|n| n.parse().ok())
+                .ok_or_else(|| PlatformError::Api("内建屏不支持切换输入源".into()))?;
+            let service = self
+                .externals
+                .get(index)
+                .ok_or_else(|| PlatformError::Api(format!("显示器 {id} 已不存在")))?
+                .service;
+            self.write_vcp(service, VCP_INPUT_SOURCE, code)
         }
     }
 }

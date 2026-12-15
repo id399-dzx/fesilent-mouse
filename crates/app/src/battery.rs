@@ -5,6 +5,7 @@
 //! - 后台线程每 25 秒更新一次原子缓存，UI 渲染线程只读原子量、零阻塞。
 
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 /// 未知或无电池哨兵值。
@@ -12,6 +13,63 @@ const NONE_SENTINEL: u16 = u16::MAX;
 
 /// 压缩编码：低 8 位为百分比 `0..=100`，第 8 位为充电标志；`NONE_SENTINEL` 表示无电池。
 static CACHED: AtomicU16 = AtomicU16::new(NONE_SENTINEL);
+static LOCAL_PERIPHERALS: OnceLock<Mutex<Vec<ms_net::PeerPeripheral>>> = OnceLock::new();
+
+fn peripherals_store() -> &'static Mutex<Vec<ms_net::PeerPeripheral>> {
+    LOCAL_PERIPHERALS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn read_platform_peripherals() -> Vec<ms_net::PeerPeripheral> {
+    use ms_platform::battery::Batteries as _;
+    #[cfg(target_os = "macos")]
+    let raw = ms_platform_macos::battery::MacBatteries::new().read();
+    #[cfg(target_os = "windows")]
+    let raw = ms_platform_windows::battery::WinBatteries::new().read();
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let raw: Vec<ms_platform::battery::Peripheral> = Vec::new();
+    raw.into_iter()
+        .map(|p| ms_net::PeerPeripheral {
+            name: p.name,
+            percent: p.percent,
+            estimated: p.estimated,
+            wired: p.wired,
+        })
+        .collect()
+}
+
+/// 将外部（如 `BrightnessService`）已采样的外设电量同步进全局缓存，避免重复扫描硬件。
+pub fn update_local_peripherals(items: &[ms_platform::battery::Peripheral]) {
+    let mapped: Vec<ms_net::PeerPeripheral> = items
+        .iter()
+        .map(|p| ms_net::PeerPeripheral {
+            name: p.name.clone(),
+            percent: p.percent,
+            estimated: p.estimated,
+            wired: p.wired,
+        })
+        .collect();
+    *peripherals_store()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = mapped;
+}
+
+/// 采样一次本机无线外设电量并刷新缓存（建议在后台线程调用）。
+pub fn refresh_local_peripherals() -> Vec<ms_net::PeerPeripheral> {
+    let latest = read_platform_peripherals();
+    *peripherals_store()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = latest.clone();
+    latest
+}
+
+/// 读取最近缓存的本机无线外设电量。
+#[allow(dead_code)]
+pub fn local_peripherals() -> Vec<ms_net::PeerPeripheral> {
+    peripherals_store()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
 
 fn pack(val: Option<(u8, bool)>) -> u16 {
     match val {

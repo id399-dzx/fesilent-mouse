@@ -592,6 +592,23 @@ impl ConnStatus {
         let hex: String = fp.iter().map(|b| format!("{b:02x}")).collect();
         self.battery_for_fingerprint(&hex)
     }
+
+    /// 当前已连接对端（或指定指纹对端）通过 mDNS 同步过来的无线外设电量列表。
+    pub fn peer_peripherals(&self, fingerprint_hex: Option<&str>) -> Vec<ms_net::PeerPeripheral> {
+        let target_hex = self
+            .peer_fingerprint()
+            .map(|fp| fp.iter().map(|b| format!("{b:02x}")).collect::<String>())
+            .or_else(|| fingerprint_hex.map(str::to_owned));
+        let Some(hex) = target_hex else {
+            return Vec::new();
+        };
+        let guard = self.nearby.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .values()
+            .find(|peer| !peer.device_id.is_empty() && hex.starts_with(&peer.device_id))
+            .map(|peer| peer.peripherals.clone())
+            .unwrap_or_default()
+    }
     pub(crate) fn adding_device(&self) -> bool {
         self.add_device.load(Ordering::Acquire)
     }

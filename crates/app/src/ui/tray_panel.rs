@@ -955,6 +955,10 @@ mod tests {
             percent: (!unsupported).then_some(60),
             estimated: false,
             unsupported: unsupported.then(|| "原因".to_string()),
+            is_external: true,
+            contrast: (!unsupported).then_some(50),
+            volume: (!unsupported).then_some(40),
+            input_source: (!unsupported).then_some(0x11),
         }
     }
 

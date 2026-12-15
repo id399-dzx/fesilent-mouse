@@ -47,10 +47,11 @@ impl NearbyService {
         let mut discovery = Discovery::new().map_err(|e| e.to_string())?;
         let advertisement = match port {
             Some(port) => {
-                let (model, battery) = tokio::task::spawn_blocking(|| {
+                let (model, battery, peripherals) = tokio::task::spawn_blocking(|| {
                     (
                         crate::device_model::local_or_detect(),
                         crate::battery::refresh_local(),
+                        crate::battery::refresh_local_peripherals(),
                     )
                 })
                 .await
@@ -64,6 +65,7 @@ impl NearbyService {
                     port,
                     busy: false,
                     battery,
+                    peripherals,
                 };
                 discovery.advertise(&ad).map_err(|e| e.to_string())?;
                 Some(ad)
@@ -96,15 +98,20 @@ impl NearbyService {
                 tick.tick().await;
                 loop {
                     tick.tick().await;
-                    let latest = tokio::task::spawn_blocking(crate::battery::refresh_local)
-                        .await
-                        .ok()
-                        .flatten();
+                    let (latest_bat, latest_periph) = tokio::task::spawn_blocking(|| {
+                        (
+                            crate::battery::refresh_local(),
+                            crate::battery::refresh_local_peripherals(),
+                        )
+                    })
+                    .await
+                    .unwrap_or((None, Vec::new()));
                     let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(ad) = guard.advertisement.as_mut()
-                        && ad.battery != latest
+                        && (ad.battery != latest_bat || ad.peripherals != latest_periph)
                     {
-                        ad.battery = latest;
+                        ad.battery = latest_bat;
+                        ad.peripherals = latest_periph;
                         let cloned = ad.clone();
                         if let Err(error) = guard.discovery.advertise(&cloned) {
                             tracing::debug!(target: "mouseshare::app", %error, "更新电量广播失败");

@@ -31,6 +31,18 @@ pub fn taskbar_is_light() -> bool {
     imp::taskbar_is_light()
 }
 
+/// 保持屏幕常亮防休眠开关（`SetThreadExecutionState`）。
+#[cfg(target_os = "windows")]
+pub fn set_keep_awake(enabled: bool) -> bool {
+    imp::set_keep_awake(enabled)
+}
+
+/// 立即关闭显示器进入省电态（`SC_MONITORPOWER`）。
+#[cfg(target_os = "windows")]
+pub fn sleep_display() {
+    imp::sleep_display();
+}
+
 #[cfg(target_os = "windows")]
 mod imp {
     use windows::Win32::Foundation::ERROR_SUCCESS;
@@ -124,5 +136,35 @@ mod imp {
         let charging =
             status.ACLineStatus == AC_ONLINE || (status.BatteryFlag & CHARGING_FLAG) != 0;
         Some((status.BatteryLifePercent, charging))
+    }
+
+    pub(super) fn set_keep_awake(enabled: bool) -> bool {
+        use windows::Win32::System::Power::{
+            ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
+        };
+        let flags = if enabled {
+            ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED
+        } else {
+            ES_CONTINUOUS
+        };
+        // SAFETY: 标准 Win32 电源执行状态调用，仅设置当前线程防休眠标志。
+        let prev = unsafe { SetThreadExecutionState(flags) };
+        enabled && prev.0 != 0
+    }
+
+    pub(super) fn sleep_display() {
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            HWND_BROADCAST, PostMessageW, SC_MONITORPOWER, WM_SYSCOMMAND,
+        };
+        // SAFETY: 异步投递显示器省电消息，不阻塞当前线程。
+        unsafe {
+            let _ = PostMessageW(
+                Some(HWND_BROADCAST),
+                WM_SYSCOMMAND,
+                WPARAM(SC_MONITORPOWER as usize),
+                LPARAM(2),
+            );
+        }
     }
 }

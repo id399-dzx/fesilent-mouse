@@ -167,6 +167,24 @@ fn populate_promo_nearby(status: &ConnStatus) {
                 1 => Some((84, true)),
                 _ => None,
             },
+            peripherals: if form == 1 {
+                vec![
+                    ms_net::PeerPeripheral {
+                        name: "MX Master 3S".into(),
+                        percent: Some(82),
+                        estimated: false,
+                        wired: false,
+                    },
+                    ms_net::PeerPeripheral {
+                        name: "MX Keys".into(),
+                        percent: Some(28),
+                        estimated: false,
+                        wired: false,
+                    },
+                ]
+            } else {
+                Vec::new()
+            },
         });
     }
 }
@@ -572,6 +590,24 @@ impl DaemonHandle {
                         os: os.map(str::to_owned),
                         busy,
                         battery,
+                        peripherals: if battery.is_some() {
+                            vec![
+                                ms_net::PeerPeripheral {
+                                    name: "MX Master 3S".into(),
+                                    percent: Some(82),
+                                    estimated: false,
+                                    wired: false,
+                                },
+                                ms_net::PeerPeripheral {
+                                    name: "MX Keys".into(),
+                                    percent: Some(28),
+                                    estimated: false,
+                                    wired: false,
+                                },
+                            ]
+                        } else {
+                            Vec::new()
+                        },
                     });
                 }
             }
@@ -1364,6 +1400,24 @@ impl App {
                                 os: Some(os.into()),
                                 busy: false,
                                 battery,
+                                peripherals: if battery.is_some() {
+                                    vec![
+                                        ms_net::PeerPeripheral {
+                                            name: "MX Master 3S".into(),
+                                            percent: Some(82),
+                                            estimated: false,
+                                            wired: false,
+                                        },
+                                        ms_net::PeerPeripheral {
+                                            name: "MX Keys".into(),
+                                            percent: Some(28),
+                                            estimated: false,
+                                            wired: false,
+                                        },
+                                    ]
+                                } else {
+                                    Vec::new()
+                                },
                             });
                         }
                     }
@@ -1821,18 +1875,67 @@ impl App {
         }
     }
 
+    /// 懒启动后台显示器亮度/DDC 与外设电量服务（供胶囊、主窗口与托盘面板共用）。
+    pub(super) fn ensure_brightness_service(&mut self) {
+        if self.brightness.is_some() {
+            return;
+        }
+        let proxy = std::sync::Mutex::new(self.proxy.clone());
+        let preview = self.ui_preview;
+        let service = crate::brightness::BrightnessService::spawn(
+            move || {
+                if preview {
+                    Some(crate::brightness::preview_backend())
+                } else {
+                    platform_brightness()
+                }
+            },
+            move || {
+                if preview {
+                    Some(crate::brightness::preview_batteries())
+                } else {
+                    platform_batteries()
+                }
+            },
+            move || {
+                if let Ok(proxy) = proxy.lock() {
+                    let _ = proxy.send_event(UserEvent::PanelRepaint);
+                }
+            },
+        );
+        service.refresh();
+        self.brightness = Some(service);
+    }
+
     /// 预先创建顶部液态玻璃状态胶囊窗口，并按用户设置同步常驻或隐藏形态。
     fn ensure_status_capsule(&mut self, event_loop: &ActiveEventLoop) {
+        self.ensure_brightness_service();
         if self.status_capsule.is_none() && !self.status_capsule_failed && self.gl_window.is_some()
         {
             // SAFETY: 在事件循环回调（主线程、循环活跃）中创建胶囊 GL 上下文。
             match unsafe { status_capsule::StatusCapsule::new(event_loop) } {
                 Ok(mut capsule) => {
-                    let mode = self
+                    let (mode, edge, anchor_x, keep_awake) = self
                         .config
                         .lock()
-                        .map(|c| c.capsule_mode)
-                        .unwrap_or(config::CapsuleMode::AlwaysVisible);
+                        .map(|c| {
+                            (
+                                c.capsule_mode,
+                                c.capsule_edge,
+                                c.capsule_anchor_x,
+                                c.keep_awake,
+                            )
+                        })
+                        .unwrap_or((
+                            config::CapsuleMode::AlwaysVisible,
+                            config::CapsuleEdge::Top,
+                            0.5,
+                            false,
+                        ));
+                    if keep_awake && !self.ui_preview {
+                        let _ = crate::brightness::set_keep_awake(true);
+                    }
+                    capsule.sync_anchor(edge, anchor_x);
                     capsule.sync_mode(mode);
                     if self.ui_preview
                         && let Ok(val) = std::env::var("FESILENT_UI_PREVIEW_CAPSULE")
@@ -1849,6 +1952,40 @@ impl App {
                 }
             }
         }
+    }
+
+    /// 合并本机 + 已连接对端 mDNS 同步过来的无线外设电量（同名优先保留本机/有电量的条目）。
+    pub(super) fn merged_peripherals(
+        &self,
+        active_id: Option<&str>,
+    ) -> Vec<status_capsule::CapsulePeripheral> {
+        let mut out: Vec<status_capsule::CapsulePeripheral> = Vec::new();
+        if let Some(service) = &self.brightness {
+            for p in service.snapshot().peripherals {
+                out.push(status_capsule::CapsulePeripheral {
+                    name: p.name,
+                    percent: p.percent,
+                    estimated: p.estimated,
+                    wired: p.wired,
+                    from_peer: false,
+                });
+            }
+        }
+        for p in self.handle.status.peer_peripherals(active_id) {
+            if !out
+                .iter()
+                .any(|existing| existing.name.eq_ignore_ascii_case(&p.name))
+            {
+                out.push(status_capsule::CapsulePeripheral {
+                    name: p.name,
+                    percent: p.percent,
+                    estimated: p.estimated,
+                    wired: p.wired,
+                    from_peer: true,
+                });
+            }
+        }
+        out
     }
 
     fn capsule_snapshot(&self) -> status_capsule::CapsuleSnapshot {
@@ -1880,9 +2017,17 @@ impl App {
         });
         let dark = effective_dark_mode(cfg.theme_mode);
         let shelf_items = crate::shelf::snapshot(self.ui_preview);
+        let panel_state = self
+            .brightness
+            .as_ref()
+            .map(|s| s.snapshot())
+            .unwrap_or_default();
+        let peripherals = self.merged_peripherals(active_id.as_deref());
         status_capsule::CapsuleSnapshot {
             dark,
             mode: cfg.capsule_mode,
+            edge: cfg.capsule_edge,
+            anchor_x: cfg.capsule_anchor_x,
             click_action: cfg.clip_click_action,
             shortcut_label: cfg.capsule_shortcut.label(),
             running: self.handle.is_running(),
@@ -1896,6 +2041,12 @@ impl App {
             active_device_battery,
             devices,
             shelf_items,
+            displays: panel_state.displays,
+            displays_loading: panel_state.loading,
+            peripherals,
+            peripherals_loading: panel_state.batteries_loading,
+            keep_awake: cfg.keep_awake,
+            physical_align: cfg.physical_align,
         }
     }
 
@@ -2049,6 +2200,12 @@ impl App {
                 self.activate_window();
                 self.redraw();
             }
+            CapsuleAction::OpenAlignCard => {
+                self.section = views::Section::Connection;
+                self.align_card_open = true;
+                self.activate_window();
+                self.redraw();
+            }
             CapsuleAction::PasteClip { id, plain_text } => {
                 self.trigger_clip_action(id, true, plain_text, true);
             }
@@ -2066,6 +2223,100 @@ impl App {
             }
             CapsuleAction::SendAllShelf => {
                 self.send_shelf_paths(crate::shelf::all_sendable_paths());
+            }
+            CapsuleAction::MoveAnchor { edge, anchor_x } => {
+                let mut cfg = self
+                    .config
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                cfg.capsule_edge = edge;
+                cfg.capsule_anchor_x = anchor_x.clamp(0.05, 0.95);
+                self.store_config(&cfg);
+            }
+            CapsuleAction::SetMode(mode) => {
+                let mut cfg = self
+                    .config
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                cfg.capsule_mode = mode;
+                self.store_config(&cfg);
+                if let Some(capsule) = self.status_capsule.as_mut() {
+                    capsule.sync_mode(mode);
+                }
+            }
+            CapsuleAction::RefreshDisplays => {
+                self.ensure_brightness_service();
+                if let Some(service) = &self.brightness {
+                    service.refresh();
+                }
+            }
+            CapsuleAction::DisplayBrightnessDrag { id, percent } => {
+                self.ensure_brightness_service();
+                if let Some(service) = &self.brightness {
+                    service.drag(&id, percent);
+                }
+            }
+            CapsuleAction::DisplayBrightnessRelease { id, percent } => {
+                self.ensure_brightness_service();
+                if let Some(service) = &self.brightness {
+                    service.release(&id, percent);
+                }
+            }
+            CapsuleAction::AllDisplaysBrightness { percent, release } => {
+                self.ensure_brightness_service();
+                if let Some(service) = &self.brightness {
+                    let ids: Vec<String> = service
+                        .snapshot()
+                        .displays
+                        .into_iter()
+                        .filter(|d| d.unsupported.is_none())
+                        .map(|d| d.id)
+                        .collect();
+                    for id in ids {
+                        if release {
+                            service.release(&id, percent);
+                        } else {
+                            service.drag(&id, percent);
+                        }
+                    }
+                }
+            }
+            CapsuleAction::DisplayContrast { id, percent } => {
+                self.ensure_brightness_service();
+                if let Some(service) = &self.brightness {
+                    service.set_contrast(&id, percent);
+                }
+            }
+            CapsuleAction::DisplayVolume { id, percent } => {
+                self.ensure_brightness_service();
+                if let Some(service) = &self.brightness {
+                    service.set_volume(&id, percent);
+                }
+            }
+            CapsuleAction::DisplayInputSource { id, code } => {
+                self.ensure_brightness_service();
+                if let Some(service) = &self.brightness {
+                    service.set_input_source(&id, code);
+                }
+            }
+            CapsuleAction::ToggleKeepAwake => {
+                let mut cfg = self
+                    .config
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                cfg.keep_awake = !cfg.keep_awake;
+                if !self.ui_preview {
+                    let _ = crate::brightness::set_keep_awake(cfg.keep_awake);
+                }
+                self.store_config(&cfg);
+            }
+            CapsuleAction::SleepDisplay => {
+                if !self.ui_preview {
+                    crate::brightness::sleep_display();
+                }
             }
         }
     }
@@ -2166,12 +2417,17 @@ impl App {
     }
 
     fn sync_capsule_mode_from_config(&mut self) {
-        let mode = self
+        let (mode, edge, anchor_x) = self
             .config
             .lock()
-            .map(|c| c.capsule_mode)
-            .unwrap_or(config::CapsuleMode::AlwaysVisible);
+            .map(|c| (c.capsule_mode, c.capsule_edge, c.capsule_anchor_x))
+            .unwrap_or((
+                config::CapsuleMode::AlwaysVisible,
+                config::CapsuleEdge::Top,
+                0.5,
+            ));
         if let Some(capsule) = self.status_capsule.as_mut() {
+            capsule.sync_anchor(edge, anchor_x);
             capsule.sync_mode(mode);
         }
     }
@@ -2203,31 +2459,7 @@ impl App {
             // 创建会切换当前 GL 上下文：让主窗口下次绘制前切回。
             self.current_overlay = Some(OverlayKind::Panel);
         }
-        if self.brightness.is_none() {
-            let proxy = std::sync::Mutex::new(self.proxy.clone());
-            let preview = self.ui_preview;
-            self.brightness = Some(crate::brightness::BrightnessService::spawn(
-                move || {
-                    if preview {
-                        Some(crate::brightness::preview_backend())
-                    } else {
-                        platform_brightness()
-                    }
-                },
-                move || {
-                    if preview {
-                        Some(crate::brightness::preview_batteries())
-                    } else {
-                        platform_batteries()
-                    }
-                },
-                move || {
-                    if let Ok(proxy) = proxy.lock() {
-                        let _ = proxy.send_event(UserEvent::PanelRepaint);
-                    }
-                },
-            ));
-        }
+        self.ensure_brightness_service();
         if let (Some(panel), Some(service)) = (self.panel.as_mut(), &self.brightness) {
             service.refresh();
             panel.show_near(event_loop, icon);
@@ -2632,6 +2864,15 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::PanelRepaint => {
                 if let Some(panel) = &self.panel {
                     panel.request_redraw();
+                }
+                if let Some(capsule) = self.status_capsule.as_mut() {
+                    capsule.request_frame();
+                }
+                if self.window_visible
+                    && !self.window_occluded
+                    && let Some(w) = &self.gl_window
+                {
+                    w.window().request_redraw();
                 }
             }
             UserEvent::Repaint(delay) => {

@@ -287,6 +287,68 @@ pub fn battery_status() -> Option<(u8, bool)> {
     }
 }
 
+/// 保持屏幕常亮防休眠开关（IOKit `IOPMAssertionCreateWithName` / `IOPMAssertionRelease`）。
+pub fn set_keep_awake(enabled: bool) -> bool {
+    use core_foundation::base::TCFType;
+    use core_foundation::string::CFString;
+    use std::sync::atomic::AtomicU32;
+
+    static ASSERTION_ID: AtomicU32 = AtomicU32::new(0);
+
+    #[link(name = "IOKit", kind = "framework")]
+    unsafe extern "C" {
+        fn IOPMAssertionCreateWithName(
+            assertion_type: *const c_void,
+            assertion_level: u32,
+            assertion_name: *const c_void,
+            assertion_id: *mut u32,
+        ) -> i32;
+        fn IOPMAssertionRelease(assertion_id: u32) -> i32;
+    }
+
+    const ASSERTION_LEVEL_ON: u32 = 255;
+    let current = ASSERTION_ID.load(Ordering::Acquire);
+    if enabled {
+        if current != 0 {
+            return true;
+        }
+        let kind = CFString::new("NoDisplaySleepAssertion");
+        let reason = CFString::new("Fesilent Mouse Keep Display Awake");
+        let mut id: u32 = 0;
+        // SAFETY: IOKit 电源断言标准 C API，CFString 在调用期间有效。
+        let ok = unsafe {
+            IOPMAssertionCreateWithName(
+                kind.as_CFTypeRef(),
+                ASSERTION_LEVEL_ON,
+                reason.as_CFTypeRef(),
+                &mut id,
+            ) == 0
+        };
+        if ok && id != 0 {
+            ASSERTION_ID.store(id, Ordering::Release);
+            true
+        } else {
+            false
+        }
+    } else {
+        if current != 0 {
+            // SAFETY: 释放本模块先前创建的有效断言 ID。
+            unsafe {
+                let _ = IOPMAssertionRelease(current);
+            }
+            ASSERTION_ID.store(0, Ordering::Release);
+        }
+        false
+    }
+}
+
+/// 立即令 macOS 显示器进入息屏睡眠态（不影响后台进程与网络连接）。
+pub fn sleep_display() {
+    let _ = std::process::Command::new("/usr/bin/pmset")
+        .arg("displaysleepnow")
+        .spawn();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

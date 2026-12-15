@@ -2486,6 +2486,7 @@ mod tests {
             os: None,
             busy,
             battery: None,
+            peripherals: Vec::new(),
         }
     }
 

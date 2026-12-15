@@ -25,6 +25,7 @@ async fn 两实例互相发现() {
         port: 53728,
         busy: false,
         battery: None,
+        peripherals: Vec::new(),
     })
     .unwrap();
 

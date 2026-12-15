@@ -75,6 +75,10 @@ pub fn preview_backend() -> Box<dyn ms_platform::brightness::Brightness> {
                     percent: Some(65),
                     estimated: false,
                     unsupported: None,
+                    is_external: true,
+                    contrast: Some(72),
+                    volume: Some(45),
+                    input_source: Some(0x1B),
                 },
                 ms_platform::brightness::DisplayBrightness {
                     id: "b".into(),
@@ -82,6 +86,10 @@ pub fn preview_backend() -> Box<dyn ms_platform::brightness::Brightness> {
                     percent: Some(80),
                     estimated: false,
                     unsupported: None,
+                    is_external: false,
+                    contrast: None,
+                    volume: None,
+                    input_source: None,
                 },
                 ms_platform::brightness::DisplayBrightness {
                     id: "c".into(),
@@ -89,10 +97,23 @@ pub fn preview_backend() -> Box<dyn ms_platform::brightness::Brightness> {
                     percent: None,
                     estimated: false,
                     unsupported: Some("显示器没有响应 DDC/CI（可能未在显示器菜单里开启）".into()),
+                    is_external: true,
+                    contrast: None,
+                    volume: None,
+                    input_source: None,
                 },
             ]
         }
         fn set(&mut self, _: &str, _: u8) -> ms_platform::Result<()> {
+            Ok(())
+        }
+        fn set_contrast(&mut self, _: &str, _: u8) -> ms_platform::Result<()> {
+            Ok(())
+        }
+        fn set_volume(&mut self, _: &str, _: u8) -> ms_platform::Result<()> {
+            Ok(())
+        }
+        fn set_input_source(&mut self, _: &str, _: u16) -> ms_platform::Result<()> {
             Ok(())
         }
     }
@@ -144,6 +165,9 @@ enum Command {
     Refresh,
     Drag { id: String, percent: u8 },
     Release { id: String, percent: u8 },
+    SetContrast { id: String, percent: u8 },
+    SetVolume { id: String, percent: u8 },
+    SetInputSource { id: String, code: u16 },
 }
 
 /// 后台亮度服务：独占平台亮度接口，界面只发命令、读快照，不等硬件。
@@ -212,8 +236,78 @@ impl BrightnessService {
         });
     }
 
+    /// 设置外接显示器对比度（0..=100，VCP 0x12）。
+    pub fn set_contrast(&self, id: &str, percent: u8) {
+        let pct = percent.min(100);
+        if let Ok(mut s) = self.state.lock()
+            && let Some(d) = s.displays.iter_mut().find(|d| d.id == id)
+        {
+            d.contrast = Some(pct);
+        }
+        let _ = self.tx.send(Command::SetContrast {
+            id: id.to_string(),
+            percent: pct,
+        });
+    }
+
+    /// 设置外接显示器音量（0..=100，VCP 0x62）。
+    pub fn set_volume(&self, id: &str, percent: u8) {
+        let pct = percent.min(100);
+        if let Ok(mut s) = self.state.lock()
+            && let Some(d) = s.displays.iter_mut().find(|d| d.id == id)
+        {
+            d.volume = Some(pct);
+        }
+        let _ = self.tx.send(Command::SetVolume {
+            id: id.to_string(),
+            percent: pct,
+        });
+    }
+
+    /// 切换外接显示器输入信号源（VCP 0x60）。
+    pub fn set_input_source(&self, id: &str, code: u16) {
+        if let Ok(mut s) = self.state.lock()
+            && let Some(d) = s.displays.iter_mut().find(|d| d.id == id)
+        {
+            d.input_source = Some(code);
+        }
+        let _ = self.tx.send(Command::SetInputSource {
+            id: id.to_string(),
+            code,
+        });
+    }
+
     pub fn snapshot(&self) -> PanelState {
         self.state.lock().map(|s| s.clone()).unwrap_or_default()
+    }
+}
+
+/// 切换本机「保持亮屏防休眠」状态；返回当前实际生效状态。
+pub fn set_keep_awake(enabled: bool) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        ms_platform_macos::power_monitor::set_keep_awake(enabled)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        ms_platform_windows::system_info::set_keep_awake(enabled)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = enabled;
+        false
+    }
+}
+
+/// 立即令本机显示器进入息屏省电态（不影响后台互控连接）。
+pub fn sleep_display() {
+    #[cfg(target_os = "macos")]
+    {
+        ms_platform_macos::power_monitor::sleep_display();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        ms_platform_windows::system_info::sleep_display();
     }
 }
 
@@ -238,6 +332,7 @@ fn battery_worker(
             "电量：已刷新"
         );
         if let Ok(mut s) = state.lock() {
+            crate::battery::update_local_peripherals(&peripherals);
             s.peripherals = peripherals;
             s.batteries_loading = false;
             s.batteries_read = true;
@@ -303,6 +398,48 @@ fn worker(
                         }
                         Err(error) => {
                             tracing::warn!(target: "mouseshare::ui", %id, %error, "亮度：设置失败");
+                        }
+                    }
+                }
+                changed();
+                continue;
+            }
+            Some(Command::SetContrast { id, percent }) => {
+                if let Some(d) = device.as_mut() {
+                    match d.set_contrast(&id, percent) {
+                        Ok(()) => {
+                            tracing::info!(target: "mouseshare::ui", %id, percent, "对比度：已设置");
+                        }
+                        Err(error) => {
+                            tracing::warn!(target: "mouseshare::ui", %id, %error, "对比度：设置失败");
+                        }
+                    }
+                }
+                changed();
+                continue;
+            }
+            Some(Command::SetVolume { id, percent }) => {
+                if let Some(d) = device.as_mut() {
+                    match d.set_volume(&id, percent) {
+                        Ok(()) => {
+                            tracing::info!(target: "mouseshare::ui", %id, percent, "显示器音量：已设置");
+                        }
+                        Err(error) => {
+                            tracing::warn!(target: "mouseshare::ui", %id, %error, "显示器音量：设置失败");
+                        }
+                    }
+                }
+                changed();
+                continue;
+            }
+            Some(Command::SetInputSource { id, code }) => {
+                if let Some(d) = device.as_mut() {
+                    match d.set_input_source(&id, code) {
+                        Ok(()) => {
+                            tracing::info!(target: "mouseshare::ui", %id, code, "显示器信号源：已切换");
+                        }
+                        Err(error) => {
+                            tracing::warn!(target: "mouseshare::ui", %id, %error, "显示器信号源：切换失败");
                         }
                     }
                 }
@@ -381,6 +518,10 @@ mod tests {
                 percent: Some(70),
                 estimated: false,
                 unsupported: None,
+                is_external: true,
+                contrast: Some(50),
+                volume: Some(40),
+                input_source: Some(0x11),
             }]
         }
         fn set(&mut self, id: &str, percent: u8) -> ms_platform::Result<()> {

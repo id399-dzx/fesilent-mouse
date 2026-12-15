@@ -27,18 +27,29 @@ use winit::raw_window_handle::HasWindowHandle as _;
 use winit::window::{Window, WindowId};
 
 use crate::cliphist::{self, Entry, Kind, SemanticKind};
-use crate::config::{CapsuleMode, ClipClickAction};
+use crate::config::{CapsuleEdge, CapsuleMode, ClipClickAction};
 use crate::status::ConnectionPhase;
 use crate::transfers::{self, Dir, Phase};
 
-use super::crossing_overlay::{GlWindow, create_capsule_gl_window, hide_native, log_gl_renderer};
+use super::crossing_overlay::{
+    GlWindow, create_capsule_gl_window, hide_native, log_gl_renderer, platform_cursor,
+};
 use super::install_cjk_font;
 
 /// Windows 上 `set_outer_position` / `request_inner_size` 使用物理像素；macOS 使用逻辑点。
 const PHYSICAL_COORDS: bool = cfg!(target_os = "windows");
 
-/// 窗口顶部安全边距（逻辑点）：macOS 贴合菜单栏下方，Windows 轻悬屏幕顶边。
+/// 窗口顶部/底部安全边距（逻辑点）：macOS 避开菜单栏/程序坞，Windows 避开任务栏。
 const TOP_MARGIN: f64 = if cfg!(target_os = "macos") { 28.0 } else { 8.0 };
+const BOTTOM_MARGIN: f64 = if cfg!(target_os = "macos") {
+    14.0
+} else {
+    52.0
+};
+/// 触碰边界唤出轮询间隔（轻量，仅检查光标位置，零 GL 开销）。
+const EDGE_PEEK_POLL: Duration = Duration::from_millis(120);
+/// 触碰边界刚浮现后的宽限停留时间，给用户移入胶囊的余裕。
+const EDGE_PEEK_GRACE: Duration = Duration::from_millis(1_400);
 
 /// macOS 底层铺设系统原生实时磨砂模糊与系统柔影，外窗口紧贴玻璃边缘零留白；
 /// Windows 保留 10pt 透明投影区并用 GPU 高斯模糊柔影绘制。
@@ -56,9 +67,9 @@ const TOAST_WIN: (f64, f64) = if NATIVE_BLUR {
     (384.0, 64.0)
 };
 const EXPANDED_WIN: (f64, f64) = if NATIVE_BLUR {
-    (656.0, 344.0)
+    (680.0, 368.0)
 } else {
-    (676.0, 364.0)
+    (700.0, 388.0)
 };
 
 /// 悬停防误触停留时间。
@@ -220,10 +231,22 @@ pub(super) struct CapsuleDevice {
     pub battery: Option<(u8, bool)>,
 }
 
+/// 胶囊中合并展示的一台外设电量（本机 + 跨机对端同步）。
+#[derive(Clone, Debug)]
+pub(super) struct CapsulePeripheral {
+    pub name: String,
+    pub percent: Option<u8>,
+    pub estimated: bool,
+    pub wired: bool,
+    pub from_peer: bool,
+}
+
 /// 供胶囊绘制的只读运行时快照。
 pub(super) struct CapsuleSnapshot {
     pub dark: bool,
     pub mode: CapsuleMode,
+    pub edge: CapsuleEdge,
+    pub anchor_x: f32,
     pub click_action: ClipClickAction,
     pub shortcut_label: String,
     pub running: bool,
@@ -237,22 +260,46 @@ pub(super) struct CapsuleSnapshot {
     pub active_device_battery: Option<(u8, bool)>,
     pub devices: Vec<CapsuleDevice>,
     pub shelf_items: Vec<crate::shelf::ShelfItem>,
+    pub displays: Vec<ms_platform::brightness::DisplayBrightness>,
+    pub displays_loading: bool,
+    pub peripherals: Vec<CapsulePeripheral>,
+    pub peripherals_loading: bool,
+    pub keep_awake: bool,
+    pub physical_align: bool,
 }
 
 /// 胶囊面板回传给 App 执行的动作。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(super) enum CapsuleAction {
     None,
     ToggleLock,
     ToggleRunning,
     SelectDevice(String),
     OpenWorkspace,
+    OpenAlignCard,
     PasteClip { id: u64, plain_text: bool },
     CopyClip { id: u64, plain_text: bool },
     DecideTransfer(u64, bool),
     CancelTransfer(u64),
     SendShelfFile(u64),
     SendAllShelf,
+    MoveAnchor { edge: CapsuleEdge, anchor_x: f32 },
+    SetMode(CapsuleMode),
+    RefreshDisplays,
+    DisplayBrightnessDrag { id: String, percent: u8 },
+    DisplayBrightnessRelease { id: String, percent: u8 },
+    AllDisplaysBrightness { percent: u8, release: bool },
+    DisplayContrast { id: String, percent: u8 },
+    DisplayVolume { id: String, percent: u8 },
+    DisplayInputSource { id: String, code: u16 },
+    ToggleKeepAwake,
+    SleepDisplay,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeckTab {
+    Clipboard,
+    Screen,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -353,6 +400,13 @@ pub(super) struct StatusCapsule {
     visible: bool,
     focused: bool,
     placed_size: Option<(f64, f64)>,
+    placed_pos: Option<(f64, f64)>,
+    edge: CapsuleEdge,
+    anchor_x: f32,
+    drag_origin: Option<(f64, f64, f64, f64)>,
+    edge_peek_grace: Option<Instant>,
+    deck_tab: DeckTab,
+    expanded_display_id: Option<String>,
     expand_spring: Spring,
     appear_spring: Spring,
     last_frame: Instant,
@@ -408,6 +462,13 @@ impl StatusCapsule {
             visible: false,
             focused: false,
             placed_size: None,
+            placed_pos: None,
+            edge: CapsuleEdge::Top,
+            anchor_x: 0.5,
+            drag_origin: None,
+            edge_peek_grace: None,
+            deck_tab: DeckTab::Clipboard,
+            expanded_display_id: None,
             expand_spring: Spring::new(0.0),
             appear_spring: Spring::new(0.0),
             last_frame: now,
@@ -438,11 +499,18 @@ impl StatusCapsule {
         self.window.id()
     }
 
-    /// 预览模式专用初始化（`FESILENT_UI_PREVIEW_CAPSULE=expanded|toast|compact`）。
+    /// 预览模式专用初始化（`FESILENT_UI_PREVIEW_CAPSULE=expanded|screen|toast|compact`）。
     pub(super) fn apply_preview_override(&mut self, value: &str) {
         match value {
             "expanded" => {
                 self.preview_locked = true;
+                self.deck_tab = DeckTab::Clipboard;
+                self.enter_expanded(false);
+            }
+            "screen" => {
+                self.preview_locked = true;
+                self.deck_tab = DeckTab::Screen;
+                self.expanded_display_id = Some("a".into());
                 self.enter_expanded(false);
             }
             "toast" => {
@@ -465,6 +533,23 @@ impl StatusCapsule {
         }
     }
 
+    pub(super) fn sync_anchor(&mut self, edge: CapsuleEdge, anchor_x: f32) {
+        let clamped = anchor_x.clamp(0.05, 0.95);
+        let changed = self.edge != edge || (self.anchor_x - clamped).abs() > 0.002;
+        self.edge = edge;
+        self.anchor_x = clamped;
+        if changed && self.visible && self.drag_origin.is_none() {
+            let size = match self.stage {
+                Stage::Hidden => return,
+                Stage::Compact => COMPACT_WIN,
+                Stage::Toast => TOAST_WIN,
+                Stage::Expanded => EXPANDED_WIN,
+            };
+            self.place_anchored(size);
+            self.request_frame();
+        }
+    }
+
     pub(super) fn sync_mode(&mut self, mode: CapsuleMode) {
         if self.preview_locked {
             return;
@@ -475,12 +560,13 @@ impl StatusCapsule {
                 self.collapse_to_hidden(false);
             }
             CapsuleMode::AlwaysVisible => {
+                self.edge_peek_grace = None;
                 if self.stage == Stage::Hidden {
                     self.enter_stage(Stage::Compact, false);
                 }
             }
-            CapsuleMode::EventOnly => {
-                if self.stage == Stage::Compact {
+            CapsuleMode::EdgePeek | CapsuleMode::EventOnly => {
+                if self.stage == Stage::Compact && !self.pointer_inside {
                     self.collapse_to_hidden(false);
                 }
             }
@@ -535,7 +621,9 @@ impl StatusCapsule {
         self.focused = false;
         match mode {
             CapsuleMode::AlwaysVisible => self.enter_stage(Stage::Compact, false),
-            CapsuleMode::EventOnly | CapsuleMode::Off => self.collapse_to_hidden(false),
+            CapsuleMode::EdgePeek | CapsuleMode::EventOnly | CapsuleMode::Off => {
+                self.collapse_to_hidden(false);
+            }
         }
         if restore_focus || was_focused {
             restore_previous_foreground_native(&self.window);
@@ -549,6 +637,8 @@ impl StatusCapsule {
         self.pointer_inside = false;
         self.hover_enter_at = None;
         self.hover_leave_at = None;
+        self.edge_peek_grace = None;
+        self.drag_origin = None;
         self.next_wake = None;
         hide_native(&self.window);
         if restore_focus {
@@ -568,7 +658,7 @@ impl StatusCapsule {
         if was_hidden {
             self.appear_spring = Spring::new(0.0);
         }
-        self.place_top_center(target_size);
+        self.place_anchored(target_size);
         set_capsule_corner_radius_native(&self.window, corner_radius);
         self.visible = true;
         if focus {
@@ -580,7 +670,7 @@ impl StatusCapsule {
         self.request_frame();
     }
 
-    fn place_top_center(&mut self, size: (f64, f64)) {
+    fn place_anchored(&mut self, size: (f64, f64)) {
         let monitor = self
             .window
             .primary_monitor()
@@ -592,12 +682,15 @@ impl StatusCapsule {
         let scale = monitor.scale_factor();
         let mpos = monitor.position();
         let msize = monitor.size();
-        let (x, y, w, h) = place_capsule_top(
+        let (x, y, w, h) = place_capsule_anchored(
             (f64::from(mpos.x), f64::from(mpos.y)),
             (f64::from(msize.width), f64::from(msize.height)),
             scale,
             size,
+            self.edge,
+            self.anchor_x,
             TOP_MARGIN,
+            BOTTOM_MARGIN,
             PHYSICAL_COORDS,
         );
         let resize = self.placed_size != Some((w, h));
@@ -619,6 +712,163 @@ impl StatusCapsule {
             }
         }
         self.placed_size = Some((w, h));
+        self.placed_pos = Some((x, y));
+    }
+
+    fn begin_drag(&mut self) {
+        if let (Some((cx, cy)), Some((wx, wy))) = (platform_cursor(), self.placed_pos) {
+            self.drag_origin = Some((cx, cy, wx, wy));
+            self.hover_enter_at = None;
+            self.hover_leave_at = None;
+        }
+    }
+
+    fn update_drag(&mut self) {
+        let Some((sx, sy, wx, wy)) = self.drag_origin else {
+            return;
+        };
+        let Some((cx, cy)) = platform_cursor() else {
+            return;
+        };
+        let Some((w, h)) = self.placed_size else {
+            return;
+        };
+        let monitor = self
+            .window
+            .primary_monitor()
+            .or_else(|| self.window.current_monitor())
+            .or_else(|| self.window.available_monitors().next());
+        let (nx, ny) = if let Some(monitor) = monitor {
+            let scale = monitor.scale_factor().max(0.5);
+            let mpos = monitor.position();
+            let msize = monitor.size();
+            let (mx, my, mw, mh) = if PHYSICAL_COORDS {
+                (
+                    f64::from(mpos.x),
+                    f64::from(mpos.y),
+                    f64::from(msize.width),
+                    f64::from(msize.height),
+                )
+            } else {
+                (
+                    f64::from(mpos.x) / scale,
+                    f64::from(mpos.y) / scale,
+                    f64::from(msize.width) / scale,
+                    f64::from(msize.height) / scale,
+                )
+            };
+            let min_x = mx + 6.0;
+            let max_x = (mx + mw - w - 6.0).max(min_x);
+            let min_y = my + 6.0;
+            let max_y = (my + mh - h - 6.0).max(min_y);
+            (
+                (wx + (cx - sx)).clamp(min_x, max_x),
+                (wy + (cy - sy)).clamp(min_y, max_y),
+            )
+        } else {
+            (wx + (cx - sx), wy + (cy - sy))
+        };
+        if PHYSICAL_COORDS {
+            self.window
+                .set_outer_position(winit::dpi::PhysicalPosition::new(nx, ny));
+        } else {
+            self.window
+                .set_outer_position(winit::dpi::LogicalPosition::new(nx, ny));
+        }
+        self.placed_pos = Some((nx, ny));
+    }
+
+    fn finish_drag(&mut self) -> Option<(CapsuleEdge, f32)> {
+        self.drag_origin.take()?;
+        let (wx, wy) = self.placed_pos?;
+        let (w, h) = self.placed_size?;
+        let monitor = self
+            .window
+            .primary_monitor()
+            .or_else(|| self.window.current_monitor())
+            .or_else(|| self.window.available_monitors().next())?;
+        let scale = monitor.scale_factor().max(0.5);
+        let mpos = monitor.position();
+        let msize = monitor.size();
+        let (mx, my, mw, mh) = if PHYSICAL_COORDS {
+            (
+                f64::from(mpos.x),
+                f64::from(mpos.y),
+                f64::from(msize.width),
+                f64::from(msize.height),
+            )
+        } else {
+            (
+                f64::from(mpos.x) / scale,
+                f64::from(mpos.y) / scale,
+                f64::from(msize.width) / scale,
+                f64::from(msize.height) / scale,
+            )
+        };
+        let edge = if (wy + h * 0.5) > (my + mh * 0.5) {
+            CapsuleEdge::Bottom
+        } else {
+            CapsuleEdge::Top
+        };
+        let span = (mw - w).max(1.0);
+        let anchor_x = (((wx - mx) / span) as f32).clamp(0.05, 0.95);
+        self.edge = edge;
+        self.anchor_x = anchor_x;
+        let logical = match self.stage {
+            Stage::Compact => COMPACT_WIN,
+            Stage::Toast => TOAST_WIN,
+            Stage::Expanded => EXPANDED_WIN,
+            Stage::Hidden => return Some((edge, anchor_x)),
+        };
+        self.place_anchored(logical);
+        Some((edge, anchor_x))
+    }
+
+    fn cursor_touches_edge_peek(&self) -> bool {
+        let Some((cx, cy)) = platform_cursor() else {
+            return false;
+        };
+        let monitor = self
+            .window
+            .primary_monitor()
+            .or_else(|| self.window.current_monitor())
+            .or_else(|| self.window.available_monitors().next());
+        let Some(monitor) = monitor else {
+            return false;
+        };
+        let scale = monitor.scale_factor().max(0.5);
+        let mpos = monitor.position();
+        let msize = monitor.size();
+        let (mx, my, mw, mh) = if PHYSICAL_COORDS {
+            (
+                f64::from(mpos.x),
+                f64::from(mpos.y),
+                f64::from(msize.width),
+                f64::from(msize.height),
+            )
+        } else {
+            (
+                f64::from(mpos.x) / scale,
+                f64::from(mpos.y) / scale,
+                f64::from(msize.width) / scale,
+                f64::from(msize.height) / scale,
+            )
+        };
+        let edge_tol = if PHYSICAL_COORDS { 5.0 * scale } else { 4.0 };
+        let on_edge = match self.edge {
+            CapsuleEdge::Top => cy >= my - 1.0 && cy <= my + edge_tol,
+            CapsuleEdge::Bottom => cy <= my + mh + 1.0 && cy >= my + mh - edge_tol,
+        };
+        if !on_edge {
+            return false;
+        }
+        let target_cx = mx + mw * f64::from(self.anchor_x.clamp(0.05, 0.95));
+        let half_band = if PHYSICAL_COORDS {
+            210.0 * scale
+        } else {
+            210.0
+        };
+        (cx - target_cx).abs() <= half_band
     }
 
     pub(super) fn resized(&self, size: winit::dpi::PhysicalSize<u32>, make_current: bool) {
@@ -642,7 +892,11 @@ impl StatusCapsule {
             WindowEvent::CursorEntered { .. } => {
                 self.pointer_inside = true;
                 self.hover_leave_at = None;
-                if hover_expand && matches!(self.stage, Stage::Compact | Stage::Toast) {
+                self.edge_peek_grace = None;
+                if hover_expand
+                    && self.drag_origin.is_none()
+                    && matches!(self.stage, Stage::Compact | Stage::Toast)
+                {
                     let due = Instant::now() + HOVER_OPEN_DELAY;
                     self.hover_enter_at = Some(due);
                     self.schedule_wake(due);
@@ -651,12 +905,15 @@ impl StatusCapsule {
             WindowEvent::CursorLeft { .. } => {
                 self.pointer_inside = false;
                 self.hover_enter_at = None;
-                if self.stage == Stage::Expanded
-                    && !self.preview_locked
+                if self.drag_origin.is_some() {
+                    return;
+                }
+                let should_auto_close = (self.stage == Stage::Expanded
                     && !self.adding_phrase
                     && self.editing_note.is_none()
-                    && self.search_query.is_empty()
-                {
+                    && self.search_query.is_empty())
+                    || (self.stage == Stage::Compact && mode == CapsuleMode::EdgePeek);
+                if should_auto_close && !self.preview_locked {
                     let due = Instant::now() + HOVER_CLOSE_DELAY;
                     self.hover_leave_at = Some(due);
                     self.schedule_wake(due);
@@ -710,11 +967,29 @@ impl StatusCapsule {
     }
 
     pub(super) fn tick(&mut self, now: Instant, mode: CapsuleMode, hover_expand: bool) {
+        if mode == CapsuleMode::EdgePeek && !self.preview_locked {
+            if self.stage == Stage::Hidden {
+                if self.cursor_touches_edge_peek() {
+                    self.edge_peek_grace = Some(now + EDGE_PEEK_GRACE);
+                    self.enter_stage(Stage::Compact, false);
+                } else {
+                    self.next_wake = Some(now + EDGE_PEEK_POLL);
+                }
+            } else if self.stage == Stage::Compact
+                && !self.pointer_inside
+                && self.drag_origin.is_none()
+                && self.edge_peek_grace.is_some_and(|due| now >= due)
+            {
+                self.edge_peek_grace = None;
+                self.collapse_to_hidden(false);
+            }
+        }
         if let Some(due) = self.hover_enter_at
             && now >= due
         {
             self.hover_enter_at = None;
             if self.pointer_inside
+                && self.drag_origin.is_none()
                 && hover_expand
                 && matches!(self.stage, Stage::Compact | Stage::Toast)
             {
@@ -725,14 +1000,16 @@ impl StatusCapsule {
             && now >= due
         {
             self.hover_leave_at = None;
-            if !self.pointer_inside
-                && self.stage == Stage::Expanded
-                && !self.preview_locked
-                && !self.adding_phrase
-                && self.editing_note.is_none()
-                && self.search_query.is_empty()
-            {
-                self.collapse(mode, false);
+            if !self.pointer_inside && self.drag_origin.is_none() && !self.preview_locked {
+                if self.stage == Stage::Expanded
+                    && !self.adding_phrase
+                    && self.editing_note.is_none()
+                    && self.search_query.is_empty()
+                {
+                    self.collapse(mode, false);
+                } else if self.stage == Stage::Compact && mode == CapsuleMode::EdgePeek {
+                    self.collapse_to_hidden(false);
+                }
             }
         }
         if let Some(toast) = &self.toast
@@ -743,7 +1020,9 @@ impl StatusCapsule {
             if self.stage == Stage::Toast {
                 match mode {
                     CapsuleMode::AlwaysVisible => self.enter_stage(Stage::Compact, false),
-                    CapsuleMode::EventOnly | CapsuleMode::Off => self.collapse_to_hidden(false),
+                    CapsuleMode::EdgePeek | CapsuleMode::EventOnly | CapsuleMode::Off => {
+                        self.collapse_to_hidden(false);
+                    }
                 }
             }
         }
@@ -758,9 +1037,13 @@ impl StatusCapsule {
         } else {
             self.next_wake
         };
-        for candidate in [self.hover_enter_at, self.hover_leave_at]
-            .into_iter()
-            .flatten()
+        for candidate in [
+            self.hover_enter_at,
+            self.hover_leave_at,
+            self.edge_peek_grace,
+        ]
+        .into_iter()
+        .flatten()
         {
             earliest = Some(earliest.map_or(candidate, |cur| cur.min(candidate)));
         }
@@ -788,6 +1071,7 @@ impl StatusCapsule {
         if make_current && self.gl_context.make_current(&self.gl_surface).is_err() {
             return CapsuleAction::None;
         }
+        self.sync_anchor(snap.edge, snap.anchor_x);
         CAPSULE_DARK.store(snap.dark, std::sync::atomic::Ordering::Relaxed);
         if self.applied_dark != Some(snap.dark) {
             self.applied_dark = Some(snap.dark);
@@ -818,6 +1102,9 @@ impl StatusCapsule {
         let mut request_expand = false;
         let mut request_collapse = false;
         let mut request_focus = false;
+        let mut drag_started = false;
+        let mut drag_active = false;
+        let mut drag_stopped = false;
 
         let clips = if stage == Stage::Expanded {
             cliphist::snapshot()
@@ -844,6 +1131,8 @@ impl StatusCapsule {
         let phrase_note = &mut self.phrase_note;
         let editing_note = &mut self.editing_note;
         let thumb_cache = &mut self.thumb_cache;
+        let deck_tab = &mut self.deck_tab;
+        let expanded_display_id = &mut self.expanded_display_id;
 
         egui_glow.run(window, |ctx| {
             if stage == Stage::Expanded {
@@ -856,15 +1145,21 @@ impl StatusCapsule {
                 .frame(egui::Frame::NONE.fill(Color32::TRANSPARENT))
                 .show(ctx, |ui| match stage {
                     Stage::Compact => {
-                        if draw_compact_pill(ui, screen, snap, active_transfer.as_ref(), appear) {
+                        let ev =
+                            draw_compact_pill(ui, screen, snap, active_transfer.as_ref(), appear);
+                        if ev.clicked {
                             request_expand = true;
                         }
+                        drag_started |= ev.drag_started;
+                        drag_active |= ev.dragged;
+                        drag_stopped |= ev.drag_stopped;
                     }
                     Stage::Toast => {
                         let clicked = if let Some(toast) = &toast_clone {
                             draw_toast_pill(ui, screen, toast, now, appear)
                         } else {
                             draw_compact_pill(ui, screen, snap, active_transfer.as_ref(), appear)
+                                .clicked
                         };
                         if clicked {
                             request_expand = true;
@@ -880,6 +1175,8 @@ impl StatusCapsule {
                             &recent_transfers,
                             appear,
                             file_drop_hover,
+                            deck_tab,
+                            expanded_display_id,
                             search_open,
                             search_query,
                             filter,
@@ -894,6 +1191,9 @@ impl StatusCapsule {
                         action = out.action;
                         request_collapse = out.collapse;
                         request_focus = out.focus_input;
+                        drag_started |= out.drag_started;
+                        drag_active |= out.dragged;
+                        drag_stopped |= out.drag_stopped;
                     }
                     Stage::Hidden => {}
                 });
@@ -914,11 +1214,24 @@ impl StatusCapsule {
         }
         let _ = self.gl_surface.swap_buffers(&self.gl_context);
 
+        if drag_started {
+            self.begin_drag();
+        }
+        if drag_active {
+            self.update_drag();
+        }
+        if drag_stopped
+            && let Some((edge, anchor_x)) = self.finish_drag()
+            && matches!(action, CapsuleAction::None)
+        {
+            action = CapsuleAction::MoveAnchor { edge, anchor_x };
+        }
+
         if request_focus && !self.focused {
             focus_capsule_native(&self.window);
             self.focused = true;
         }
-        if request_expand {
+        if request_expand && self.drag_origin.is_none() {
             self.enter_expanded(true);
         } else if request_collapse && !self.preview_locked {
             self.collapse(snap.mode, true);
@@ -926,6 +1239,7 @@ impl StatusCapsule {
 
         let needs_anim = moving_expand
             || moving_appear
+            || self.drag_origin.is_some()
             || self.stage == Stage::Toast
             || active_transfer.is_some();
         self.next_wake = if !self.visible {
@@ -1189,13 +1503,20 @@ fn paint_frosted_shell(
 
 // ───────────────────────── 收起态极简胶囊 ─────────────────────────
 
+struct CompactEvent {
+    clicked: bool,
+    drag_started: bool,
+    dragged: bool,
+    drag_stopped: bool,
+}
+
 fn draw_compact_pill(
     ui: &mut egui::Ui,
     screen: Rect,
     snap: &CapsuleSnapshot,
     transfer: Option<&ActiveTransferBrief>,
     alpha: f32,
-) -> bool {
+) -> CompactEvent {
     let pill = if NATIVE_BLUR {
         screen
     } else {
@@ -1268,9 +1589,23 @@ fn draw_compact_pill(
         );
     }
 
-    ui.interact(pill, ui.id().with("compact_capsule_hit"), Sense::click())
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .clicked()
+    let resp = ui
+        .interact(
+            pill,
+            ui.id().with("compact_capsule_hit"),
+            Sense::click_and_drag(),
+        )
+        .on_hover_text(format!(
+            "点击展开（{}）· 按住拖动可自由移动胶囊位置",
+            snap.shortcut_label
+        ))
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    CompactEvent {
+        clicked: resp.clicked(),
+        drag_started: resp.drag_started(),
+        dragged: resp.dragged(),
+        drag_stopped: resp.drag_stopped(),
+    }
 }
 
 // ───────────────────────── 微提示胶囊 ─────────────────────────
@@ -1362,6 +1697,9 @@ struct ExpandedOut {
     action: CapsuleAction,
     collapse: bool,
     focus_input: bool,
+    drag_started: bool,
+    dragged: bool,
+    drag_stopped: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1374,6 +1712,8 @@ fn draw_expanded_deck(
     recent_transfers: &[transfers::HistoryItem],
     alpha: f32,
     file_drop_hover: bool,
+    deck_tab: &mut DeckTab,
+    expanded_display_id: &mut Option<String>,
     search_open: &mut bool,
     search_query: &mut String,
     filter: &mut ClipFilter,
@@ -1389,6 +1729,9 @@ fn draw_expanded_deck(
         action: CapsuleAction::None,
         collapse: false,
         focus_input: false,
+        drag_started: false,
+        dragged: false,
+        drag_stopped: false,
     };
 
     let panel = if NATIVE_BLUR {
@@ -1464,8 +1807,16 @@ fn draw_expanded_deck(
     let inner = panel.shrink2(Vec2::new(22.0, 16.0));
     let (accent, status_label, rtt) = status_accent(snap);
 
-    // ── 1. 顶部极简导航栏（34pt）：左状态胶囊 | 中快捷键提示 | 右三枚矢量图标 ──
+    // ── 1. 顶部极简导航栏（34pt）：左状态胶囊 | 中「剪贴板 / 屏幕与外设」切换 | 右四枚矢量图标 ──
     let top_bar = Rect::from_min_size(inner.min, Vec2::new(inner.width(), 32.0));
+    // 顶栏背景支持按住拖拽移动胶囊
+    let drag_resp = ui
+        .interact(top_bar, ui.id().with("capsule_header_drag"), Sense::drag())
+        .on_hover_cursor(egui::CursorIcon::Grab);
+    out.drag_started |= drag_resp.drag_started();
+    out.dragged |= drag_resp.dragged();
+    out.drag_stopped |= drag_resp.drag_stopped();
+
     ui.scope_builder(egui::UiBuilder::new().max_rect(top_bar), |ui| {
         ui.horizontal_centered(|ui| {
             // 左侧状态徽章（晶莹液态玻璃小胶囊 + 彩色圆环 + 设备名）
@@ -1480,12 +1831,12 @@ fn draw_expanded_deck(
                         let (r_rect, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
                         paint_status_ring(ui.painter(), r_rect.center(), 5.5, 0.78, accent);
                         ui.label(
-                            RichText::new(truncate_chars(&status_label, 16))
-                                .font(medium_font(12.8))
+                            RichText::new(truncate_chars(&status_label, 12))
+                                .font(medium_font(12.5))
                                 .color(c_primary()),
                         );
                         if let Some(ms) = &rtt {
-                            ui.label(RichText::new(ms).monospace().size(11.5).color(c_muted()));
+                            ui.label(RichText::new(ms).monospace().size(11.0).color(c_muted()));
                         }
                         if let Some((pct, charging)) = snap.active_device_battery {
                             draw_capsule_battery(ui, pct, charging, 1.0);
@@ -1493,9 +1844,8 @@ fn draw_expanded_deck(
                     });
                 });
 
-            // 中间居中轻标提示（类似 BrimDeck 居中时钟的留白节奏）
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.spacing_mut().item_spacing.x = 5.0;
                 // 设置齿轮（打开主工作空间）
                 if icon_button(
                     ui,
@@ -1509,6 +1859,34 @@ fn draw_expanded_deck(
                 {
                     out.action = CapsuleAction::OpenWorkspace;
                     out.collapse = true;
+                }
+                // 快速隐藏 / 切换触碰边界唤出
+                let edge_peek_on = snap.mode == CapsuleMode::EdgePeek;
+                let hide_tip = if edge_peek_on {
+                    "当前为触碰边界唤出（点击恢复常驻）"
+                } else {
+                    "切换为自动隐藏（鼠标触碰边界时浮现）"
+                };
+                if icon_button(
+                    ui,
+                    "toggle_edge_peek",
+                    hide_tip,
+                    if edge_peek_on {
+                        c_blue()
+                    } else {
+                        c_secondary()
+                    },
+                    edge_peek_on,
+                    |p, c, col| draw_eye_icon(p, c, col, edge_peek_on),
+                )
+                .clicked()
+                {
+                    if edge_peek_on {
+                        out.action = CapsuleAction::SetMode(CapsuleMode::AlwaysVisible);
+                    } else {
+                        out.action = CapsuleAction::SetMode(CapsuleMode::EdgePeek);
+                        out.collapse = true;
+                    }
                 }
                 // 临时锁在本机
                 let lock_col = if snap.locked {
@@ -1537,47 +1915,118 @@ fn draw_expanded_deck(
                 {
                     out.action = CapsuleAction::ToggleLock;
                 }
-                // 搜索切换图标
-                let search_active = *search_open || !search_query.is_empty();
-                let search_col = if search_active {
-                    c_blue()
-                } else {
-                    c_secondary()
-                };
-                if icon_button(
-                    ui,
-                    "toggle_search",
-                    "搜索剪贴板（快捷键呼出自动开启）",
-                    search_col,
-                    search_active,
-                    draw_search_icon,
-                )
-                .clicked()
-                {
-                    *search_open = !*search_open;
-                    if *search_open {
-                        *focus_search_once = true;
-                        out.focus_input = true;
+                if *deck_tab == DeckTab::Clipboard {
+                    // 搜索切换图标
+                    let search_active = *search_open || !search_query.is_empty();
+                    let search_col = if search_active {
+                        c_blue()
                     } else {
-                        search_query.clear();
+                        c_secondary()
+                    };
+                    if icon_button(
+                        ui,
+                        "toggle_search",
+                        "搜索剪贴板（快捷键呼出自动开启）",
+                        search_col,
+                        search_active,
+                        draw_search_icon,
+                    )
+                    .clicked()
+                    {
+                        *search_open = !*search_open;
+                        if *search_open {
+                            *focus_search_once = true;
+                            out.focus_input = true;
+                        } else {
+                            search_query.clear();
+                        }
+                    }
+                } else {
+                    // 屏幕与外设页：一键刷新亮度与外设电量
+                    if icon_button(
+                        ui,
+                        "refresh_displays",
+                        "刷新显示器参数与外设电量",
+                        c_secondary(),
+                        false,
+                        draw_refresh_icon,
+                    )
+                    .clicked()
+                    {
+                        out.action = CapsuleAction::RefreshDisplays;
                     }
                 }
             });
         });
     });
 
-    // 中部快捷键微标（精确居中于顶栏）
-    let mid_hint = format!("{} · {}", snap.click_action.label(), snap.shortcut_label);
-    ui.painter().text(
-        top_bar.center(),
-        egui::Align2::CENTER_CENTER,
-        mid_hint,
-        FontId::proportional(11.5),
-        c_muted(),
+    // 中部居中：液态玻璃双页签切换（剪贴板 | 屏幕与外设）
+    let seg_rect = Rect::from_center_size(top_bar.center(), Vec2::new(166.0, 26.0));
+    ui.painter()
+        .rect_filled(seg_rect, 13.0, c_glass_chip(false));
+    ui.painter().rect_stroke(
+        seg_rect,
+        13.0,
+        Stroke::new(1.0_f32, c_hairline()),
+        egui::StrokeKind::Inside,
+    );
+    ui.scope_builder(
+        egui::UiBuilder::new().max_rect(seg_rect.shrink(2.0)),
+        |ui| {
+            ui.horizontal_centered(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                for (tab, title) in [
+                    (DeckTab::Clipboard, "剪贴板"),
+                    (DeckTab::Screen, "屏幕与外设"),
+                ] {
+                    let active = *deck_tab == tab;
+                    let w = if tab == DeckTab::Clipboard {
+                        68.0
+                    } else {
+                        90.0
+                    };
+                    let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 22.0), Sense::click());
+                    if active {
+                        ui.painter().rect_filled(r, 11.0, c_glass_chip(true));
+                        ui.painter().rect_stroke(
+                            r,
+                            11.0,
+                            Stroke::new(1.0_f32, c_glass_rim()),
+                            egui::StrokeKind::Inside,
+                        );
+                    } else if resp.hovered() {
+                        ui.painter().rect_filled(r, 11.0, c_glass_chip(false));
+                    }
+                    ui.painter().text(
+                        r.center(),
+                        egui::Align2::CENTER_CENTER,
+                        title,
+                        medium_font(11.8),
+                        if active { c_primary() } else { c_muted() },
+                    );
+                    if resp
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        *deck_tab = tab;
+                        if tab == DeckTab::Screen
+                            && snap.displays.is_empty()
+                            && !snap.displays_loading
+                        {
+                            out.action = CapsuleAction::RefreshDisplays;
+                        }
+                    }
+                }
+            });
+        },
     );
 
-    // ── 2. 双栏内容区（左 62% 跨机剪贴板 | 极细竖线 | 右 38% 设备与传输） ──
+    // ── 2. 双栏内容区 ──
     let body = Rect::from_min_max(Pos2::new(inner.left(), top_bar.bottom() + 12.0), inner.max);
+    if *deck_tab == DeckTab::Screen {
+        draw_screen_deck(ui, body, snap, expanded_display_id, &mut out);
+        return out;
+    }
     let split_x = body.left() + (body.width() * 0.615).round();
     let left_rect = Rect::from_min_max(body.min, Pos2::new(split_x - 14.0, body.bottom()));
     let right_rect = Rect::from_min_max(Pos2::new(split_x + 14.0, body.top()), body.max);
@@ -1916,6 +2365,501 @@ fn draw_expanded_deck(
     });
 
     out
+}
+
+/// 胶囊第二页签：屏幕亮度/对比度/音量/信号源控制 + 防休眠/息屏/物理对准 + 跨机外设电量。
+fn draw_screen_deck(
+    ui: &mut egui::Ui,
+    body: Rect,
+    snap: &CapsuleSnapshot,
+    expanded_display_id: &mut Option<String>,
+    out: &mut ExpandedOut,
+) {
+    let split_x = body.left() + (body.width() * 0.585).round();
+    let left_rect = Rect::from_min_max(body.min, Pos2::new(split_x - 12.0, body.bottom()));
+    let right_rect = Rect::from_min_max(Pos2::new(split_x + 12.0, body.top()), body.max);
+
+    ui.painter().line_segment(
+        [
+            Pos2::new(split_x, body.top() + 2.0),
+            Pos2::new(split_x, body.bottom() - 4.0),
+        ],
+        Stroke::new(1.0_f32, c_hairline()),
+    );
+
+    // ── 左栏：显示器亮度与扩展 DDC/CI 控制 ──
+    ui.scope_builder(egui::UiBuilder::new().max_rect(left_rect), |ui| {
+        ui.spacing_mut().item_spacing.y = 7.0;
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("显示器控制")
+                    .font(medium_font(14.0))
+                    .color(c_primary()),
+            );
+            if snap.displays_loading {
+                ui.label(RichText::new("读取中…").size(11.0).color(c_muted()));
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(
+                    RichText::new(format!("{} · {}", snap.edge.label(), snap.mode.label()))
+                        .size(10.8)
+                        .color(c_muted()),
+                );
+            });
+        });
+
+        let controllable: Vec<&ms_platform::brightness::DisplayBrightness> = snap
+            .displays
+            .iter()
+            .filter(|d| d.unsupported.is_none())
+            .collect();
+
+        egui::ScrollArea::vertical()
+            .id_salt("capsule_displays_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 7.0;
+                // 多屏联动总亮度滑块
+                if controllable.len() >= 2 {
+                    let avg = {
+                        let sum: u32 = controllable
+                            .iter()
+                            .map(|d| u32::from(d.percent.unwrap_or(50)))
+                            .sum();
+                        (sum / controllable.len() as u32) as u8
+                    };
+                    egui::Frame::new()
+                        .fill(c_glass_chip(false))
+                        .stroke(Stroke::new(1.0_f32, c_hairline()))
+                        .corner_radius(10)
+                        .inner_margin(egui::Margin::symmetric(10, 7))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("全部显示器联动")
+                                        .font(medium_font(12.2))
+                                        .color(c_primary()),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.label(
+                                        RichText::new(format!("{avg}%"))
+                                            .monospace()
+                                            .size(11.5)
+                                            .color(c_blue()),
+                                    );
+                                });
+                            });
+                            if let Some((val, released)) =
+                                draw_glass_slider(ui, "all_displays_bri", avg, c_blue())
+                            {
+                                out.action = CapsuleAction::AllDisplaysBrightness {
+                                    percent: val,
+                                    release: released,
+                                };
+                            }
+                        });
+                }
+
+                if snap.displays.is_empty() {
+                    ui.add_space(16.0);
+                    ui.label(
+                        RichText::new(if snap.displays_loading {
+                            "正在扫描显示器与 DDC/CI 参数…"
+                        } else {
+                            "未检测到可调节的显示器，点击右上角刷新重试"
+                        })
+                        .size(12.0)
+                        .color(c_muted()),
+                    );
+                }
+
+                for disp in &snap.displays {
+                    let is_open = expanded_display_id.as_deref() == Some(disp.id.as_str());
+                    egui::Frame::new()
+                        .fill(c_glass_chip(false))
+                        .stroke(Stroke::new(1.0_f32, c_hairline()))
+                        .corner_radius(11)
+                        .inner_margin(egui::Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 5.0;
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(truncate_chars(&disp.name, 20))
+                                        .font(medium_font(12.5))
+                                        .color(c_primary()),
+                                );
+                                if disp.is_external {
+                                    ui.label(RichText::new("DDC").size(10.0).color(c_muted()));
+                                }
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if disp.is_external && disp.unsupported.is_none() {
+                                        let label = if is_open { "收起" } else { "高级" };
+                                        if dark_pill_button(ui, label, is_open) {
+                                            if is_open {
+                                                *expanded_display_id = None;
+                                            } else {
+                                                *expanded_display_id = Some(disp.id.clone());
+                                            }
+                                        }
+                                    }
+                                    if let Some(pct) = disp.percent {
+                                        let prefix = if disp.estimated { "~" } else { "" };
+                                        ui.label(
+                                            RichText::new(format!("{prefix}{pct}%"))
+                                                .monospace()
+                                                .size(11.8)
+                                                .color(c_primary()),
+                                        );
+                                    }
+                                });
+                            });
+
+                            if let Some(reason) = &disp.unsupported {
+                                ui.label(RichText::new(reason).size(11.0).color(c_muted()));
+                            } else {
+                                let cur = disp.percent.unwrap_or(50);
+                                if let Some((val, released)) =
+                                    draw_glass_slider(ui, ("bri", &disp.id), cur, c_blue())
+                                {
+                                    out.action = if released {
+                                        CapsuleAction::DisplayBrightnessRelease {
+                                            id: disp.id.clone(),
+                                            percent: val,
+                                        }
+                                    } else {
+                                        CapsuleAction::DisplayBrightnessDrag {
+                                            id: disp.id.clone(),
+                                            percent: val,
+                                        }
+                                    };
+                                }
+                                // 快捷亮度档位
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                    for (preset, tag) in
+                                        [(20u8, "暗光"), (50, "办公"), (75, "清晰"), (100, "高亮")]
+                                    {
+                                        let active = cur.abs_diff(preset) <= 3;
+                                        if dark_pill_button(ui, tag, active) {
+                                            out.action = CapsuleAction::DisplayBrightnessRelease {
+                                                id: disp.id.clone(),
+                                                percent: preset,
+                                            };
+                                        }
+                                    }
+                                });
+
+                                // 外接显示器高级 DDC/CI 控制：对比度、音量、输入信号源
+                                if is_open && disp.is_external {
+                                    ui.add_space(2.0);
+                                    let con = disp.contrast.unwrap_or(50);
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new("对比度").size(11.2).color(c_secondary()),
+                                        );
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                ui.label(
+                                                    RichText::new(format!("{con}%"))
+                                                        .monospace()
+                                                        .size(11.0)
+                                                        .color(c_muted()),
+                                                );
+                                            },
+                                        );
+                                    });
+                                    if let Some((val, released)) =
+                                        draw_glass_slider(ui, ("con", &disp.id), con, ACCENT_SKY)
+                                        && released
+                                    {
+                                        out.action = CapsuleAction::DisplayContrast {
+                                            id: disp.id.clone(),
+                                            percent: val,
+                                        };
+                                    }
+
+                                    let vol = disp.volume.unwrap_or(50);
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new("显示器音量")
+                                                .size(11.2)
+                                                .color(c_secondary()),
+                                        );
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                ui.label(
+                                                    RichText::new(format!("{vol}%"))
+                                                        .monospace()
+                                                        .size(11.0)
+                                                        .color(c_muted()),
+                                                );
+                                            },
+                                        );
+                                    });
+                                    if let Some((val, released)) =
+                                        draw_glass_slider(ui, ("vol", &disp.id), vol, ACCENT_GREEN)
+                                        && released
+                                    {
+                                        out.action = CapsuleAction::DisplayVolume {
+                                            id: disp.id.clone(),
+                                            percent: val,
+                                        };
+                                    }
+
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                                        ui.label(
+                                            RichText::new("信号源").size(11.2).color(c_secondary()),
+                                        );
+                                        for &(code, label) in ms_platform::brightness::INPUT_SOURCES
+                                        {
+                                            let selected = disp.input_source == Some(code);
+                                            if dark_pill_button(ui, label, selected) {
+                                                out.action = CapsuleAction::DisplayInputSource {
+                                                    id: disp.id.clone(),
+                                                    code,
+                                                };
+                                            }
+                                        }
+                                    });
+                                }
+                            }
+                        });
+                }
+            });
+    });
+
+    // ── 右栏：屏幕快捷功能 + 跨机外设电量 ──
+    ui.scope_builder(egui::UiBuilder::new().max_rect(right_rect), |ui| {
+        ui.spacing_mut().item_spacing.y = 7.0;
+        ui.label(
+            RichText::new("屏幕工具")
+                .font(medium_font(14.0))
+                .color(c_primary()),
+        );
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+            if dark_pill_button(
+                ui,
+                if snap.keep_awake {
+                    "保持亮屏 · 开"
+                } else {
+                    "保持亮屏"
+                },
+                snap.keep_awake,
+            ) {
+                out.action = CapsuleAction::ToggleKeepAwake;
+            }
+            if dark_pill_button(ui, "立即息屏", false) {
+                out.action = CapsuleAction::SleepDisplay;
+                out.collapse = true;
+            }
+            if dark_pill_button(
+                ui,
+                if snap.physical_align {
+                    "屏幕物理对准 · 开"
+                } else {
+                    "屏幕物理对准"
+                },
+                snap.physical_align,
+            ) {
+                out.action = CapsuleAction::OpenAlignCard;
+                out.collapse = true;
+            }
+        });
+
+        ui.add_space(4.0);
+        let sep_y = ui.cursor().min.y;
+        ui.painter().line_segment(
+            [
+                Pos2::new(right_rect.left(), sep_y),
+                Pos2::new(right_rect.right(), sep_y),
+            ],
+            Stroke::new(1.0_f32, c_hairline()),
+        );
+        ui.add_space(4.0);
+
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("外设电量")
+                    .font(medium_font(14.0))
+                    .color(c_primary()),
+            );
+            if snap.peripherals_loading {
+                ui.label(RichText::new("扫描中…").size(10.8).color(c_muted()));
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(RichText::new("本机 + 对端").size(10.5).color(c_muted()));
+            });
+        });
+
+        if snap.peripherals.is_empty() {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(if snap.peripherals_loading {
+                    "正在读取无线外设电量…"
+                } else {
+                    "暂未检测到无线外设；连接插有无线键鼠的对端后将自动同步"
+                })
+                .size(11.5)
+                .color(c_muted()),
+            );
+        } else {
+            egui::ScrollArea::vertical()
+                .id_salt("capsule_periph_scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    for p in &snap.peripherals {
+                        egui::Frame::new()
+                            .fill(c_glass_chip(false))
+                            .stroke(Stroke::new(1.0_f32, c_hairline()))
+                            .corner_radius(9)
+                            .inner_margin(egui::Margin::symmetric(9, 6))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(truncate_chars(&p.name, 15))
+                                                .font(medium_font(12.2))
+                                                .color(c_primary()),
+                                        )
+                                        .truncate(),
+                                    );
+                                    if p.from_peer {
+                                        ui.label(RichText::new("对端").size(10.0).color(c_blue()));
+                                    }
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if let Some(pct) = p.percent {
+                                            draw_capsule_battery(ui, pct, false, 1.0);
+                                            if p.estimated {
+                                                ui.label(
+                                                    RichText::new("约").size(10.0).color(c_muted()),
+                                                );
+                                            }
+                                        } else if p.wired {
+                                            ui.label(
+                                                RichText::new("有线连接")
+                                                    .size(11.0)
+                                                    .color(c_muted()),
+                                            );
+                                        }
+                                    });
+                                });
+                            });
+                    }
+                });
+        }
+    });
+}
+
+/// 液态玻璃圆角进度滑块（返回 `Some((百分比, 是否松手/点击))`）。
+fn draw_glass_slider(
+    ui: &mut egui::Ui,
+    id: impl std::hash::Hash,
+    value: u8,
+    accent: Color32,
+) -> Option<(u8, bool)> {
+    let desired = Vec2::new(ui.available_width().max(80.0), 18.0);
+    let (rect, resp) = ui.allocate_exact_size(desired, Sense::click_and_drag());
+    let mut live_val = value.min(100);
+    let mut result = None;
+    if (resp.dragged() || resp.clicked())
+        && let Some(pos) = resp.interact_pointer_pos()
+    {
+        let t = ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
+        live_val = (t * 100.0).round() as u8;
+        result = Some((live_val, resp.clicked()));
+    }
+    if resp.drag_stopped() {
+        let val = resp
+            .interact_pointer_pos()
+            .map(|pos| {
+                (((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0) * 100.0).round()
+                    as u8
+            })
+            .unwrap_or(live_val);
+        live_val = val;
+        result = Some((val, true));
+    }
+
+    let track = Rect::from_center_size(rect.center(), Vec2::new(rect.width(), 6.0));
+    ui.painter().rect_filled(track, 3.0, c_hairline());
+    let fill_w = (track.width() * (f32::from(live_val) / 100.0)).max(6.0);
+    let fill = Rect::from_min_size(track.min, Vec2::new(fill_w, track.height()));
+    ui.painter().rect_filled(fill, 3.0, accent);
+    let knob_x = (track.left() + fill_w).clamp(track.left() + 5.0, track.right() - 5.0);
+    let knob_c = Pos2::new(knob_x, track.center().y);
+    ui.painter().circle_filled(knob_c, 6.5, Color32::WHITE);
+    ui.painter()
+        .circle_stroke(knob_c, 6.5, Stroke::new(1.1_f32, accent));
+    let _ = ui.make_persistent_id(id);
+    let _ = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    result
+}
+
+fn draw_eye_icon(painter: &egui::Painter, c: Pos2, col: Color32, hidden_mode: bool) {
+    let s = Stroke::new(1.3_f32, col);
+    painter.line_segment(
+        [Pos2::new(c.x - 5.5, c.y), Pos2::new(c.x - 2.0, c.y - 3.0)],
+        s,
+    );
+    painter.line_segment(
+        [
+            Pos2::new(c.x - 2.0, c.y - 3.0),
+            Pos2::new(c.x + 2.0, c.y - 3.0),
+        ],
+        s,
+    );
+    painter.line_segment(
+        [Pos2::new(c.x + 2.0, c.y - 3.0), Pos2::new(c.x + 5.5, c.y)],
+        s,
+    );
+    painter.line_segment(
+        [Pos2::new(c.x - 5.5, c.y), Pos2::new(c.x - 2.0, c.y + 3.0)],
+        s,
+    );
+    painter.line_segment(
+        [
+            Pos2::new(c.x - 2.0, c.y + 3.0),
+            Pos2::new(c.x + 2.0, c.y + 3.0),
+        ],
+        s,
+    );
+    painter.line_segment(
+        [Pos2::new(c.x + 2.0, c.y + 3.0), Pos2::new(c.x + 5.5, c.y)],
+        s,
+    );
+    painter.circle_filled(c, 1.5, col);
+    if hidden_mode {
+        painter.line_segment(
+            [
+                Pos2::new(c.x - 4.8, c.y + 4.2),
+                Pos2::new(c.x + 4.8, c.y - 4.2),
+            ],
+            Stroke::new(1.4_f32, col),
+        );
+    }
+}
+
+fn draw_refresh_icon(painter: &egui::Painter, c: Pos2, col: Color32) {
+    let s = Stroke::new(1.3_f32, col);
+    let r = 4.6_f32;
+    let segs = 14;
+    let mut pts = Vec::with_capacity(segs + 1);
+    for i in 0..=segs {
+        let a = -0.5 + (i as f32 / segs as f32) * std::f32::consts::TAU * 0.78;
+        pts.push(Pos2::new(c.x + a.cos() * r, c.y + a.sin() * r));
+    }
+    for w in pts.windows(2) {
+        painter.line_segment([w[0], w[1]], s);
+    }
+    if let Some(&end) = pts.first() {
+        painter.line_segment([end, Pos2::new(end.x - 2.8, end.y - 0.5)], s);
+        painter.line_segment([end, Pos2::new(end.x + 0.4, end.y - 3.0)], s);
+    }
 }
 
 struct ClipRowOut {
@@ -3051,30 +3995,48 @@ fn capture_capsule_png(gl: &glow::Context, window: &Window, path: PathBuf) {
     }
 }
 
-/// 纯函数：计算胶囊在主显示器顶部居中的窗口位置与尺寸。
-fn place_capsule_top(
+/// 纯函数：计算胶囊按指定停靠边与水平锚点比例在主显示器上的窗口位置与尺寸。
+#[allow(clippy::too_many_arguments)]
+fn place_capsule_anchored(
     monitor_pos: (f64, f64),
     monitor_size: (f64, f64),
     scale: f64,
     logical_size: (f64, f64),
+    edge: CapsuleEdge,
+    anchor_x: f32,
     top_margin: f64,
+    bottom_margin: f64,
     physical_coords: bool,
 ) -> (f64, f64, f64, f64) {
     let scale = scale.max(0.5);
+    let ratio = f64::from(anchor_x.clamp(0.05, 0.95));
     if physical_coords {
         let w = (logical_size.0 * scale).round();
         let h = (logical_size.1 * scale).round();
-        let x = monitor_pos.0 + ((monitor_size.0 - w) * 0.5).round();
-        let y = monitor_pos.1 + (top_margin * scale).round();
+        let pad = (8.0 * scale).round();
+        let span = (monitor_size.0 - w - pad * 2.0).max(0.0);
+        let x = monitor_pos.0 + pad + (span * ratio).round();
+        let y = match edge {
+            CapsuleEdge::Top => monitor_pos.1 + (top_margin * scale).round(),
+            CapsuleEdge::Bottom => {
+                monitor_pos.1 + monitor_size.1 - h - (bottom_margin * scale).round()
+            }
+        };
         (x, y, w, h)
     } else {
         let mw = monitor_size.0 / scale;
+        let mh = monitor_size.1 / scale;
         let mx = monitor_pos.0 / scale;
         let my = monitor_pos.1 / scale;
         let w = logical_size.0;
         let h = logical_size.1;
-        let x = mx + ((mw - w) * 0.5).round();
-        let y = my + top_margin;
+        let pad = 8.0;
+        let span = (mw - w - pad * 2.0).max(0.0);
+        let x = mx + pad + (span * ratio).round();
+        let y = match edge {
+            CapsuleEdge::Top => my + top_margin,
+            CapsuleEdge::Bottom => my + mh - h - bottom_margin,
+        };
         (x, y, w, h)
     }
 }
@@ -3211,20 +4173,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 顶部居中摆放兼容逻辑点与物理像素() {
-        let (x, y, w, h) = place_capsule_top(
+    fn 顶部与底部居中摆放兼容逻辑点与物理像素() {
+        let (x, y, w, h) = place_capsule_anchored(
             (0.0, 0.0),
             (2880.0, 1800.0),
             2.0,
             (248.0, 50.0),
+            CapsuleEdge::Top,
+            0.5,
             28.0,
+            14.0,
             false,
         );
         assert_eq!((x, y, w, h), (596.0, 28.0, 248.0, 50.0));
 
-        let (x, y, w, h) =
-            place_capsule_top((0.0, 0.0), (2560.0, 1440.0), 1.5, (248.0, 50.0), 8.0, true);
-        assert_eq!((x, y, w, h), (1094.0, 12.0, 372.0, 75.0));
+        let (x, y, w, h) = place_capsule_anchored(
+            (0.0, 0.0),
+            (2560.0, 1440.0),
+            1.5,
+            (248.0, 50.0),
+            CapsuleEdge::Bottom,
+            0.5,
+            8.0,
+            52.0,
+            true,
+        );
+        assert_eq!((x, y, w, h), (1094.0, 1287.0, 372.0, 75.0));
     }
 
     #[test]

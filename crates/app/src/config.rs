@@ -74,29 +74,61 @@ fn default_capsule_shortcut() -> ShortcutConfig {
     }
 }
 
-/// 顶部液态玻璃状态胶囊的显示形态（Phase 2）。
+/// 液态玻璃状态胶囊的显示形态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CapsuleMode {
-    /// 常驻屏幕顶部极简胶囊，悬停或快捷键展开。
+    /// 常驻屏幕边缘极简胶囊，悬停或快捷键展开。
     #[default]
     AlwaysVisible,
+    /// 平时隐藏，鼠标触碰胶囊所在屏幕边界时丝滑浮现，离开自动收起。
+    EdgePeek,
     /// 平时隐藏，仅在跨机复制/传输/锁定微提示或按快捷键时浮现。
     EventOnly,
-    /// 关闭顶部状态胶囊。
+    /// 完全隐藏状态胶囊。
     Off,
 }
 
 impl CapsuleMode {
-    pub const ALL: [Self; 3] = [Self::AlwaysVisible, Self::EventOnly, Self::Off];
+    pub const ALL: [Self; 4] = [
+        Self::AlwaysVisible,
+        Self::EdgePeek,
+        Self::EventOnly,
+        Self::Off,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::AlwaysVisible => "顶部常驻",
-            Self::EventOnly => "仅事件浮现",
-            Self::Off => "关闭",
+            Self::AlwaysVisible => "常驻显示",
+            Self::EdgePeek => "触碰边界",
+            Self::EventOnly => "仅事件",
+            Self::Off => "隐藏",
         }
     }
+}
+
+/// 液态玻璃状态胶囊停靠的屏幕边。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CapsuleEdge {
+    #[default]
+    Top,
+    Bottom,
+}
+
+impl CapsuleEdge {
+    pub const ALL: [Self; 2] = [Self::Top, Self::Bottom];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Top => "屏幕顶部",
+            Self::Bottom => "屏幕底部",
+        }
+    }
+}
+
+fn default_capsule_anchor_x() -> f32 {
+    0.5
 }
 
 /// 界面外观主题模式（Phase 1：支持浅色/深色液态玻璃及跟随系统）。
@@ -266,12 +298,21 @@ pub struct Config {
     /// 顶部液态玻璃状态胶囊显示模式（默认常驻）。
     #[serde(default)]
     pub capsule_mode: CapsuleMode,
+    /// 胶囊停靠边（顶部 / 底部，支持直接拖动胶囊吸附切换）。
+    #[serde(default)]
+    pub capsule_edge: CapsuleEdge,
+    /// 胶囊沿停靠边的水平位置比例（0.0 靠左，0.5 居中，1.0 靠右）。
+    #[serde(default = "default_capsule_anchor_x")]
+    pub capsule_anchor_x: f32,
     /// 鼠标悬停顶部胶囊时自动展开快捷面板（默认开）。
     #[serde(default = "default_true")]
     pub capsule_hover_expand: bool,
     /// 跨机复制、传输完成、临时锁定时在顶部胶囊播放轻提示（默认开）。
     #[serde(default = "default_true")]
     pub capsule_toasts: bool,
+    /// 保持本机屏幕常亮防休眠（默认关）。
+    #[serde(default)]
+    pub keep_awake: bool,
     /// 点击剪贴板条目时的默认行为（默认一键直贴）。
     #[serde(default)]
     pub clip_click_action: ClipClickAction,
@@ -356,8 +397,11 @@ impl Default for Config {
             lock_shortcut: default_lock_shortcut(),
             capsule_shortcut: default_capsule_shortcut(),
             capsule_mode: CapsuleMode::AlwaysVisible,
+            capsule_edge: CapsuleEdge::Top,
+            capsule_anchor_x: default_capsule_anchor_x(),
             capsule_hover_expand: true,
             capsule_toasts: true,
+            keep_awake: false,
             clip_click_action: ClipClickAction::Paste,
             clip_retention: crate::cliphist::ClipRetention::SessionOnly,
             onboarding_done: false,

@@ -24,6 +24,18 @@ const TXT_OS: &str = "os";
 const TXT_BUSY: &str = "busy";
 /// 可选电池状态：`"85"`（放电 85%）或 `"85c"`（充电/外接电源 85%）；台式机省略。
 const TXT_BAT: &str = "bat";
+/// 可选外设电量列表（`名称=电量;` 分隔，最多 5 台，单值 ≤220 字节）；旧版自动忽略。
+const TXT_PBAT: &str = "pbat";
+const TXT_PBAT_MAX_BYTES: usize = 220;
+
+/// 局域网广播的一台外设电量摘要（跨机实时同步无线键鼠/耳机电量）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerPeripheral {
+    pub name: String,
+    pub percent: Option<u8>,
+    pub estimated: bool,
+    pub wired: bool,
+}
 /// 单个 TXT 文本值上限（字符），远低于 DNS 每条 255 字节的限制。
 const TXT_TEXT_MAX: usize = 63;
 
@@ -46,6 +58,8 @@ pub struct PeerInfo {
     pub busy: bool,
     /// 可选设备电量 `(百分比 0..=100, 是否充电/外接电源)`；台式机或旧版不广播。
     pub battery: Option<(u8, bool)>,
+    /// 可选外设电量列表（由对端读到的蓝牙/HID++ 外设同步而来）。
+    pub peripherals: Vec<PeerPeripheral>,
 }
 
 /// 本机广播内容。
@@ -60,6 +74,8 @@ pub struct Advertisement {
     pub busy: bool,
     /// 可选设备电量 `(百分比 0..=100, 是否充电/外接电源)`；台式机留 `None`。
     pub battery: Option<(u8, bool)>,
+    /// 可选本机外设电量列表（跨机同步给对端）。
+    pub peripherals: Vec<PeerPeripheral>,
 }
 
 /// 浏览事件。
@@ -103,6 +119,83 @@ fn parse_battery(raw: &str) -> Option<(u8, bool)> {
     (pct <= 100).then_some((pct, charging))
 }
 
+fn format_peripherals(items: &[PeerPeripheral]) -> Option<String> {
+    let mut out = String::new();
+    for item in items.iter().take(5) {
+        let name: String = item
+            .name
+            .chars()
+            .filter(|c| !c.is_control() && *c != ';' && *c != '=')
+            .take(22)
+            .collect::<String>()
+            .trim()
+            .to_owned();
+        if name.is_empty() {
+            continue;
+        }
+        let val = if item.wired && item.percent.is_none() {
+            "w".to_owned()
+        } else if let Some(pct) = item.percent {
+            let pct = pct.min(100);
+            if item.estimated {
+                format!("{pct}~")
+            } else {
+                pct.to_string()
+            }
+        } else {
+            continue;
+        };
+        let piece = format!("{name}={val}");
+        let needed = piece.len() + usize::from(!out.is_empty());
+        if out.len() + needed > TXT_PBAT_MAX_BYTES {
+            break;
+        }
+        if !out.is_empty() {
+            out.push(';');
+        }
+        out.push_str(&piece);
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn parse_peripherals(raw: &str) -> Vec<PeerPeripheral> {
+    let mut out = Vec::new();
+    for part in raw.split(';').take(8) {
+        let Some((name, val)) = part.rsplit_once('=') else {
+            continue;
+        };
+        let name = name.trim();
+        let val = val.trim();
+        if name.is_empty() || val.is_empty() {
+            continue;
+        }
+        if val.eq_ignore_ascii_case("w") {
+            out.push(PeerPeripheral {
+                name: name.to_owned(),
+                percent: None,
+                estimated: false,
+                wired: true,
+            });
+            continue;
+        }
+        let (digits, estimated) = match val.strip_suffix('~') {
+            Some(prefix) => (prefix, true),
+            None => (val, false),
+        };
+        if let Ok(pct) = digits.parse::<u8>()
+            && pct <= 100
+        {
+            out.push(PeerPeripheral {
+                name: name.to_owned(),
+                percent: Some(pct),
+                estimated,
+                wired: false,
+            });
+        }
+    }
+    out
+}
+
 /// 构造广播 TXT 字段（SPEC §2）。
 pub fn build_txt(ad: &Advertisement, ver: u16) -> HashMap<String, String> {
     let mut map = HashMap::from([
@@ -120,6 +213,9 @@ pub fn build_txt(ad: &Advertisement, ver: u16) -> HashMap<String, String> {
     if let Some((pct, charging)) = ad.battery {
         map.insert(TXT_BAT.to_string(), format_battery(pct, charging));
     }
+    if let Some(pbat) = format_peripherals(&ad.peripherals) {
+        map.insert(TXT_PBAT.to_string(), pbat);
+    }
     map
 }
 
@@ -134,6 +230,7 @@ pub struct TxtFields {
     pub os: Option<String>,
     pub busy: bool,
     pub battery: Option<(u8, bool)>,
+    pub peripherals: Vec<PeerPeripheral>,
 }
 
 /// 从"键→值"查询函数解析 TXT；缺 id 或版本非法返回 None，其余字段缺省容忍。
@@ -150,6 +247,9 @@ pub fn parse_txt(get: impl Fn(&str) -> Option<String>) -> Option<TxtFields> {
         os: text(TXT_OS),
         busy: get(TXT_BUSY).as_deref() == Some("1"),
         battery: get(TXT_BAT).and_then(|v| parse_battery(&v)),
+        peripherals: get(TXT_PBAT)
+            .map(|v| parse_peripherals(&v))
+            .unwrap_or_default(),
     })
 }
 
@@ -172,6 +272,7 @@ fn peer_from_info(info: &ServiceInfo) -> Option<PeerInfo> {
         os: txt.os,
         busy: txt.busy,
         battery: txt.battery,
+        peripherals: txt.peripherals,
     })
 }
 
@@ -281,6 +382,20 @@ mod tests {
             port: 53728,
             busy: true,
             battery: Some((86, true)),
+            peripherals: vec![
+                PeerPeripheral {
+                    name: "MX Master 3S".into(),
+                    percent: Some(82),
+                    estimated: true,
+                    wired: false,
+                },
+                PeerPeripheral {
+                    name: "G316".into(),
+                    percent: None,
+                    estimated: false,
+                    wired: true,
+                },
+            ],
         }
     }
 
@@ -296,6 +411,11 @@ mod tests {
         assert_eq!(parsed.os.as_deref(), Some("macos"));
         assert!(parsed.busy);
         assert_eq!(parsed.battery, Some((86, true)));
+        assert_eq!(parsed.peripherals.len(), 2);
+        assert_eq!(parsed.peripherals[0].name, "MX Master 3S");
+        assert_eq!(parsed.peripherals[0].percent, Some(82));
+        assert!(parsed.peripherals[0].estimated);
+        assert!(parsed.peripherals[1].wired);
     }
 
     #[test]

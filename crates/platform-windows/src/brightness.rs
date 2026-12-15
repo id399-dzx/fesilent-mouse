@@ -4,7 +4,10 @@
 //! - 外接显示器：DDC/CI（dxva2）只读写 VCP 0x10。
 //! - 自带屏：电源方案里的「显示器亮度」（AC 与 DC 同写后重新激活方案使其生效）。
 
-use ms_platform::brightness::{Brightness, DisplayBrightness, percent_from_vcp, vcp_from_percent};
+use ms_platform::brightness::{
+    Brightness, DisplayBrightness, VCP_BRIGHTNESS, VCP_CONTRAST, VCP_INPUT_SOURCE, VCP_VOLUME,
+    percent_from_vcp, vcp_from_percent,
+};
 use ms_platform::{PlatformError, Result};
 use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
@@ -28,7 +31,6 @@ use windows::core::GUID;
 /// 电源方案「显示」子组与「显示器亮度」设置。
 const VIDEO_SUBGROUP: GUID = GUID::from_u128(0x7516_b95f_f776_4464_8c53_0616_7f40_cc99);
 const VIDEO_BRIGHTNESS: GUID = GUID::from_u128(0xaded_5e82_b909_4619_9949_f5d7_1dac_0bcb);
-const VCP_BRIGHTNESS: u8 = 0x10;
 
 /// 一块活动显示器。
 #[derive(Debug, Clone)]
@@ -36,8 +38,10 @@ struct Output {
     gdi_name: Vec<u16>,
     name: String,
     internal: bool,
-    /// 外接显示器 DDC 读到的最大值（写入换算用）。
+    /// 外接显示器 DDC 读到的亮度/对比度/音量最大值（写入换算用）。
     vcp_max: Option<u32>,
+    contrast_max: Option<u32>,
+    volume_max: Option<u32>,
 }
 
 pub struct WinBrightness {
@@ -118,6 +122,8 @@ fn active_outputs() -> std::result::Result<Vec<Output>, String> {
                 name,
                 internal,
                 vcp_max: None,
+                contrast_max: None,
+                volume_max: None,
             });
         }
         Ok(out)
@@ -186,13 +192,12 @@ fn with_physical<T>(
     }
 }
 
-fn ddc_read(monitor: HMONITOR) -> std::result::Result<(u32, u32), String> {
+fn ddc_read_vcp(monitor: HMONITOR, vcp: u8) -> std::result::Result<(u32, u32), String> {
     with_physical(monitor, |handle| {
         let (mut cur, mut max) = (0u32, 0u32);
         // SAFETY: handle 为有效物理显示器句柄；输出参数为栈上变量。
-        let ok = unsafe {
-            GetVCPFeatureAndVCPFeatureReply(handle, VCP_BRIGHTNESS, None, &mut cur, Some(&mut max))
-        };
+        let ok =
+            unsafe { GetVCPFeatureAndVCPFeatureReply(handle, vcp, None, &mut cur, Some(&mut max)) };
         if ok == 0 {
             Err("显示器没有响应 DDC/CI（可能未在显示器菜单里开启）".into())
         } else {
@@ -201,10 +206,10 @@ fn ddc_read(monitor: HMONITOR) -> std::result::Result<(u32, u32), String> {
     })
 }
 
-fn ddc_write(monitor: HMONITOR, value: u32) -> std::result::Result<(), String> {
+fn ddc_write_vcp(monitor: HMONITOR, vcp: u8, value: u32) -> std::result::Result<(), String> {
     with_physical(monitor, |handle| {
         // SAFETY: handle 为有效物理显示器句柄。
-        let ok = unsafe { SetVCPFeature(handle, VCP_BRIGHTNESS, value) };
+        let ok = unsafe { SetVCPFeature(handle, vcp, value) };
         if ok == 0 {
             Err("DDC/CI 写入失败".into())
         } else {
@@ -293,6 +298,9 @@ impl Brightness for WinBrightness {
         self.outputs = outputs;
         let mut out = Vec::new();
         for (index, output) in self.outputs.iter_mut().enumerate() {
+            let mut contrast = None;
+            let mut volume = None;
+            let mut input_source = None;
             let (percent, unsupported, method) = if output.internal {
                 match internal_read() {
                     Ok(value) => (Some(value as u8), None, "电源方案"),
@@ -301,10 +309,27 @@ impl Brightness for WinBrightness {
             } else {
                 match monitor_for(&output.gdi_name)
                     .ok_or_else(|| "找不到显示器句柄".to_string())
-                    .and_then(ddc_read)
-                {
-                    Ok((cur, max)) => {
+                    .and_then(|monitor| {
+                        let bri = ddc_read_vcp(monitor, VCP_BRIGHTNESS)?;
+                        let con = ddc_read_vcp(monitor, VCP_CONTRAST).ok();
+                        let vol = ddc_read_vcp(monitor, VCP_VOLUME).ok();
+                        let inp = ddc_read_vcp(monitor, VCP_INPUT_SOURCE)
+                            .ok()
+                            .map(|(cur, _)| (cur & 0xFF) as u16)
+                            .filter(|c| *c != 0);
+                        Ok((bri, con, vol, inp))
+                    }) {
+                    Ok(((cur, max), con, vol, inp)) => {
                         output.vcp_max = Some(max);
+                        if let Some((c_cur, c_max)) = con {
+                            output.contrast_max = Some(c_max);
+                            contrast = Some(percent_from_vcp(c_cur, c_max));
+                        }
+                        if let Some((v_cur, v_max)) = vol {
+                            output.volume_max = Some(v_max);
+                            volume = Some(percent_from_vcp(v_cur, v_max));
+                        }
+                        input_source = inp;
                         (Some(percent_from_vcp(cur, max)), None, "DDC/CI")
                     }
                     Err(reason) => (None, Some(reason), "DDC/CI"),
@@ -312,7 +337,7 @@ impl Brightness for WinBrightness {
             };
             tracing::info!(
                 target: "mouseshare::win",
-                name = %output.name, method, percent = ?percent, unsupported = ?unsupported,
+                name = %output.name, method, percent = ?percent, contrast = ?contrast, volume = ?volume, input = ?input_source, unsupported = ?unsupported,
                 "亮度：显示器"
             );
             out.push(DisplayBrightness {
@@ -321,6 +346,10 @@ impl Brightness for WinBrightness {
                 percent,
                 estimated: false,
                 unsupported,
+                is_external: !output.internal,
+                contrast,
+                volume,
+                input_source,
             });
         }
         out
@@ -341,12 +370,81 @@ impl Brightness for WinBrightness {
             monitor_for(&output.gdi_name)
                 .ok_or_else(|| "找不到显示器句柄".to_string())
                 .and_then(|monitor| {
-                    ddc_write(
+                    ddc_write_vcp(
                         monitor,
+                        VCP_BRIGHTNESS,
                         vcp_from_percent(percent, output.vcp_max.unwrap_or(100)),
                     )
                 })
         };
         result.map_err(PlatformError::Api)
+    }
+
+    fn set_contrast(&mut self, id: &str, percent: u8) -> Result<()> {
+        let index: usize = id
+            .strip_prefix("out:")
+            .and_then(|n| n.parse().ok())
+            .ok_or_else(|| PlatformError::Api(format!("未知显示器 {id}")))?;
+        let output = self
+            .outputs
+            .get(index)
+            .ok_or_else(|| PlatformError::Api(format!("显示器 {id} 已不存在")))?;
+        if output.internal {
+            return Err(PlatformError::Api("内建屏不支持对比度调节".into()));
+        }
+        monitor_for(&output.gdi_name)
+            .ok_or_else(|| PlatformError::Api("找不到显示器句柄".into()))
+            .and_then(|monitor| {
+                ddc_write_vcp(
+                    monitor,
+                    VCP_CONTRAST,
+                    vcp_from_percent(percent, output.contrast_max.unwrap_or(100)),
+                )
+                .map_err(PlatformError::Api)
+            })
+    }
+
+    fn set_volume(&mut self, id: &str, percent: u8) -> Result<()> {
+        let index: usize = id
+            .strip_prefix("out:")
+            .and_then(|n| n.parse().ok())
+            .ok_or_else(|| PlatformError::Api(format!("未知显示器 {id}")))?;
+        let output = self
+            .outputs
+            .get(index)
+            .ok_or_else(|| PlatformError::Api(format!("显示器 {id} 已不存在")))?;
+        if output.internal {
+            return Err(PlatformError::Api("内建屏请使用系统音量调节".into()));
+        }
+        monitor_for(&output.gdi_name)
+            .ok_or_else(|| PlatformError::Api("找不到显示器句柄".into()))
+            .and_then(|monitor| {
+                ddc_write_vcp(
+                    monitor,
+                    VCP_VOLUME,
+                    vcp_from_percent(percent, output.volume_max.unwrap_or(100)),
+                )
+                .map_err(PlatformError::Api)
+            })
+    }
+
+    fn set_input_source(&mut self, id: &str, code: u16) -> Result<()> {
+        let index: usize = id
+            .strip_prefix("out:")
+            .and_then(|n| n.parse().ok())
+            .ok_or_else(|| PlatformError::Api(format!("未知显示器 {id}")))?;
+        let output = self
+            .outputs
+            .get(index)
+            .ok_or_else(|| PlatformError::Api(format!("显示器 {id} 已不存在")))?;
+        if output.internal {
+            return Err(PlatformError::Api("内建屏不支持切换信号源".into()));
+        }
+        monitor_for(&output.gdi_name)
+            .ok_or_else(|| PlatformError::Api("找不到显示器句柄".into()))
+            .and_then(|monitor| {
+                ddc_write_vcp(monitor, VCP_INPUT_SOURCE, u32::from(code))
+                    .map_err(PlatformError::Api)
+            })
     }
 }

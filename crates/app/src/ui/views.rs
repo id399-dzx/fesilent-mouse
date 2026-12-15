@@ -2718,7 +2718,7 @@ impl App {
                 ui.add_space(2.0);
                 ui.label(
                     RichText::new(
-                        "停靠在屏幕顶部的极简浮层，支持一键切设备、微提示与跨机剪贴板直贴。",
+                        "支持自由拖动停靠屏幕顶部/底部，可设常驻、触碰边界唤出或隐藏，内置剪贴板与屏幕/外设快控。",
                     )
                     .size(12.0)
                     .color(muted()),
@@ -2734,7 +2734,7 @@ impl App {
                     &mut self.motion.capsule_mode_pill,
                     &mode_labels,
                     mode_idx,
-                    Vec2::new(82.0, 28.0),
+                    Vec2::new(72.0, 28.0),
                     now,
                     reduced_motion,
                 ) && let Some(&next_mode) = config::CapsuleMode::ALL.get(chosen)
@@ -2745,10 +2745,45 @@ impl App {
                 }
                 if cfg.capsule_mode != config::CapsuleMode::Off {
                     ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("停靠位置")
+                                .font(medium_font(13.0))
+                                .color(ink()),
+                        );
+                        ui.add_space(8.0);
+                        let edge_labels: Vec<&str> =
+                            config::CapsuleEdge::ALL.iter().map(|e| e.label()).collect();
+                        let edge_idx = config::CapsuleEdge::ALL
+                            .iter()
+                            .position(|e| *e == cfg.capsule_edge);
+                        if let Some(chosen) = draw_segmented_pill(
+                            ui,
+                            &mut self.motion.capsule_edge_pill,
+                            &edge_labels,
+                            edge_idx,
+                            Vec2::new(76.0, 26.0),
+                            now,
+                            reduced_motion,
+                        ) && let Some(&next_edge) = config::CapsuleEdge::ALL.get(chosen)
+                            && next_edge != cfg.capsule_edge
+                        {
+                            cfg.capsule_edge = next_edge;
+                            *dirty = true;
+                        }
+                        ui.add_space(6.0);
+                        if (cfg.capsule_anchor_x - 0.5).abs() > 0.02
+                            && compact_button(ui, "重置居中").clicked()
+                        {
+                            cfg.capsule_anchor_x = 0.5;
+                            *dirty = true;
+                        }
+                    });
+                    ui.add_space(8.0);
                     if setting_toggle_row(
                         ui,
                         "悬停自动展开快控面板",
-                        "指针停留在顶部胶囊 160ms 后自动展开，移开后自动收起。",
+                        "指针停留在胶囊 160ms 后自动展开，移开后自动收起；按住胶囊可拖动换位。",
                         &mut cfg.capsule_hover_expand,
                     ) {
                         *dirty = true;
@@ -2905,6 +2940,200 @@ impl App {
                     *dirty = true;
                 }
             });
+            ui.add_space(10.0);
+            self.draw_screen_controls_well(ui, cfg, dirty);
+        });
+    }
+
+    /// 操控页「屏幕功能与外设电量」设置区：保持亮屏、息屏、物理对准、DDC/CI 参数与跨机外设电量。
+    fn draw_screen_controls_well(&mut self, ui: &mut egui::Ui, cfg: &mut Config, dirty: &mut bool) {
+        self.ensure_brightness_service();
+        let panel_state = self
+            .brightness
+            .as_ref()
+            .map(|s| s.snapshot())
+            .unwrap_or_default();
+        let active_id = cfg.devices.active_target.as_deref();
+        let peripherals = self.merged_peripherals(active_id);
+
+        surface_well(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(medium_text("屏幕功能与外设电量", 14.0));
+                tag_pill(ui, "与胶囊实时同步", purple(), purple_wash());
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if compact_button(ui, "刷新硬件").clicked()
+                        && let Some(service) = &self.brightness
+                    {
+                        service.refresh();
+                    }
+                    if compact_button(ui, "立即息屏").clicked() && !self.ui_preview {
+                        crate::brightness::sleep_display();
+                    }
+                    if compact_button(ui, "双屏物理对准").clicked() {
+                        self.section = Section::Connection;
+                        self.align_card_open = true;
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(
+                    "统一管理显示器亮度、对比度、显示器音量、信号源切换、防休眠以及本机与对端外设电量。",
+                )
+                .size(12.0)
+                .color(muted()),
+            );
+            ui.add_space(8.0);
+            if setting_toggle_row(
+                ui,
+                "保持本机屏幕常亮（防休眠）",
+                "跨屏办公、看文档或演示时阻止系统自动黑屏与休眠。",
+                &mut cfg.keep_awake,
+            ) {
+                if !self.ui_preview {
+                    let _ = crate::brightness::set_keep_awake(cfg.keep_awake);
+                }
+                *dirty = true;
+            }
+            ui.add_space(8.0);
+
+            if panel_state.displays.is_empty() {
+                ui.label(
+                    RichText::new(if panel_state.loading {
+                        "正在读取显示器与 DDC/CI 参数…"
+                    } else {
+                        "暂未检测到可调节的显示器，可点击右上角「刷新硬件」。"
+                    })
+                    .size(12.0)
+                    .color(muted()),
+                );
+            } else {
+                for disp in &panel_state.displays {
+                    ui.add_space(4.0);
+                    egui::Frame::new()
+                        .fill(surface_subtle())
+                        .stroke(Stroke::new(1.0_f32, border_subtle()))
+                        .corner_radius(10)
+                        .inner_margin(egui::Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(medium_text(&disp.name, 13.0));
+                                if disp.is_external {
+                                    tag_pill(ui, "外接 DDC", muted(), track());
+                                }
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if let Some(pct) = disp.percent {
+                                        ui.label(
+                                            RichText::new(format!("亮度 {pct}%"))
+                                                .monospace()
+                                                .size(12.0)
+                                                .color(ink()),
+                                        );
+                                    }
+                                });
+                            });
+                            if let Some(reason) = &disp.unsupported {
+                                ui.label(RichText::new(reason).size(11.5).color(muted()));
+                            } else {
+                                ui.add_space(4.0);
+                                let mut bri = f64::from(disp.percent.unwrap_or(50));
+                                let slider_id = format!("ws_bri_{}", disp.id);
+                                let resp =
+                                    glass_slider(ui, &slider_id, &mut bri, 0.0..=100.0, Some(1.0));
+                                if resp.changed()
+                                    && let Some(service) = &self.brightness
+                                {
+                                    let v = bri.round().clamp(0.0, 100.0) as u8;
+                                    if resp.drag_stopped() {
+                                        service.release(&disp.id, v);
+                                    } else {
+                                        service.drag(&disp.id, v);
+                                    }
+                                }
+                                if disp.is_external {
+                                    ui.add_space(4.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                                        if let Some(c) = disp.contrast {
+                                            ui.label(
+                                                RichText::new(format!("对比度 {c}%"))
+                                                    .size(11.5)
+                                                    .color(muted()),
+                                            );
+                                            for preset in [30u8, 50, 75, 100] {
+                                                if compact_button(ui, &format!("{preset}%"))
+                                                    .clicked()
+                                                    && let Some(service) = &self.brightness
+                                                {
+                                                    service.set_contrast(&disp.id, preset);
+                                                }
+                                            }
+                                        }
+                                        if let Some(v) = disp.volume {
+                                            ui.add_space(6.0);
+                                            ui.label(
+                                                RichText::new(format!("音量 {v}%"))
+                                                    .size(11.5)
+                                                    .color(muted()),
+                                            );
+                                        }
+                                    });
+                                    ui.add_space(4.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
+                                        ui.label(
+                                            RichText::new("输入信号源").size(11.5).color(muted()),
+                                        );
+                                        for &(code, label) in ms_platform::brightness::INPUT_SOURCES
+                                        {
+                                            let selected = disp.input_source == Some(code);
+                                            let text = if selected {
+                                                format!("● {label}")
+                                            } else {
+                                                label.to_owned()
+                                            };
+                                            if compact_button(ui, &text).clicked()
+                                                && let Some(service) = &self.brightness
+                                            {
+                                                service.set_input_source(&disp.id, code);
+                                            }
+                                        }
+                                    });
+                                }
+                            }
+                        });
+                }
+            }
+
+            if !peripherals.is_empty() {
+                ui.add_space(8.0);
+                ui.label(medium_text("无线外设电量（本机 + 对端）", 12.8));
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(10.0, 6.0);
+                    for p in &peripherals {
+                        egui::Frame::new()
+                            .fill(surface_subtle())
+                            .stroke(Stroke::new(1.0_f32, border_subtle()))
+                            .corner_radius(9)
+                            .inner_margin(egui::Margin::symmetric(8, 5))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                    ui.label(RichText::new(&p.name).size(12.0).color(ink()));
+                                    if p.from_peer {
+                                        tag_pill(ui, "对端", purple(), purple_wash());
+                                    }
+                                    if let Some(pct) = p.percent {
+                                        battery_inline_pill(ui, pct, false);
+                                    } else if p.wired {
+                                        ui.label(RichText::new("有线").size(11.5).color(muted()));
+                                    }
+                                });
+                            });
+                    }
+                });
+            }
         });
     }
 
