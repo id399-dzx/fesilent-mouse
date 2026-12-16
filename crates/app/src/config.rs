@@ -117,8 +117,6 @@ pub enum CapsuleEdge {
 }
 
 impl CapsuleEdge {
-    pub const ALL: [Self; 2] = [Self::Top, Self::Bottom];
-
     pub fn label(self) -> &'static str {
         match self {
             Self::Top => "屏幕顶部",
@@ -162,17 +160,6 @@ pub enum ClipClickAction {
     Paste,
     /// 仅写入本机剪贴板，由用户自行粘贴。
     CopyOnly,
-}
-
-impl ClipClickAction {
-    pub const ALL: [Self; 2] = [Self::Paste, Self::CopyOnly];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Paste => "一键直贴",
-            Self::CopyOnly => "仅复制",
-        }
-    }
 }
 
 use crate::cli::Args;

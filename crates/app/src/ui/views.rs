@@ -2439,62 +2439,53 @@ if self.section!=Section::Connection && (self.section!=Section::Sharing){
     }
 
     fn draw_control_mode_card(&mut self, ui: &mut egui::Ui, cfg: &mut Config, dirty: &mut bool) {
-        let _can_control = (!self.is_mac_ui() || cfg.mac_control) && !cfg.no_takeover;
+        // 一个选项定方向：Mac 默认只接收（mac_control 关），「双向互控」同时打开 mac_control。
+        let mac = self.is_mac_ui();
+        let can_control = (!mac || cfg.mac_control) && !cfg.no_takeover;
         card(ui, "", "", |ui| {
-            ui.allocate_ui_with_layout(
-                Vec2::new(ui.available_width(), 28.0),
-                Layout::left_to_right(Align::Center),
-                |ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    ui.label(medium_text("控制方式", 16.0));
-                },
-            );
+            ui.label(medium_text("控制方式", 16.0));
             ui.add_space(2.0);
             ui.label(
-                RichText::new("决定本机是否可通过屏幕边缘主动控制对端。")
+                RichText::new("决定本机能否从屏幕边缘主动操控另一台电脑。")
                     .size(12.5)
                     .color(muted()),
             );
             ui.add_space(10.0);
-            if self.is_mac_ui() {
-                if setting_toggle_row(
+            surface_well(ui, |ui| {
+                let now = ui.ctx().input(|input| input.time);
+                let reduced = self.motion.prefers_reduced_motion(now);
+                if let Some(idx) = draw_segmented_pill(
                     ui,
-                    "允许这台 Mac 主动控制对端",
-                    "开启后可从屏幕边缘切入并操控另一台电脑。两台 Mac 互连时会自动允许。",
-                    &mut cfg.mac_control,
+                    &mut self.motion.control_mode_pill,
+                    &["双向互控", "仅接收"],
+                    Some(usize::from(!can_control)),
+                    Vec2::new(86., 26.),
+                    now,
+                    reduced,
                 ) {
-                    cfg.no_takeover = false;
-                    *dirty = true;
-                }
-                ui.add_space(8.0);
-            }
-            {
-                surface_well(ui, |ui| {
-                    let now = ui.ctx().input(|input| input.time);
-                    let reduced = self.motion.prefers_reduced_motion(now);
-                    if let Some(idx) = draw_segmented_pill(
-                        ui,
-                        &mut self.motion.control_mode_pill,
-                        &["双向互控", "仅接收"],
-                        Some(usize::from(cfg.no_takeover)),
-                        Vec2::new(86., 26.),
-                        now,
-                        reduced,
-                    ) {
-                        *dirty |= cfg.no_takeover != (idx == 1);
-                        cfg.no_takeover = idx == 1;
-                    }
-                    ui.label(
-                        RichText::new(if cfg.no_takeover {
-                            "只接收另一台电脑的键鼠输入。"
+                    let want_control = idx == 0;
+                    if want_control != can_control {
+                        if mac {
+                            cfg.mac_control = want_control;
+                            cfg.no_takeover = false;
                         } else {
-                            "两台电脑均可主动跨屏。"
-                        })
-                        .size(12.)
-                        .color(muted()),
-                    );
-                });
-            }
+                            cfg.no_takeover = !want_control;
+                        }
+                        *dirty = true;
+                    }
+                }
+                ui.label(
+                    RichText::new(if can_control {
+                        "两台电脑都能从边缘跨屏操控对方。"
+                    } else if mac {
+                        "只接收另一台电脑的键鼠；两台 Mac 互连时会自动允许双向。"
+                    } else {
+                        "只接收另一台电脑的键鼠输入。"
+                    })
+                    .size(12.)
+                    .color(muted()),
+                );
+            });
         });
     }
 
@@ -2725,7 +2716,7 @@ if self.section!=Section::Connection && (self.section!=Section::Sharing){
                 Layout::left_to_right(Align::Center),
                 |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
-                    ui.label(medium_text("快捷键与修饰键", 16.0));
+                    ui.label(medium_text("快捷键与锁定", 16.0));
                     tag_pill(
                         ui,
                         if cfg.shortcuts_enabled {
@@ -2747,28 +2738,6 @@ if self.section!=Section::Connection && (self.section!=Section::Sharing){
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if toggle_switch(ui, &mut cfg.shortcuts_enabled).changed() {
                             *dirty = true;
-                        }
-                        if self.handle.status.connected() {
-                            ui.add_space(6.0);
-                            if compact_button(
-                                ui,
-                                if self.handle.status.local_locked() {
-                                    "解除临时锁定"
-                                } else {
-                                    "暂时锁在本机"
-                                },
-                            )
-                            .clicked()
-                            {
-                                self.handle
-                                    .status
-                                    .request_local_lock(!self.handle.status.local_locked());
-                                if self.ui_preview {
-                                    self.handle
-                                        .status
-                                        .set_local_locked(!self.handle.status.local_locked());
-                                }
-                            }
                         }
                     });
                 },
@@ -2838,6 +2807,10 @@ if self.section!=Section::Connection && (self.section!=Section::Sharing){
                     *dirty = true;
                 }
             }
+            ui.add_space(14.0);
+            ui.label(medium_text("自动锁在本机", 14.0));
+            ui.add_space(8.0);
+            self.draw_auto_lock(ui, cfg, dirty);
         });
     }
 
@@ -2861,7 +2834,7 @@ if self.section!=Section::Connection && (self.section!=Section::Sharing){
                 Layout::left_to_right(Align::Center),
                 |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
-                    ui.label(medium_text("胶囊与外观", 16.0));
+                    ui.label(medium_text("外观与胶囊", 16.0));
                     tag_pill(
                         ui,
                         cfg.capsule_mode.label(),
@@ -2876,23 +2849,23 @@ if self.section!=Section::Connection && (self.section!=Section::Sharing){
                             purple_wash()
                         },
                     );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if cfg.capsule_mode != config::CapsuleMode::Off
-                            && compact_button(ui, "展开胶囊").clicked()
-                            && let Some(capsule) = self.status_capsule.as_mut()
-                        {
-                            capsule.toggle_expanded(cfg.capsule_mode);
-                        }
-                    });
+                    if cfg.capsule_mode != config::CapsuleMode::Off
+                        && (cfg.capsule_anchor_x - 0.5).abs() > 0.02
+                    {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if compact_button(ui, "胶囊回到居中").clicked() {
+                                cfg.capsule_anchor_x = 0.5;
+                                *dirty = true;
+                            }
+                        });
+                    }
                 },
             );
             ui.add_space(2.0);
             ui.label(
-                RichText::new(
-                    "液态玻璃主题外观与灵动状态胶囊；支持自由拖动停靠，左键点托盘可直达快控。",
-                )
-                .size(12.0)
-                .color(muted()),
+                RichText::new("直接拖动胶囊即可换到屏幕顶部或底部；左键点托盘图标打开快控。")
+                    .size(12.0)
+                    .color(muted()),
             );
             ui.add_space(10.0);
             ui.horizontal(|ui| {
@@ -2948,114 +2921,29 @@ if self.section!=Section::Connection && (self.section!=Section::Sharing){
                 cfg.capsule_mode = next_mode;
                 *dirty = true;
             }
-            if cfg.capsule_mode != config::CapsuleMode::Off {
+            if cfg.capsule_mode == config::CapsuleMode::EdgePeek && same_edge {
                 ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("停靠边缘")
-                            .font(medium_font(13.0))
-                            .color(ink()),
-                    );
-                    ui.add_space(8.0);
-                    let edge_labels: Vec<&str> =
-                        config::CapsuleEdge::ALL.iter().map(|e| e.label()).collect();
-                    let edge_idx = config::CapsuleEdge::ALL
-                        .iter()
-                        .position(|e| *e == cfg.capsule_edge);
-                    if let Some(chosen) = draw_segmented_pill(
-                        ui,
-                        &mut self.motion.capsule_edge_pill,
-                        &edge_labels,
-                        edge_idx,
-                        Vec2::new(76.0, 26.0),
-                        now,
-                        reduced_motion,
-                    ) && let Some(&next_edge) = config::CapsuleEdge::ALL.get(chosen)
-                        && next_edge != cfg.capsule_edge
-                    {
-                        cfg.capsule_edge = next_edge;
-                        *dirty = true;
-                    }
-                    if (cfg.capsule_anchor_x - 0.5).abs() > 0.02 {
-                        ui.add_space(4.0);
-                        if compact_button(ui, "重置居中").clicked() {
-                            cfg.capsule_anchor_x = 0.5;
-                            *dirty = true;
-                        }
-                    }
-                });
-                if cfg.capsule_mode == config::CapsuleMode::EdgePeek && same_edge {
-                    ui.add_space(8.0);
-                    surface_well(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(
-                                    "与跨屏方向同边：已收窄触发区并需停留 140ms 才唤出。",
-                                )
+                surface_well(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("与跨屏方向同边：已收窄触发区并需停留 140ms 才唤出。")
                                 .size(11.8)
                                 .color(AMBER),
-                            );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if compact_button(ui, "换到对侧").clicked() {
-                                    cfg.capsule_edge = match cfg.capsule_edge {
-                                        config::CapsuleEdge::Top => config::CapsuleEdge::Bottom,
-                                        config::CapsuleEdge::Bottom => config::CapsuleEdge::Top,
-                                    };
-                                    *dirty = true;
-                                }
-                            });
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if compact_button(ui, "换到对侧").clicked() {
+                                cfg.capsule_edge = match cfg.capsule_edge {
+                                    config::CapsuleEdge::Top => config::CapsuleEdge::Bottom,
+                                    config::CapsuleEdge::Bottom => config::CapsuleEdge::Top,
+                                };
+                                *dirty = true;
+                            }
                         });
                     });
-                }
-                ui.add_space(8.0);
-                if setting_toggle_row(
-                    ui,
-                    "悬停自动展开快控面板",
-                    "指针停留 160ms 自动展开，移开自动收起；拖动顶栏可自由换位。",
-                    &mut cfg.capsule_hover_expand,
-                ) {
-                    *dirty = true;
-                }
-                ui.add_space(6.0);
-                if setting_toggle_row(
-                    ui,
-                    "跨机事件微提示",
-                    "跨机复制、文件传输完成或临时锁定时，在胶囊短暂弹出提示。",
-                    &mut cfg.capsule_toasts,
-                ) {
-                    *dirty = true;
-                }
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("点击剪贴板条目")
-                            .font(medium_font(13.0))
-                            .color(ink()),
-                    );
-                    ui.add_space(8.0);
-                    let click_labels: Vec<&str> = config::ClipClickAction::ALL
-                        .iter()
-                        .map(|a| a.label())
-                        .collect();
-                    let click_idx = config::ClipClickAction::ALL
-                        .iter()
-                        .position(|a| *a == cfg.clip_click_action);
-                    if let Some(chosen) = draw_segmented_pill(
-                        ui,
-                        &mut self.motion.clip_click_pill,
-                        &click_labels,
-                        click_idx,
-                        Vec2::new(76.0, 26.0),
-                        now,
-                        reduced_motion,
-                    ) && let Some(&next_act) = config::ClipClickAction::ALL.get(chosen)
-                        && next_act != cfg.clip_click_action
-                    {
-                        cfg.clip_click_action = next_act;
-                        *dirty = true;
-                    }
                 });
             }
+            ui.add_space(10.0);
+            self.draw_crossing_feedback(ui, cfg, dirty);
         });
     }
 
@@ -3095,29 +2983,18 @@ if self.section!=Section::Connection && (self.section!=Section::Sharing){
                         if compact_button(ui, "打开面板").clicked() {
                             let _ = self.proxy.send_event(UserEvent::OpenCapsuleScreen);
                         }
+                        if compact_button(ui, "立即息屏").clicked() && !self.ui_preview {
+                            crate::brightness::sleep_display();
+                        }
                     });
                 },
             );
             ui.add_space(2.0);
             ui.label(
-                RichText::new("显示器亮度、对比度、音量、信号源与外设电量统一在胶囊中即时调节。")
+                RichText::new("亮度、对比度、音量、信号源与外设电量在胶囊面板里调。")
                     .size(12.0)
                     .color(muted()),
             );
-            ui.add_space(8.0);
-            surface_well(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
-                    if compact_button(ui, "立即息屏").clicked() && !self.ui_preview {
-                        crate::brightness::sleep_display();
-                    }
-                    if compact_button(ui, "刷新硬件").clicked()
-                        && let Some(service) = &self.brightness
-                    {
-                        service.refresh();
-                    }
-                });
-            });
             ui.add_space(8.0);
             if setting_toggle_row(
                 ui,
@@ -3130,65 +3007,63 @@ if self.section!=Section::Connection && (self.section!=Section::Sharing){
                 }
                 *dirty = true;
             }
-            {
-                ui.add_space(14.0);
-                ui.label(medium_text("跨屏反馈", 14.));
-            }
-            ui.add_space(8.0);
-            if setting_toggle_row(
-                ui,
-                "穿越落点提示",
-                "鼠标穿过屏幕边界时，在落点播放液态突破动画并短暂圈出光标。",
-                &mut cfg.crossing_effect,
-            ) {
-                *dirty = true;
-            }
-            ui.add_space(8.0);
-            if setting_toggle_row(
-                ui,
-                "边缘推挤蓄力光弧",
-                "贴边继续推挤期间，在屏幕边缘显示随推力拱起的液态玻璃光弧。",
-                &mut cfg.edge_tension_effect,
-            ) {
-                *dirty = true;
-            }
-            {
-                ui.add_space(14.0);
-                ui.label(medium_text("防误触与自动锁定", 14.));
-            }
-            ui.add_space(8.0);
-            if setting_toggle_row(
-                ui,
-                "全屏独占应用自动锁在本机",
-                "全屏游戏、全屏视频或演示在前台时自动阻止边缘穿越，离开后恢复。",
-                &mut cfg.auto_lock_fullscreen,
-            ) {
-                *dirty = true;
-            }
-            ui.add_space(8.0);
-            ui.label(
-                RichText::new("按前台应用名自动锁定（逗号分隔，如 Parsec, Valorant）")
-                    .size(12.0)
-                    .color(muted()),
-            );
-            ui.add_space(4.0);
-            let resp = ui.add_sized(
-                Vec2::new(ui.available_width(), 30.0),
-                egui::TextEdit::singleline(&mut self.auto_lock_apps_draft)
-                    .hint_text("留空表示仅按全屏规则；不区分大小写子串匹配")
-                    .margin(egui::Margin::symmetric(10, 6)),
-            );
-            if resp.changed() {
-                cfg.auto_lock_apps = self
-                    .auto_lock_apps_draft
-                    .split([',', '，', ';', '；'])
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                    .collect();
-                *dirty = true;
-            }
         });
+    }
+
+    /// 跨屏时的视觉反馈（放在外观卡里）。
+    fn draw_crossing_feedback(&mut self, ui: &mut egui::Ui, cfg: &mut Config, dirty: &mut bool) {
+        if setting_toggle_row(
+            ui,
+            "穿越落点提示",
+            "鼠标穿过屏幕边界时，在落点播放液态突破动画并短暂圈出光标。",
+            &mut cfg.crossing_effect,
+        ) {
+            *dirty = true;
+        }
+        ui.add_space(8.0);
+        if setting_toggle_row(
+            ui,
+            "边缘推挤蓄力光弧",
+            "贴边继续推挤期间，在屏幕边缘显示随推力拱起的液态玻璃光弧。",
+            &mut cfg.edge_tension_effect,
+        ) {
+            *dirty = true;
+        }
+    }
+
+    /// 自动锁在本机的规则（放在快捷键与锁定卡里）。
+    fn draw_auto_lock(&mut self, ui: &mut egui::Ui, cfg: &mut Config, dirty: &mut bool) {
+        if setting_toggle_row(
+            ui,
+            "全屏独占应用自动锁在本机",
+            "全屏游戏、全屏视频或演示在前台时自动阻止边缘穿越，离开后恢复。",
+            &mut cfg.auto_lock_fullscreen,
+        ) {
+            *dirty = true;
+        }
+        ui.add_space(8.0);
+        ui.label(
+            RichText::new("按前台应用名自动锁定（逗号分隔，如 Parsec, Valorant）")
+                .size(12.0)
+                .color(muted()),
+        );
+        ui.add_space(4.0);
+        let resp = ui.add_sized(
+            Vec2::new(ui.available_width(), 30.0),
+            egui::TextEdit::singleline(&mut self.auto_lock_apps_draft)
+                .hint_text("留空表示仅按全屏规则；不区分大小写子串匹配")
+                .margin(egui::Margin::symmetric(10, 6)),
+        );
+        if resp.changed() {
+            cfg.auto_lock_apps = self
+                .auto_lock_apps_draft
+                .split([',', '，', ';', '；'])
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect();
+            *dirty = true;
+        }
     }
 
     fn draw_startup(&mut self, ui: &mut egui::Ui, cfg: &mut Config, dirty: &mut bool) {
