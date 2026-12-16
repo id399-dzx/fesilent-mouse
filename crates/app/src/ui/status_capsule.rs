@@ -8,6 +8,7 @@
 //! - **展开态（Expanded）**：`656 × 344` 横宽双栏布局（左 62% 跨机剪贴板、右 38% 设备快切与传输），
 //!   零嵌套卡片边框、手绘矢量线框图标、悬停浮现行内操作、键盘全导航（↑/↓/Tab/Enter/Esc）。
 
+use ms_platform::battery::{PeripheralKind, kind_of};
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU32;
 use std::path::PathBuf;
@@ -1588,6 +1589,25 @@ struct CompactEvent {
     drag_stopped: bool,
 }
 
+/// 收起胶囊上直接显示的外设电量（用户要求，2026-12-16）：只取有读数的，低电量在前，最多 3 个。
+fn compact_peripherals(items: &[CapsulePeripheral]) -> Vec<(PeripheralKind, u8)> {
+    let mut shown: Vec<(PeripheralKind, u8, &str)> = items
+        .iter()
+        .filter(|p| !p.wired)
+        .filter_map(|p| {
+            p.percent
+                .map(|pct| (kind_of(&p.name), pct, p.name.as_str()))
+        })
+        .collect();
+    shown.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.cmp(b.2)));
+    shown.into_iter().take(3).map(|(k, p, _)| (k, p)).collect()
+}
+
+/// 每个外设电量标记（图标 + 百分比）占的宽度。
+fn compact_extra_width(count: usize) -> f64 {
+    count as f64 * 46.0
+}
+
 fn compact_width_for(snap: &CapsuleSnapshot, has_transfer: bool) -> f64 {
     let base = if snap.phase == ConnectionPhase::Connected && !snap.locked {
         if snap.active_device_battery.is_some() {
@@ -1602,6 +1622,7 @@ fn compact_width_for(snap: &CapsuleSnapshot, has_transfer: bool) -> f64 {
     } else {
         186.0
     };
+    let base = base + compact_extra_width(compact_peripherals(&snap.peripherals).len());
     if NATIVE_BLUR { base } else { base + 20.0 }
 }
 
@@ -1654,9 +1675,14 @@ fn draw_compact_pill(
                 )
                 .truncate(),
             );
-            if rtt.is_some() || snap.active_device_battery.is_some() {
+            let peripherals = compact_peripherals(&snap.peripherals);
+            if rtt.is_some() || snap.active_device_battery.is_some() || !peripherals.is_empty() {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
+                    // 外设电量：从左到右按电量由低到高（低电量最先看到）。
+                    for (kind, pct) in peripherals.iter().rev() {
+                        draw_compact_peripheral(ui, *kind, *pct, alpha);
+                    }
                     if let Some((pct, charging)) = snap.active_device_battery {
                         draw_capsule_battery(ui, pct, charging, alpha);
                     }
@@ -2037,6 +2063,43 @@ fn restore_previous_foreground_native(window: &Window) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn periph(name: &str, percent: Option<u8>, wired: bool) -> CapsulePeripheral {
+        CapsulePeripheral {
+            name: name.into(),
+            percent,
+            estimated: false,
+            wired,
+            from_peer: false,
+            stale: false,
+        }
+    }
+
+    #[test]
+    fn 收起胶囊上显示外设电量_最多三个_低电量在前() {
+        let items = vec![
+            periph("MX Keys Keyboard", Some(64), false),
+            periph("G316", None, true),
+            periph("MX Master 3S Mouse", Some(15), false),
+            periph("AirPods Pro", Some(80), false),
+            periph("耳机", None, false),
+            periph("Xbox Controller", Some(40), false),
+        ];
+        let shown = compact_peripherals(&items);
+        // 只显示有电量读数的；按电量从低到高，最多 3 个。
+        assert_eq!(
+            shown,
+            vec![
+                (PeripheralKind::Mouse, 15),
+                (PeripheralKind::Gamepad, 40),
+                (PeripheralKind::Keyboard, 64),
+            ]
+        );
+        assert!(compact_peripherals(&[]).is_empty());
+        // 每个电量标记让胶囊变宽，宽度随数量增加。
+        assert!(compact_extra_width(3) > compact_extra_width(1));
+        assert_eq!(compact_extra_width(0), 0.0);
+    }
 
     #[test]
     fn 顶部与底部居中摆放兼容逻辑点与物理像素() {

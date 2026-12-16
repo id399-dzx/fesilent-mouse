@@ -177,7 +177,27 @@ impl App {
             .as_ref()
             .map(|s| s.snapshot())
             .unwrap_or_default();
-        let peripherals = self.combine_peripherals(active_id.as_deref(), panel_state.peripherals);
+        // 胶囊收起时也要显示外设电量：面板还没读过时用广播缓存（5 分钟内的读数），
+        // 并在后台补读一次（refresh_batteries 自带 60 秒节流）。
+        let local = if panel_state.batteries_read {
+            panel_state.peripherals
+        } else {
+            if let Some(service) = &self.brightness {
+                service.refresh_batteries(false);
+            }
+            crate::battery::local_peripherals()
+                .into_iter()
+                .map(|p| ms_platform::battery::Peripheral {
+                    id: p.name.clone(),
+                    name: p.name,
+                    percent: p.percent,
+                    estimated: p.estimated,
+                    wired: p.wired,
+                    stale: false,
+                })
+                .collect()
+        };
+        let peripherals = self.combine_peripherals(active_id.as_deref(), local);
         status_capsule::CapsuleSnapshot {
             dark,
             mode: cfg.capsule_mode,
