@@ -136,6 +136,11 @@
 - **问题**：OAuth 令牌只有 `repo` 时推送工作流改动被拒；`gh auth refresh -s workflow` 显示验证码后要在终端按回车才开始轮询，关掉终端或没回车即授权无效，三轮往返才成功。
 - **修正**：改工作流前先 `gh auth status` 确认 scopes；需要授权时在后台运行 `echo | gh auth refresh -h github.com -s workflow` 并把验证码交给用户在浏览器输入，进程自行等待结果。
 
+### B-21 逐帧改窗口尺寸时要自己同步 GL 画布
+
+- **问题**（胶囊展开 / 收起形变，2026-12-16 逐帧存图）：每帧 `request_inner_size` 后窗口当场变大，但 macOS 上 winit 既不返回新尺寸、也不在本帧发 `Resized`，GL 画布仍是上一帧大小，画出来的外壳只占窗口左下角一块，每帧都慢半拍。
+- **规则**：同一帧里改了窗口尺寸又要立刻绘制的，按缩放比例自己算出像素尺寸并 `gl_surface.resize`，不能等 `Resized`。托盘面板（F-1068）踩过同一类坑。验证动画用预览逐帧存图（`FESILENT_UI_PREVIEW_CAPSULE=morph` + `FESILENT_CAPSULE_FRAMES_DIR`），逐帧看外壳是否填满窗口。
+
 ### B-20 Windows CI 也会编译 ms-platform-macos（含测试）
 
 - **问题**：CI 的 Windows 作业跑 `cargo test --workspace --target x86_64-pc-windows-msvc`，会编译 `ms-platform-macos` 和它的测试。只在 macOS 有实现的模块若没在 `lib.rs` 门控，Windows 上要么报「函数从未使用」（2026-12-14 电量去重），要么测试找不到函数（2026-12-16 文件映射）。本机 `verify.sh` 只对 `ms-platform-windows` 做 Windows 检查，查不出来。

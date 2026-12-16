@@ -20,6 +20,7 @@ pub(super) fn draw_expanded_deck(
     transfer: Option<&ActiveTransferBrief>,
     recent_transfers: &[transfers::HistoryItem],
     alpha: f32,
+    content_alpha: f32,
     file_drop_hover: bool,
     deck_tab: &mut DeckTab,
     expanded_display_id: &mut Option<String>,
@@ -51,6 +52,8 @@ pub(super) fn draw_expanded_deck(
         screen.shrink(10.0)
     };
     paint_frosted_shell(ui.painter(), panel, 22.0, alpha, false);
+    // 外壳之后的内容随形变结束淡入。
+    ui.multiply_opacity(content_alpha);
     if file_drop_hover {
         ui.painter().rect_stroke(
             panel.shrink(2.0),
