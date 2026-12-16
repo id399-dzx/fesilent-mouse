@@ -448,6 +448,19 @@ pub fn configure_capsule(ns_view: *mut c_void) -> bool {
     true
 }
 
+/// 设置 `ns_view` 所在窗口的整体透明度（0–1），连原生毛玻璃与阴影一起，由窗口服务器合成。
+/// 主线程调用，约定同 [`configure_overlay`]。
+pub fn set_window_alpha(ns_view: *mut c_void, alpha: f64) {
+    if ns_view.is_null() {
+        return;
+    }
+    // SAFETY: 按约定，ns_view 为主线程上有效的 NSView*；仅借用不转移所有权。
+    let view = unsafe { &*(ns_view as *const NSView) };
+    if let Some(window) = view.window() {
+        window.setAlphaValue(alpha.clamp(0.0, 1.0));
+    }
+}
+
 /// 胶囊在收起态/微提示态/展开态之间切换时，同步更新底层磨砂玻璃的圆角半径并刷新系统投影。
 pub fn set_capsule_corner_radius(ns_view: *mut c_void, radius: f64) {
     use objc2::runtime::{AnyObject, Bool};
