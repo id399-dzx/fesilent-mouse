@@ -1238,7 +1238,7 @@ impl InputPerformance {
         if self.last_motion_seq.replace(seq) == Some(seq) {
             return;
         }
-        if self.gaps.note(now) {
+        if self.gaps.note_sent(now, sent_us) {
             self.since_resume = Some(0);
         }
         let frame = self.since_resume.map(|n| n.saturating_add(1));
@@ -1297,7 +1297,7 @@ impl InputPerformance {
         // 排队/抖动延迟（绝对单程 ≈ rtt 最小值/2 + 该值）；hitches 为密集移动中 ≥33ms 的停顿。
         tracing::info!(target: "mouseshare::link_perf",
             ?rtt, ?one_way_excess, ?resume_first, ?resume_settled,
-            motion_gaps = ?motion.gaps, hitches = motion.hitches,
+            motion_gaps = ?motion.gaps, hitches = motion.hitches, sender_gaps = motion.pauses,
             resumes = motion.resumes, packets_sent, packets_lost,
             "跨机链路窗口（微秒，分位数为桶上界）");
     }
