@@ -51,7 +51,7 @@ impl NearbyService {
                     (
                         crate::device_model::local_or_detect(),
                         crate::battery::refresh_local(),
-                        crate::battery::refresh_local_peripherals(),
+                        crate::battery::peripherals_for_broadcast(),
                     )
                 })
                 .await
@@ -101,7 +101,7 @@ impl NearbyService {
                     let (latest_bat, latest_periph) = tokio::task::spawn_blocking(|| {
                         (
                             crate::battery::refresh_local(),
-                            crate::battery::refresh_local_peripherals(),
+                            crate::battery::peripherals_for_broadcast(),
                         )
                     })
                     .await

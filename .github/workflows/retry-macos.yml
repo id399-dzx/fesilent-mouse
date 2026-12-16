@@ -1,0 +1,39 @@
+name: Retry macOS when no runner was assigned
+
+# GitHub 的 Apple 芯片构建机容量紧张时，macOS 作业会排队约 15 分钟后以
+# 「The job was not acquired by Runner」被取消，一步都没跑（2026-12-14～16 多次）。
+# 这不是代码问题：这里只在「macOS 作业被取消且 0 步、其余作业都成功」时，
+# 等 5 分钟后重跑失败的作业，最多重试到第 4 次运行。不检出、不执行任何仓库代码。
+on:
+  workflow_run:
+    workflows: ["Build and verify"]
+    types: [completed]
+
+permissions:
+  actions: write
+
+jobs:
+  retry:
+    if: github.event.workflow_run.conclusion != 'success' && github.event.workflow_run.run_attempt < 4
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Re-run when the macOS job never got a runner
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          REPO: ${{ github.repository }}
+        run: |
+          jobs="$(gh api "repos/$REPO/actions/runs/$RUN_ID/jobs" --jq '.jobs[] | "\(.name)|\(.conclusion)|\(.steps | length)"')"
+          echo "$jobs"
+          mac="$(echo "$jobs" | grep '^macOS' || true)"
+          others="$(echo "$jobs" | grep -v '^macOS' | grep -v '^Draft GitHub release' || true)"
+          if [[ "$mac" != *"|cancelled|0" ]]; then
+            echo "macOS 作业不是「未分到构建机」，不重试"; exit 0
+          fi
+          if echo "$others" | grep -v '|success|' | grep -q .; then
+            echo "还有其他作业没成功，不重试（需要人看）"; exit 0
+          fi
+          echo "macOS 未分到构建机，5 分钟后重跑失败作业"
+          sleep 300
+          gh run rerun "$RUN_ID" --failed --repo "$REPO"

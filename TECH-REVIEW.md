@@ -136,6 +136,11 @@
 - **问题**：OAuth 令牌只有 `repo` 时推送工作流改动被拒；`gh auth refresh -s workflow` 显示验证码后要在终端按回车才开始轮询，关掉终端或没回车即授权无效，三轮往返才成功。
 - **修正**：改工作流前先 `gh auth status` 确认 scopes；需要授权时在后台运行 `echo | gh auth refresh -h github.com -s workflow` 并把验证码交给用户在浏览器输入，进程自行等待结果。
 
+### B-20 Windows CI 也会编译 ms-platform-macos（含测试）
+
+- **问题**：CI 的 Windows 作业跑 `cargo test --workspace --target x86_64-pc-windows-msvc`，会编译 `ms-platform-macos` 和它的测试。只在 macOS 有实现的模块若没在 `lib.rs` 门控，Windows 上要么报「函数从未使用」（2026-12-14 电量去重），要么测试找不到函数（2026-12-16 文件映射）。本机 `verify.sh` 只对 `ms-platform-windows` 做 Windows 检查，查不出来。
+- **规则**：在 `platform-macos` 新增模块时，`lib.rs` 里写 `#[cfg(target_os = "macos")]`（纯逻辑想在别的平台跑测试的写 `#[cfg(any(target_os = "macos", test))]` 并保证测试本身不依赖 macOS 实现）；`platform-windows` 同理。
+
 ---
 
 ## C. 低危问题与确认项

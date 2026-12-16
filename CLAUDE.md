@@ -92,6 +92,7 @@ app/网络层的**真机功能验证**仍归 H-2 批次（T-501/T-701）；但"�
 **验证（R1）**
 - 提交前只用 `bash scripts/verify.sh`；报告「通过」「CI 绿」必须引用本轮实际命令输出或 `gh run view` 结果，不得转述推测（事件 1、2、3）。
 - 改动着色器、GL 窗口、浮层时，额外本机预览冒烟（`FESILENT_UI_PREVIEW=mac` + 演示变量），日志里不得有 `GL error` / `不可用`（事件 6，TECH-REVIEW B-16）。
+- 改动界面时，改前改后各跑一次 `python3 scripts/ui-snapshots.py capture 标签`，再 `compare 旧 新`：只允许预期内的页面变化，并检查差异图（F-1072）。
 
 **跨机功能先对齐场景（R2，R6）**
 - 涉及两台电脑的功能（拖放、剪贴板、键鼠、反馈提示等）动手前，按 `.claude/skills/cross-machine-feature` 列出「物理键鼠所在端 × 方向 × 两端系统」场景矩阵，并从现有日志确认用户实际落在哪一格；一期必须覆盖用户当前所在格（事件 7、14）。

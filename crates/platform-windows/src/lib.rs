@@ -14,6 +14,7 @@ pub mod event_decode;
 #[cfg(any(target_os = "windows", test))]
 pub(crate) mod hidpp;
 pub mod keymap;
+pub mod mapped_file;
 pub mod system_info;
 
 #[cfg(any(target_os = "windows", test))]

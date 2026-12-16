@@ -1,6 +1,5 @@
 //! tracing 日志初始化：stderr + 按天滚动文件（SPEC.md §4/§7）。
-//! 保留 7 天滚动由 tracing-appender 的 Rotation::DAILY + 后续清理任务保障
-//! （清理在 T-702 浸泡工具中实现，当前先按天分文件）。
+//! 按天分文件，只保留最近 7 个（启动时与每天换文件时由 tracing-appender 清理，F-1072）。
 
 use std::path::{Path, PathBuf};
 
@@ -23,10 +22,25 @@ pub fn default_log_dir() -> Option<PathBuf> {
     }
 }
 
+/// 保留的日志天数（SPEC §4）。
+const KEEP_DAYS: usize = 7;
+
+/// 按天滚动、只保留最近 [`KEEP_DAYS`] 个文件的日志写入器。
+fn file_appender(
+    log_dir: &Path,
+) -> std::io::Result<tracing_appender::rolling::RollingFileAppender> {
+    tracing_appender::rolling::RollingFileAppender::builder()
+        .rotation(tracing_appender::rolling::Rotation::DAILY)
+        .filename_prefix("mouseshare.log")
+        .max_log_files(KEEP_DAYS)
+        .build(log_dir)
+        .map_err(std::io::Error::other)
+}
+
 /// 初始化全局日志。返回的 guard 必须存活到进程结束，否则文件日志会丢尾。
 pub fn init(log_dir: &Path) -> std::io::Result<WorkerGuard> {
     std::fs::create_dir_all(log_dir)?;
-    let file = tracing_appender::rolling::daily(log_dir, "mouseshare.log");
+    let file = file_appender(log_dir)?;
     let (file_writer, guard) = tracing_appender::non_blocking(file);
 
     // RUST_LOG 优先；默认 mouseshare=info（SPEC §7：target 统一以 mouseshare:: 前缀）
@@ -39,4 +53,48 @@ pub fn init(log_dir: &Path) -> std::io::Result<WorkerGuard> {
         .with(fmt::layer().with_ansi(false).with_writer(file_writer))
         .init();
     Ok(guard)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[test]
+    fn 日志只保留最近7个文件() {
+        let dir = std::env::temp_dir().join(format!("fm-logs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for day in 1..=10 {
+            let path = dir.join(format!("mouseshare.log.2020-01-{day:02}"));
+            std::fs::write(&path, b"x").unwrap();
+            // 修改时间按日期递增，清理按新旧判断。
+            let t =
+                std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(day * 86_400);
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(t)
+                .unwrap();
+        }
+        std::fs::write(dir.join("other.txt"), b"keep").unwrap();
+        let _writer = file_appender(&dir).unwrap();
+        let logs: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("mouseshare.log"))
+            .collect();
+        assert!(
+            logs.len() <= KEEP_DAYS,
+            "最多保留 {KEEP_DAYS} 个，实际 {logs:?}"
+        );
+        assert!(
+            !logs.iter().any(|n| n.ends_with("2020-01-01")),
+            "最旧的被删"
+        );
+        assert!(dir.join("other.txt").exists(), "不碰别的文件");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -12,6 +12,8 @@ pub mod brightness;
 pub mod event_decode;
 pub mod inject_state;
 pub mod keymap;
+#[cfg(unix)]
+pub mod mapped_file;
 
 #[cfg(target_os = "macos")]
 pub mod autostart;

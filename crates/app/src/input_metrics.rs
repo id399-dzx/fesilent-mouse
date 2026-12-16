@@ -162,9 +162,12 @@ const PAUSE_GAP: Duration = Duration::from_millis(200);
 #[derive(Debug, Default)]
 pub struct MotionGaps {
     last: Option<Instant>,
+    /// 上一帧的对端发送时刻（会话微秒，u32 回绕）；对端不带时为 None。
+    last_sent: Option<u32>,
     previous_gap: Option<Duration>,
     dense_gaps: LatencyHistogram,
     hitches: u64,
+    pauses: u64,
     resumes: u64,
 }
 
@@ -173,15 +176,32 @@ pub struct MotionGaps {
 pub struct MotionGapSnapshot {
     /// 密集移动之后的下一个到达间隔分布。
     pub gaps: LatencySnapshot,
-    /// 其中 ≥33ms 且 <200ms 的次数。
+    /// 其中 ≥33ms 且 <200ms、且对端发送本身不慢的次数（真正的传输或本机卡顿）。
     pub hitches: u64,
+    /// 同样的长间隔，但对端发送时就隔了这么久：人手停顿或对端自己的捕获停顿，
+    /// 不是传输或本机造成的（F-1072）。要再区分这两者需看对端的 input_perf。
+    pub pauses: u64,
     /// 停手 ≥200ms 后重新开始移动的次数。
     pub resumes: u64,
 }
 
 impl MotionGaps {
-    /// 记一次到达；返回这是否是停手（或会话开始）后的第一帧。
+    /// 记一次到达；返回这是否是停手（或会话开始）后的第一帧。不知道对端发送时刻时用。
+    #[cfg(test)]
     pub fn note(&mut self, now: Instant) -> bool {
+        self.note_sent(now, None)
+    }
+
+    /// 记一次到达，附带对端发送时刻（v10 起每帧都带）。有发送时刻时，长间隔若在对端
+    /// 发送时就已存在，计为人手停顿而不是卡顿。
+    pub fn note_sent(&mut self, now: Instant, sent_us: Option<u32>) -> bool {
+        let sender_gap = match (self.last_sent, sent_us) {
+            (Some(prev), Some(sent)) => {
+                Some(Duration::from_micros(u64::from(sent.wrapping_sub(prev))))
+            }
+            _ => None,
+        };
+        self.last_sent = sent_us;
         let resumed = self
             .last
             .is_none_or(|last| now.saturating_duration_since(last) >= PAUSE_GAP);
@@ -197,7 +217,11 @@ impl MotionGaps {
                 {
                     self.dense_gaps.record(gap);
                     if gap >= HITCH_GAP {
-                        self.hitches += 1;
+                        if sender_gap.is_some_and(|sent| sent >= HITCH_GAP) {
+                            self.pauses += 1;
+                        } else {
+                            self.hitches += 1;
+                        }
                     }
                 }
                 self.previous_gap = Some(gap);
@@ -211,6 +235,7 @@ impl MotionGaps {
         MotionGapSnapshot {
             gaps: self.dense_gaps.take(),
             hitches: std::mem::take(&mut self.hitches),
+            pauses: std::mem::take(&mut self.pauses),
             resumes: std::mem::take(&mut self.resumes),
         }
     }
@@ -271,6 +296,30 @@ mod tests {
         assert_eq!(snapshot.hitches, 1);
         assert_eq!(snapshot.gaps.max_us, 40_000, "只统计密集移动之后的间隔");
         assert_eq!(gaps.take(), MotionGapSnapshot::default());
+    }
+
+    #[test]
+    fn 发送端本来就停了的间隔算停顿_发得密到得慢才算卡顿() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let us = |ms: u32| ms * 1_000;
+        let mut gaps = MotionGaps::default();
+        // 密集移动后，对端自己隔了 60ms 才发下一帧（人手停顿）：不算卡顿，记一次停顿。
+        for (arrive, sent) in [(0, 0), (1, 1), (2, 2), (62, 62), (63, 63)] {
+            gaps.note_sent(at(arrive), Some(us(sent)));
+        }
+        // 对端每 1ms 发一帧，但第 5 帧晚到 45ms（网络或本机）：算一次卡顿。
+        for (arrive, sent) in [(500, 400), (501, 401), (502, 402), (547, 403), (548, 404)] {
+            gaps.note_sent(at(arrive), Some(us(sent)));
+        }
+        let snapshot = gaps.take();
+        assert_eq!(snapshot.hitches, 1, "只有发得密、到得慢的那次");
+        assert_eq!(snapshot.pauses, 1, "人手停顿单独计");
+        // 旧版对端不带发送时刻：沿用只看到达间隔的近似。
+        for ms in [1_000, 1_001, 1_002, 1_042] {
+            gaps.note_sent(at(ms), None);
+        }
+        assert_eq!(gaps.take().hitches, 1);
     }
 
     #[test]

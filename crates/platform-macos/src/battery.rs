@@ -165,7 +165,7 @@ mod imp {
             scan(c"AppleDeviceManagementHIDEventService", &mut out);
             scan(c"IOHIDDevice", &mut out);
             let out = dedupe(out);
-            tracing::info!(target: "mouseshare::battery", count = out.len(), "电量：读取完成");
+            tracing::debug!(target: "mouseshare::battery", count = out.len(), "电量：读取完成");
             out
         }
     }

@@ -2,7 +2,7 @@
 //!
 //! - macOS 走 IOKit `IOPSCopyPowerSourcesInfo`（Mac mini 等无电池台式机返回 `None`）；
 //! - Windows 走 `GetSystemPowerStatus`（无电池台式机返回 `None`）；
-//! - 后台线程每 25 秒更新一次原子缓存，UI 渲染线程只读原子量、零阻塞。
+//! - 本机电池每 25 秒随广播更新；外设电量扫描较重，5 分钟内复用缓存；UI 只读缓存、零阻塞。
 
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -39,6 +39,9 @@ fn read_platform_peripherals() -> Vec<ms_net::PeerPeripheral> {
 
 /// 将外部（如 `BrightnessService`）已采样的外设电量同步进全局缓存，避免重复扫描硬件。
 pub fn update_local_peripherals(items: &[ms_platform::battery::Peripheral]) {
+    *LAST_PERIPHERAL_SCAN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
     let mapped: Vec<ms_net::PeerPeripheral> = items
         .iter()
         .map(|p| ms_net::PeerPeripheral {
@@ -62,8 +65,31 @@ pub fn refresh_local_peripherals() -> Vec<ms_net::PeerPeripheral> {
     latest
 }
 
+/// 外设电量变化很慢，而一次扫描要询问蓝牙与罗技接收器（每个槽位最多等 450 ms）：
+/// 广播用的读数 5 分钟内复用缓存（F-1072，原先每 25 秒扫一遍，一天三千多次）。
+const PERIPHERAL_RESCAN: Duration = Duration::from_secs(300);
+static LAST_PERIPHERAL_SCAN: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+
+fn needs_rescan(last: Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    last.is_none_or(|t| now.saturating_duration_since(t) >= PERIPHERAL_RESCAN)
+}
+
+/// 广播用：缓存不超过 5 分钟就直接用，否则重新扫描（界面手动刷新仍会立即扫描）。
+pub fn peripherals_for_broadcast() -> Vec<ms_net::PeerPeripheral> {
+    let now = std::time::Instant::now();
+    let mut last = LAST_PERIPHERAL_SCAN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if needs_rescan(*last, now) {
+        *last = Some(now);
+        drop(last);
+        return refresh_local_peripherals();
+    }
+    drop(last);
+    local_peripherals()
+}
+
 /// 读取最近缓存的本机无线外设电量。
-#[allow(dead_code)]
 pub fn local_peripherals() -> Vec<ms_net::PeerPeripheral> {
     peripherals_store()
         .lock()
@@ -130,6 +156,26 @@ pub fn spawn_local_monitor() {
                 std::thread::sleep(Duration::from_secs(25));
             }
         });
+}
+
+#[cfg(test)]
+mod scan_tests {
+    use super::*;
+
+    #[test]
+    fn 外设电量广播用缓存_超过5分钟才重新扫描() {
+        let now = std::time::Instant::now();
+        assert!(needs_rescan(None, now), "从未扫过：扫");
+        assert!(
+            !needs_rescan(Some(now - Duration::from_secs(25)), now),
+            "25 秒前扫过：不扫"
+        );
+        assert!(!needs_rescan(Some(now - Duration::from_secs(299)), now));
+        assert!(
+            needs_rescan(Some(now - Duration::from_secs(300)), now),
+            "满 5 分钟：扫"
+        );
+    }
 }
 
 #[cfg(test)]
