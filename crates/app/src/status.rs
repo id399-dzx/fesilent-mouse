@@ -199,6 +199,9 @@ impl ConnStatus {
         }
         self.connected.store(on, Ordering::Relaxed);
         if !on {
+            // A queued Windows shelf send belongs to the current session only.
+            #[cfg(windows)]
+            self.take_shelf_send();
             *self
                 .peer_fingerprint
                 .lock()
@@ -419,6 +422,7 @@ impl ConnStatus {
             .clone()
     }
 
+    #[cfg(not(windows))]
     pub fn queue_shelf_send(&self, paths: Vec<std::path::PathBuf>) {
         if paths.is_empty() {
             return;
@@ -429,6 +433,27 @@ impl ConnStatus {
             .extend(paths);
     }
 
+    #[cfg(windows)]
+    pub fn queue_for_peer(&self, expected: [u8; 32], paths: Vec<std::path::PathBuf>) -> bool {
+        let mut outbox = self
+            .shelf_send_outbox
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if paths.is_empty() || !self.connected() || self.peer_fingerprint() != Some(expected) {
+            return false;
+        }
+        outbox.extend(paths);
+        true
+    }
+
+    #[cfg(windows)]
+    pub fn shelf_pending(&self) -> bool {
+        !self
+            .shelf_send_outbox
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+    }
     pub fn take_shelf_send(&self) -> Vec<std::path::PathBuf> {
         std::mem::take(
             &mut *self
@@ -573,7 +598,23 @@ impl ConnStatus {
         list
     }
 
-    /// 按设备完整指纹（hex）查找局域网广播中对应设备的实时电量 `(百分比, 是否充电)`。
+    /// 排除与本机建立会话的对端，只屏蔽正在与其他电脑互控的设备。
+    #[cfg(windows)]
+    pub fn peer_busy(&self, fingerprint: &str) -> bool {
+        if self.connected()
+            && self.peer_fingerprint().is_some_and(|fp| {
+                ms_core::topology::DeviceId::from_fingerprint(fp).to_string() == fingerprint
+            })
+        {
+            return false;
+        }
+        self.nearby
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .any(|p| p.busy && !p.device_id.is_empty() && fingerprint.starts_with(&p.device_id))
+    }
+    /// 根据已保存设备的指纹读取其广播电量。
     pub fn battery_for_fingerprint(&self, fingerprint_hex: &str) -> Option<(u8, bool)> {
         if fingerprint_hex.is_empty() {
             return None;
@@ -760,6 +801,20 @@ mod tests {
         assert!(!s.connected());
         assert_eq!(s.rtt_ms(), None);
         assert_eq!(s.summary(), "○ 未连接 · 断连 0");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn shelf_queue_does_not_cross_sessions() {
+        let s = ConnStatus::new();
+        s.set_peer_fingerprint([1; 32]);
+        s.set_connected(true);
+        assert!(!s.queue_for_peer([2; 32], vec!["wrong".into()]));
+        assert!(s.queue_for_peer([1; 32], vec!["local".into()]));
+        assert!(s.shelf_pending());
+        s.set_connected(false);
+        assert!(s.take_shelf_send().is_empty());
+        assert!(!s.queue_for_peer([1; 32], vec!["late".into()]));
     }
 
     #[test]

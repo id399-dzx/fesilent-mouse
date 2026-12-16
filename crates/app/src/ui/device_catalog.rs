@@ -43,7 +43,10 @@ impl App {
                     ui.label(medium_text("我的设备", 16.0));
                     tag_pill(
                         ui,
-                        &format!("{} 台", cfg.devices.records.len()),
+                        &format!(
+                            "{} 台",
+                            cfg.devices.records.len() + usize::from(cfg!(windows))
+                        ),
                         muted(),
                         track(),
                     );
@@ -59,14 +62,22 @@ impl App {
                         if add_resp.clicked() {
                             self.add_saved_device(cfg, dirty);
                         }
+                        #[cfg(windows)]
+                        if self.first_pairing(cfg) && compact_button(ui, "外设电量").clicked() {
+                            let _ = self.proxy.send_event(UserEvent::OpenCapsuleScreen);
+                        }
                     });
                 },
             );
             ui.add_space(2.0);
             ui.label(
-                RichText::new("点「连接」切换目标；点「编辑」修改名称、方位与对齐。")
-                    .size(12.5)
-                    .color(muted()),
+                RichText::new(if cfg!(windows) && cfg.devices.records.is_empty() {
+                    "点“添加设备”，在两台电脑上核对配对码。"
+                } else {
+                    "点「连接」切换目标；点「编辑」修改名称、方位与对齐。"
+                })
+                .size(12.5)
+                .color(muted()),
             );
             ui.add_space(10.0);
             self.draw_local_device_row(ui, cfg, dirty);
@@ -224,10 +235,23 @@ impl App {
                         ui.spacing_mut().item_spacing.x = 10.0;
                         device_glyph(ui, form, false);
                         ui.vertical(|ui| {
+                            if cfg!(windows) {
+                                ui.set_width((ui.available_width() - 88.).max(90.));
+                            }
                             ui.spacing_mut().item_spacing.y = 2.0;
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0;
-                                ui.add(egui::Label::new(medium_text(&name, 14.0)).truncate());
+                                if cfg!(windows) {
+                                    let w = (ui.available_width() - 119.).max(50.);
+                                    ui.allocate_ui(Vec2::new(w, 20.), |ui| {
+                                        ui.add(
+                                            egui::Label::new(medium_text(&name, 14.)).truncate(),
+                                        )
+                                        .on_hover_text(&name);
+                                    });
+                                } else {
+                                    ui.add(egui::Label::new(medium_text(&name, 14.0)).truncate());
+                                }
                                 tag_pill(ui, "本机", PURPLE, Color32::WHITE);
                                 if let Some((pct, charging)) = crate::battery::local() {
                                     battery_inline_pill(ui, pct, charging);
@@ -243,7 +267,20 @@ impl App {
                             if computer != name {
                                 parts.push(format!("电脑名 {computer}"));
                             }
-                            ui.label(RichText::new(parts.join(" · ")).size(12.0).color(muted()));
+                            if cfg!(windows) {
+                                let detail = parts.join(" · ");
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&detail).size(12.).color(muted()),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(detail);
+                            } else {
+                                ui.label(
+                                    RichText::new(parts.join(" · ")).size(12.0).color(muted()),
+                                );
+                            }
                         });
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if compact_button(ui, if editing { "完成" } else { "重命名" }).clicked()
@@ -358,13 +395,26 @@ impl App {
                     battery_inline_pill(ui, pct, charging);
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    #[cfg(windows)]
+                    let blocked = self.switch_blocked(&record.fingerprint);
+                    #[cfg(not(windows))]
+                    let blocked: Option<&str> = None;
                     let btn_label = if selected { "重连" } else { "连接" };
+                    #[cfg(windows)]
+                    let btn_label = if blocked == Some(windows_ui::BUSY) {
+                        "使用中"
+                    } else {
+                        btn_label
+                    };
                     if ui
-                        .add_enabled_ui(!transferring && record.placement.is_some(), |ui| {
-                            compact_button(ui, btn_label)
-                        })
+                        .add_enabled_ui(
+                            blocked.is_none() && !transferring && record.placement.is_some(),
+                            |ui| compact_button(ui, btn_label),
+                        )
                         .inner
-                        .on_disabled_hover_text(if transferring {
+                        .on_disabled_hover_text(if let Some(reason) = blocked {
+                            reason
+                        } else if transferring {
                             "请先完成或取消文件传输。"
                         } else {
                             "请先在「编辑」里设置屏幕方位。"
@@ -802,6 +852,16 @@ impl App {
         let pair_target = self.handle.status.pair_target();
         // 当前连接 → 已配对 → 可连接 → 使用中，同组按名称。
         let mut peers = peers;
+        if cfg!(windows) {
+            peers.retain(|p| {
+                p.device_id.is_empty()
+                    || !cfg
+                        .devices
+                        .records
+                        .iter()
+                        .any(|r| r.fingerprint.starts_with(&p.device_id))
+            });
+        }
         peers.sort_by_key(|peer| {
             let current = connected_fp
                 .as_deref()
@@ -819,7 +879,14 @@ impl App {
                 Layout::left_to_right(Align::Center),
                 |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
-                    ui.label(medium_text("附近的设备", 16.0));
+                    ui.label(medium_text(
+                        if cfg!(windows) {
+                            "附近未配对的设备"
+                        } else {
+                            "附近的设备"
+                        },
+                        16.0,
+                    ));
                     tag_pill(ui, &format!("{} 台", peers.len()), muted(), track());
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let (text, color) = if running {
@@ -850,7 +917,7 @@ impl App {
             ui.add_space(2.0);
             ui.label(
                 RichText::new(
-                    "同一局域网里打开了 Fesilent Mouse 的电脑会出现在这里；配对需两台各点一次并核对配对码。",
+if cfg!(windows){"在两台电脑上打开 Fesilent Mouse，选择配对并核对配对码。"}else{"同一局域网里打开了 Fesilent Mouse 的电脑会出现在这里；配对需两台各点一次并核对配对码。"},
                 )
                 .size(12.5)
                 .color(muted()),
@@ -859,10 +926,10 @@ impl App {
             if peers.is_empty() {
                 surface_well(ui, |ui| {
                     ui.label(
-                        RichText::new(if running {
+                        RichText::new(if cfg!(windows)&&running{"尚未发现未配对设备。可在高级连接与配对里填写 IP。"}else if running {
                             "暂未发现其他设备。请在另一台电脑上打开 Fesilent Mouse 并启用互控；路由器开启 AP 隔离或不在同一网段时，请在下方「高级连接与配对」里填写 IP。"
                         } else {
-                            "互控已暂停，暂不搜索附近设备。"
+if cfg!(windows){"点上方“添加设备”开始搜索。"}else{"互控已暂停，暂不搜索附近设备。"}
                         })
                         .size(12.5)
                         .color(muted()),
@@ -1042,7 +1109,18 @@ impl App {
         }
     }
 
-    fn connect_saved_device(&mut self, cfg: &mut Config, dirty: &mut bool, fingerprint: &str) {
+    pub(in crate::ui) fn connect_saved_device(
+        &mut self,
+        cfg: &mut Config,
+        dirty: &mut bool,
+        fingerprint: &str,
+    ) {
+        #[cfg(windows)]
+        if let Some(reason) = self.switch_blocked(fingerprint) {
+            self.form_error = Some(reason.into());
+            return;
+        }
+        #[cfg(not(windows))]
         if transfers::center().has_active() {
             self.form_error = Some("请先完成或取消文件传输，再切换设备。".into());
             return;

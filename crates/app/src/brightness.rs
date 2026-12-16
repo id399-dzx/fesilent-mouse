@@ -159,6 +159,8 @@ pub struct PanelState {
     pub batteries_loading: bool,
     /// 已至少读过一次外设电量。
     pub batteries_read: bool,
+    #[cfg(windows)]
+    pub local_read: Option<Instant>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -235,7 +237,21 @@ impl BrightnessService {
         let _ = self.tx.send(Command::Refresh);
         let _ = self.battery_tx.send(());
     }
-
+    #[cfg(windows)]
+    pub fn refresh_batteries(&self, force: bool) {
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        if state.batteries_loading
+            || (!force
+                && state
+                    .local_read
+                    .is_some_and(|t| t.elapsed() < Duration::from_secs(60)))
+        {
+            return;
+        }
+        state.batteries_loading = self.battery_tx.send(()).is_ok();
+    }
     /// 拖动中：节流写入亮度。
     pub fn drag(&self, id: &str, percent: u8) {
         let _ = self.tx.send(Command::Drag {
@@ -386,6 +402,10 @@ fn battery_worker(
             s.peripherals = peripherals;
             s.batteries_loading = false;
             s.batteries_read = true;
+            #[cfg(windows)]
+            {
+                s.local_read = Some(Instant::now());
+            }
         }
         changed();
     }
@@ -617,6 +637,25 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn battery_refresh_is_on_demand_and_independent_of_display_reads() {
+        let reads = Arc::new(Mutex::new(0));
+        let counter = reads.clone();
+        let service = BrightnessService::spawn(
+            || Some(Box::new(Fake::default())),
+            move || Some(Box::new(FakeBatteries(counter))),
+            || {},
+        );
+        service.refresh_batteries(false);
+        wait(|| service.snapshot().local_read.is_some());
+        service.refresh_batteries(false);
+        assert!(!service.snapshot().batteries_loading);
+        assert_eq!(*reads.lock().unwrap(), 1);
+        service.refresh_batteries(true);
+        wait(|| *reads.lock().unwrap() == 2);
+        assert!(service.snapshot().displays.is_empty());
+    }
     #[test]
     fn 刷新同时读外设电量_不阻塞亮度() {
         let reads = Arc::new(Mutex::new(0));

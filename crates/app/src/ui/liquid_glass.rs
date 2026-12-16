@@ -1441,6 +1441,22 @@ impl LiquidGlassEngine {
                         0.14,
                         0.13,
                     ),
+                    GlassButtonStyle::Clear
+                    | GlassButtonStyle::CompactClear
+                    | GlassButtonStyle::Link
+                        if cfg!(windows) && super::theme::is_dark() =>
+                    {
+                        (
+                            0.90 - 0.16 * saturate(press_val),
+                            [0.17, 0.20, 0.29],
+                            [0.22, 0.25, 0.35],
+                            0.24,
+                            17.0,
+                            0.03,
+                            0.06,
+                            0.04,
+                        )
+                    }
                     GlassButtonStyle::Clear => (
                         (0.62 - 0.24 * saturate(press_val + if hovered { 0.22 } else { 0.0 }))
                             .clamp(0.24, 0.68),

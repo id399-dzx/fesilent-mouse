@@ -371,6 +371,7 @@ pub fn snapshot() -> Vec<Entry> {
 }
 
 /// 清空普通历史（保留已收藏条目与常用短语）。
+#[cfg(not(windows))]
 pub fn clear() {
     {
         let mut items = lock_items();
@@ -379,6 +380,16 @@ pub fn clear() {
     persist_all();
 }
 
+#[cfg(windows)]
+pub fn clear_confirmed(ids: &[u64]) {
+    // Preserve entries received or pinned while the dialog was open.
+    retain_unconfirmed(&mut lock_items(), ids);
+    persist_all();
+}
+#[cfg(windows)]
+fn retain_unconfirmed(entries: &mut Vec<Entry>, ids: &[u64]) {
+    entries.retain(|e| e.pinned || !ids.contains(&e.id));
+}
 /// 按关键词匹配条目（不区分大小写，覆盖摘要、正文、备注、域名、颜色值）。
 pub fn matches_query(entry: &Entry, raw_query: &str) -> bool {
     let q = raw_query.trim().to_lowercase();
@@ -1034,6 +1045,27 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
 
+    #[test]
+    #[cfg(windows)]
+    fn clear_preserves_pins_and_entries_arriving_during_confirmation() {
+        let mut items = Vec::new();
+        for (i, label) in ["keep", "remove", "arrived"].into_iter().enumerate() {
+            assert!(record_into(
+                &mut items,
+                10,
+                &ClipboardContent::Text(label.into()),
+                false,
+                1000 + i as u64
+            ));
+        }
+        let confirmed = [items[1].id, items[2].id];
+        items[2].pinned = true;
+        retain_unconfirmed(&mut items, &confirmed);
+        assert_eq!(
+            items.iter().map(|e| e.preview.as_str()).collect::<Vec<_>>(),
+            ["arrived", "keep"]
+        );
+    }
     #[test]
     fn 记录_去重_截断_回填口径() {
         let mut items = Vec::new();

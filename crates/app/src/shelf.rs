@@ -162,6 +162,7 @@ pub fn path_by_id(id: u64) -> Option<PathBuf> {
 }
 
 /// 取出全部有效非目录文件路径（用于一键全部发往对端）。
+#[cfg(not(windows))]
 pub fn all_sendable_paths() -> Vec<PathBuf> {
     let items = STORE.items.lock().unwrap_or_else(|e| e.into_inner());
     items
