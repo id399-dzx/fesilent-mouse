@@ -744,6 +744,49 @@ fn find_macos_pingfang() -> Option<std::path::PathBuf> {
 }
 
 /// 注入系统 CJK 字体（方案 1：PingFang SC Regular/Medium + SF Pro + SF Mono；Windows 使用微软雅黑 + Segoe UI + Consolas）。
+/// 整个进程只读一次字体文件，各窗口共用同一份只读字节（F-1072）。
+///
+/// egui 遇到「自有」字体数据会再复制一份；PingFang.ttc 有 78 MB，原先每个窗口
+/// 正文、中等字重各一份再各被复制一次，两个窗口合计约 600 MB 常驻内存。
+/// 这里把字节常驻为 `&'static`，交给 egui 的借用路径，不再复制。
+fn shared_font_bytes(path: &std::path::Path) -> Option<&'static [u8]> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<std::path::PathBuf, &'static [u8]>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(bytes) = map.get(path) {
+        return Some(*bytes);
+    }
+    let bytes = map_font_file(path)
+        .or_else(|| Some(&*Box::leak(std::fs::read(path).ok()?.into_boxed_slice())))?;
+    map.insert(path.to_path_buf(), bytes);
+    Some(bytes)
+}
+
+/// 优先只读映射字体文件（系统按需分页、可回收）；映射不可用时由调用方退回整读。
+fn map_font_file(path: &std::path::Path) -> Option<&'static [u8]> {
+    #[cfg(target_os = "macos")]
+    {
+        ms_platform_macos::mapped_file::map_readonly(path)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        ms_platform_windows::mapped_file::map_readonly(path)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+fn shared_font(path: &str, index: u32) -> Option<Arc<egui::FontData>> {
+    let mut font = egui::FontData::from_static(shared_font_bytes(std::path::Path::new(path))?);
+    font.index = index;
+    Some(Arc::new(font))
+}
+
 fn install_cjk_font(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
     let medium_family = egui::FontFamily::Name("medium".into());
@@ -756,21 +799,15 @@ fn install_cjk_font(ctx: &egui::Context) {
     // 1. 优先加载系统西文 UI 字体与等宽字体
     #[cfg(target_os = "macos")]
     {
-        if let Ok(bytes) = std::fs::read("/System/Library/Fonts/SFNS.ttf") {
-            fonts.font_data.insert(
-                "system-ui".to_owned(),
-                Arc::new(egui::FontData::from_owned(bytes)),
-            );
+        if let Some(font) = shared_font("/System/Library/Fonts/SFNS.ttf", 0) {
+            fonts.font_data.insert("system-ui".to_owned(), font);
             if let Some(f) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
                 f.insert(0, "system-ui".to_owned());
             }
             medium_list.insert(0, "system-ui".to_owned());
         }
-        if let Ok(bytes) = std::fs::read("/System/Library/Fonts/SFNSMono.ttf") {
-            fonts.font_data.insert(
-                "system-mono".to_owned(),
-                Arc::new(egui::FontData::from_owned(bytes)),
-            );
+        if let Some(font) = shared_font("/System/Library/Fonts/SFNSMono.ttf", 0) {
+            fonts.font_data.insert("system-mono".to_owned(), font);
             if let Some(f) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
                 f.insert(0, "system-mono".to_owned());
             }
@@ -778,29 +815,20 @@ fn install_cjk_font(ctx: &egui::Context) {
     }
     #[cfg(target_os = "windows")]
     {
-        if let Ok(bytes) = std::fs::read("C:\\Windows\\Fonts\\segoeui.ttf") {
-            fonts.font_data.insert(
-                "system-ui".to_owned(),
-                Arc::new(egui::FontData::from_owned(bytes)),
-            );
+        if let Some(font) = shared_font("C:\\Windows\\Fonts\\segoeui.ttf", 0) {
+            fonts.font_data.insert("system-ui".to_owned(), font);
             if let Some(f) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
                 f.insert(0, "system-ui".to_owned());
             }
         }
-        if let Ok(bytes) = std::fs::read("C:\\Windows\\Fonts\\segoeuib.ttf") {
-            fonts.font_data.insert(
-                "system-ui-medium".to_owned(),
-                Arc::new(egui::FontData::from_owned(bytes)),
-            );
+        if let Some(font) = shared_font("C:\\Windows\\Fonts\\segoeuib.ttf", 0) {
+            fonts.font_data.insert("system-ui-medium".to_owned(), font);
             medium_list.insert(0, "system-ui-medium".to_owned());
         } else if fonts.font_data.contains_key("system-ui") {
             medium_list.insert(0, "system-ui".to_owned());
         }
-        if let Ok(bytes) = std::fs::read("C:\\Windows\\Fonts\\consola.ttf") {
-            fonts.font_data.insert(
-                "system-mono".to_owned(),
-                Arc::new(egui::FontData::from_owned(bytes)),
-            );
+        if let Some(font) = shared_font("C:\\Windows\\Fonts\\consola.ttf", 0) {
+            fonts.font_data.insert("system-mono".to_owned(), font);
             if let Some(f) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
                 f.insert(0, "system-mono".to_owned());
             }
@@ -849,10 +877,10 @@ fn install_cjk_font(ctx: &egui::Context) {
 
     let mut loaded_path = None;
     for ((regular_path, regular_index), medium_spec) in cjk_candidates {
-        let Ok(regular_bytes) = std::fs::read(&regular_path) else {
+        let Some(regular_bytes) = shared_font_bytes(&regular_path) else {
             continue;
         };
-        let mut regular_font = egui::FontData::from_owned(regular_bytes);
+        let mut regular_font = egui::FontData::from_static(regular_bytes);
         regular_font.index = regular_index;
         let regular_arc = Arc::new(regular_font);
         fonts
@@ -867,13 +895,9 @@ fn install_cjk_font(ctx: &egui::Context) {
 
         let mut medium_loaded = false;
         if let Some((medium_path, medium_index)) = medium_spec {
-            let medium_bytes = if medium_path == regular_path {
-                Some(regular_arc.font.clone().into_owned())
-            } else {
-                std::fs::read(&medium_path).ok()
-            };
-            if let Some(bytes) = medium_bytes {
-                let mut medium_font = egui::FontData::from_owned(bytes);
+            // 同一个 .ttc 里的另一字重：共用同一份字节，只换字形索引。
+            if let Some(bytes) = shared_font_bytes(&medium_path) {
+                let mut medium_font = egui::FontData::from_static(bytes);
                 medium_font.index = medium_index;
                 fonts
                     .font_data
@@ -3504,6 +3528,27 @@ fn spawn_transfer_watcher(proxy: EventLoopProxy<UserEvent>, status: Arc<ConnStat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn 字体文件只读一次_各窗口共用同一份字节() {
+        let dir = std::env::temp_dir().join(format!("fm-font-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("font.bin");
+        std::fs::write(&path, vec![7u8; 4096]).unwrap();
+        let a = shared_font_bytes(&path).unwrap();
+        // 第二个窗口拿到的是第一次读入（或映射）的同一块内存。
+        let b = shared_font_bytes(&path).unwrap();
+        assert!(std::ptr::eq(a, b), "两次取到的应是同一块内存");
+        assert_eq!(b.len(), 4096);
+        assert!(b.iter().all(|&x| x == 7));
+        assert!(shared_font_bytes(&dir.join("missing.ttc")).is_none());
+        // 借用的字体数据交给 egui 时不会再复制（Cow::Borrowed）。
+        let font = shared_font(path.to_str().unwrap(), 3).unwrap();
+        assert!(matches!(font.font, std::borrow::Cow::Borrowed(_)));
+        assert_eq!(font.index, 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     #[allow(clippy::unwrap_used)]
