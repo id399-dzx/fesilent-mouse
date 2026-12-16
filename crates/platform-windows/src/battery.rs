@@ -361,7 +361,7 @@ mod imp {
             let mut out: Vec<Peripheral> = readings.into_iter().map(|(r, _)| r).collect();
             out.extend(hid);
             out.sort_by(|a, b| a.name.cmp(&b.name));
-            tracing::info!(target: "mouseshare::battery", count = out.len(), "电量：读取完成");
+            tracing::debug!(target: "mouseshare::battery", count = out.len(), "电量：读取完成");
             out
         }
     }

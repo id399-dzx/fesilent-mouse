@@ -1172,6 +1172,47 @@ struct InputPerformance {
     resume_settled: LatencyHistogram,
     /// 距最近一次恢复已到达的帧数（含首帧）；None 表示本次恢复的统计已完成或尚未恢复。
     since_resume: Option<u8>,
+    /// 平静窗口的定时心跳日志。
+    heartbeat: LogHeartbeat,
+}
+
+/// 一个 5 秒窗口里决定是否值得记日志的链路指标（F-1072：平静窗口不写，避免每天上万行）。
+#[derive(Clone, Copy)]
+struct LinkWindow {
+    rtt: crate::input_metrics::LatencySnapshot,
+    one_way_excess: crate::input_metrics::LatencySnapshot,
+    resume_first: crate::input_metrics::LatencySnapshot,
+    hitches: u64,
+    packets_lost: u64,
+}
+
+impl LinkWindow {
+    /// 往返超过 50 ms、单程排队超过 30 ms、停手后首帧超过 50 ms、有卡顿或丢包：值得记录。
+    fn noteworthy(&self) -> bool {
+        self.hitches > 0
+            || self.packets_lost > 0
+            || self.rtt.max_us > 50_000
+            || self.one_way_excess.p95_upper_us > 30_000
+            || self.resume_first.max_us > 50_000
+    }
+}
+
+/// 平静时也每 10 分钟（120 个 5 秒窗口）写一条，保证日志里能看出链路一直在、基线是多少。
+#[derive(Default)]
+struct LogHeartbeat {
+    windows: u32,
+}
+
+impl LogHeartbeat {
+    fn tick(&mut self) -> bool {
+        self.windows += 1;
+        if self.windows >= 120 {
+            self.windows = 0;
+            true
+        } else {
+            false
+        }
+    }
 }
 
 /// 恢复后第几帧视为无线已唤醒的稳定态。
@@ -1235,6 +1276,17 @@ impl InputPerformance {
         let packets_sent = sent_total.saturating_sub(sent_before);
         let packets_lost = lost_total.saturating_sub(lost_before);
         if capture.count == 0 && platform.count == 0 && send.count == 0 && received_moves == 0 {
+            return;
+        }
+        let window = LinkWindow {
+            rtt,
+            one_way_excess,
+            resume_first,
+            hitches: motion.hitches,
+            packets_lost,
+        };
+        // 平静窗口不写日志（原先每 5 秒两行、每天约 2 万行）；有异常或到了 10 分钟心跳才写。
+        if !window.noteworthy() && !self.heartbeat.tick() {
             return;
         }
         tracing::info!(target: "mouseshare::input_perf",
@@ -2473,6 +2525,66 @@ async fn apply(
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    fn snap(max_us: u64) -> crate::input_metrics::LatencySnapshot {
+        crate::input_metrics::LatencySnapshot {
+            count: u64::from(max_us > 0),
+            p50_upper_us: max_us,
+            p95_upper_us: max_us,
+            p99_upper_us: max_us,
+            max_us,
+        }
+    }
+
+    #[test]
+    fn 链路窗口只有异常才写日志_另每十分钟一条心跳() {
+        let calm = LinkWindow {
+            rtt: snap(12_000),
+            one_way_excess: snap(3_000),
+            resume_first: snap(8_000),
+            hitches: 0,
+            packets_lost: 0,
+        };
+        assert!(!calm.noteworthy(), "延迟正常、无卡顿无丢包：不写");
+        assert!(LinkWindow { hitches: 1, ..calm }.noteworthy(), "有卡顿");
+        assert!(
+            LinkWindow {
+                packets_lost: 2,
+                ..calm
+            }
+            .noteworthy(),
+            "有丢包"
+        );
+        assert!(
+            LinkWindow {
+                rtt: snap(80_000),
+                ..calm
+            }
+            .noteworthy(),
+            "往返尖峰"
+        );
+        assert!(
+            LinkWindow {
+                one_way_excess: snap(40_000),
+                ..calm
+            }
+            .noteworthy(),
+            "单程排队"
+        );
+        assert!(
+            LinkWindow {
+                resume_first: snap(60_000),
+                ..calm
+            }
+            .noteworthy(),
+            "停手后首帧慢"
+        );
+        // 5 秒一个窗口：第 120 个（10 分钟）无论如何写一条，其余平静窗口不写。
+        let mut beat = LogHeartbeat::default();
+        let logged: Vec<bool> = (0..240).map(|_| beat.tick()).collect();
+        assert_eq!(logged.iter().filter(|b| **b).count(), 2);
+        assert!(logged[119] && logged[239]);
+    }
 
     fn nearby_peer(id: &str, busy: bool) -> ms_net::PeerInfo {
         ms_net::PeerInfo {
