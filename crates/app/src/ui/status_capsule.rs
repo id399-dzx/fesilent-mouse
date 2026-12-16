@@ -8,6 +8,7 @@
 //! - **展开态（Expanded）**：`656 × 344` 横宽双栏布局（左 62% 跨机剪贴板、右 38% 设备快切与传输），
 //!   零嵌套卡片边框、手绘矢量线框图标、悬停浮现行内操作、键盘全导航（↑/↓/Tab/Enter/Esc）。
 
+use ms_platform::battery::{PeripheralKind, kind_of};
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU32;
 use std::path::PathBuf;
@@ -16,11 +17,14 @@ use std::time::{Duration, Instant};
 
 #[path = "capsule_deck.rs"]
 mod capsule_deck;
+#[path = "capsule_display.rs"]
+mod capsule_display;
 #[path = "capsule_screen.rs"]
 mod capsule_screen;
 #[path = "capsule_widgets.rs"]
 mod capsule_widgets;
 use capsule_deck::*;
+use capsule_display::*;
 use capsule_screen::*;
 pub(super) use capsule_widgets::truncate_chars;
 use capsule_widgets::*;
@@ -284,34 +288,77 @@ pub(super) struct CapsuleSnapshot {
     pub peripherals_loading: bool,
     pub local_read: Option<Instant>,
     pub keep_awake: bool,
+    /// 分辨率 / 刷新率 / 方向 / HDR 与待确认的改动。
+    pub display_modes: crate::display_settings::DisplayState,
 }
 
 /// 胶囊面板回传给 App 执行的动作。
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum CapsuleAction {
     None,
+    /// 切换分辨率 / 刷新率 / 方向 / HDR（15 秒内需确认）。
+    DisplayChange {
+        id: String,
+        change: crate::display_settings::Change,
+    },
+    DisplayKeep,
+    DisplayRevert,
+    OpenSystemDisplays,
     ToggleLock,
     ToggleRunning,
     SelectDevice(String),
     OpenWorkspace,
-    PasteClip { id: u64, plain_text: bool },
-    CopyClip { id: u64, plain_text: bool },
+    PasteClip {
+        id: u64,
+        plain_text: bool,
+    },
+    CopyClip {
+        id: u64,
+        plain_text: bool,
+    },
     DecideTransfer(u64, bool),
     CancelTransfer(u64),
     SendShelfFile(u64),
     SendBatch(Vec<std::path::PathBuf>),
-    MoveAnchor { edge: CapsuleEdge, anchor_x: f32 },
+    MoveAnchor {
+        edge: CapsuleEdge,
+        anchor_x: f32,
+    },
     SetMode(CapsuleMode),
     RefreshDisplays,
     RefreshBatteries,
-    DisplayBrightnessDrag { id: String, percent: u8 },
-    DisplayBrightnessRelease { id: String, percent: u8 },
-    AllDisplaysBrightness { percent: u8, release: bool },
-    DisplayContrastDrag { id: String, percent: u8 },
-    DisplayContrast { id: String, percent: u8 },
-    DisplayVolumeDrag { id: String, percent: u8 },
-    DisplayVolume { id: String, percent: u8 },
-    DisplayInputSource { id: String, code: u16 },
+    DisplayBrightnessDrag {
+        id: String,
+        percent: u8,
+    },
+    DisplayBrightnessRelease {
+        id: String,
+        percent: u8,
+    },
+    AllDisplaysBrightness {
+        percent: u8,
+        release: bool,
+    },
+    DisplayContrastDrag {
+        id: String,
+        percent: u8,
+    },
+    DisplayContrast {
+        id: String,
+        percent: u8,
+    },
+    DisplayVolumeDrag {
+        id: String,
+        percent: u8,
+    },
+    DisplayVolume {
+        id: String,
+        percent: u8,
+    },
+    DisplayInputSource {
+        id: String,
+        code: u16,
+    },
     ToggleKeepAwake,
     SleepDisplay,
 }
@@ -432,6 +479,14 @@ pub(super) struct StatusCapsule {
     pending_input_confirm: Option<(String, u16, Instant)>,
     expand_spring: Spring,
     appear_spring: Spring,
+    /// 正在进行的弹出 / 缩回动画：起点与方向（true = 展开）。
+    pop_anim: Option<(Instant, bool)>,
+    /// 缩回动画结束后要切到的形态（收起成胶囊或隐藏），以及是否已交还焦点。
+    pending_collapse: Option<CapsuleMode>,
+    /// 预览「morph」：自动展开 / 收起的计时起点。
+    preview_morph_start: Option<Instant>,
+    /// 预览逐帧存图的序号。
+    preview_frame: u32,
     last_frame: Instant,
     next_wake: Option<Instant>,
     redraw_pending: bool,
@@ -497,6 +552,10 @@ impl StatusCapsule {
             pending_input_confirm: None,
             expand_spring: Spring::new(0.0),
             appear_spring: Spring::new(0.0),
+            pop_anim: None,
+            pending_collapse: None,
+            preview_morph_start: None,
+            preview_frame: 0,
             last_frame: now,
             next_wake: None,
             redraw_pending: false,
@@ -554,6 +613,13 @@ impl StatusCapsule {
             "compact" => {
                 self.preview_locked = false;
                 self.sync_mode(CapsuleMode::AlwaysVisible);
+            }
+            // 动画检查：收起态 1.5 秒后自动展开，3.5 秒后自动收起；
+            // 配合 FESILENT_CAPSULE_FRAMES_DIR 把形变过程逐帧存图。
+            "morph" => {
+                self.preview_locked = false;
+                self.sync_mode(CapsuleMode::AlwaysVisible);
+                self.preview_morph_start = Some(Instant::now());
             }
             _ => {}
         }
@@ -642,6 +708,8 @@ impl StatusCapsule {
     }
 
     fn enter_expanded(&mut self, grab_focus: bool) {
+        // 缩回途中又要展开：取消缩回，直接从当前样子重新弹出。
+        self.pending_collapse = None;
         self.hover_enter_at = None;
         self.hover_leave_at = None;
         self.selected_idx = 0;
@@ -660,14 +728,30 @@ impl StatusCapsule {
         self.search_query.clear();
         let was_focused = self.focused;
         self.focused = false;
+        if restore_focus || was_focused {
+            restore_previous_foreground_native(&self.window);
+        }
+        if self.stage == Stage::Expanded && self.visible && !self.preview_locked {
+            // 先播缩回动画，结束后再真正切形态（见 finish_collapse）。重复请求不重启动画。
+            if self.pending_collapse.is_none() {
+                self.pop_anim = Some((Instant::now(), false));
+            }
+            self.pending_collapse = Some(mode);
+            self.request_frame();
+            return;
+        }
+        self.finish_collapse(mode);
+    }
+
+    fn finish_collapse(&mut self, mode: CapsuleMode) {
+        self.pending_collapse = None;
+        self.pop_anim = None;
         match mode {
             CapsuleMode::AlwaysVisible => self.enter_stage(Stage::Compact, false),
             CapsuleMode::EdgePeek | CapsuleMode::EventOnly | CapsuleMode::Off => {
                 self.collapse_to_hidden(false);
+                set_capsule_alpha_native(&self.window, 1.0);
             }
-        }
-        if restore_focus || was_focused {
-            restore_previous_foreground_native(&self.window);
         }
     }
 
@@ -701,8 +785,15 @@ impl StatusCapsule {
         if was_hidden {
             self.appear_spring = Spring::new(0.0);
         }
+        // 窗口一次就设到目标尺寸；展开时的弹出效果只靠绘制变换和窗口透明度（见 draw）。
         self.place_anchored(target_size);
         set_capsule_corner_radius_native(&self.window, corner_radius);
+        if stage == Stage::Expanded && !self.preview_locked {
+            self.pop_anim = Some((Instant::now(), true));
+            set_capsule_alpha_native(&self.window, 0.0);
+        } else {
+            set_capsule_alpha_native(&self.window, 1.0);
+        }
         self.visible = true;
         if focus {
             focus_capsule_native(&self.window);
@@ -713,15 +804,15 @@ impl StatusCapsule {
         self.request_frame();
     }
 
-    fn place_anchored(&mut self, size: (f64, f64)) {
+    /// 按锚点摆放并设尺寸；尺寸当场生效时返回新的物理尺寸（此时不会再收到 Resized，
+    /// 调用方若正在绘制，要立即同步 GL 画布，见 TECH-REVIEW B-21）。
+    fn place_anchored(&mut self, size: (f64, f64)) -> Option<winit::dpi::PhysicalSize<u32>> {
         let monitor = self
             .window
             .primary_monitor()
             .or_else(|| self.window.current_monitor())
             .or_else(|| self.window.available_monitors().next());
-        let Some(monitor) = monitor else {
-            return;
-        };
+        let monitor = monitor?;
         let scale = monitor.scale_factor();
         let mpos = monitor.position();
         let msize = monitor.size();
@@ -756,6 +847,15 @@ impl StatusCapsule {
         }
         self.placed_size = Some((w, h));
         self.placed_pos = Some((x, y));
+        // 系统（macOS 的 winit）改尺寸时不一定当场回报新尺寸，这里自己换算出像素尺寸。
+        resize.then(|| {
+            let (pw, ph) = if PHYSICAL_COORDS {
+                (w, h)
+            } else {
+                (w * scale, h * scale)
+            };
+            winit::dpi::PhysicalSize::new(pw.round() as u32, ph.round() as u32)
+        })
     }
 
     fn begin_drag(&mut self) {
@@ -1142,6 +1242,15 @@ impl StatusCapsule {
         }
 
         let now = Instant::now();
+        if let Some(start) = self.preview_morph_start {
+            let t = now.saturating_duration_since(start).as_secs_f32();
+            if t > 3.5 && self.stage == Stage::Expanded {
+                self.collapse(CapsuleMode::AlwaysVisible, false);
+                self.preview_morph_start = None;
+            } else if t > 1.5 && self.stage == Stage::Compact {
+                self.enter_expanded(false);
+            }
+        }
         let dt = now.saturating_duration_since(self.last_frame).as_secs_f32();
         self.last_frame = now;
 
@@ -1158,6 +1267,31 @@ impl StatusCapsule {
             self.appear_spring.x.clamp(0.0, 1.0)
         };
         let stage = self.stage;
+        // 弹出 / 缩回：只做缩放与透明度，不动窗口尺寸。
+        let (pop_scale, pop_alpha, popping) = match self.pop_anim {
+            Some((start, expanding)) => {
+                let dur = if expanding { POP_IN } else { POP_OUT };
+                let t = now.saturating_duration_since(start).as_secs_f32() / dur.as_secs_f32();
+                let (scale, alpha) = pop(t, expanding);
+                if t >= 1.0 {
+                    self.pop_anim = None;
+                    if expanding {
+                        set_capsule_alpha_native(&self.window, 1.0);
+                    } else if let Some(mode) = self.pending_collapse {
+                        self.finish_collapse(mode);
+                        self.request_frame();
+                        return CapsuleAction::None;
+                    }
+                } else if NATIVE_BLUR {
+                    set_capsule_alpha_native(&self.window, f64::from(alpha));
+                }
+                (scale, alpha, t < 1.0)
+            }
+            None => (1.0, 1.0, false),
+        };
+        // macOS 用窗口透明度淡入淡出（连原生毛玻璃一起）；Windows 外壳是自己画的，用绘制透明度。
+        let draw_alpha = if NATIVE_BLUR { 1.0 } else { pop_alpha };
+        let pivot_top = self.edge == CapsuleEdge::Top;
         let toast_clone = self.toast.clone();
 
         let mut action = CapsuleAction::None;
@@ -1219,61 +1353,90 @@ impl StatusCapsule {
             let screen = ctx.screen_rect();
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE.fill(Color32::TRANSPARENT))
-                .show(ctx, |ui| match stage {
-                    Stage::Compact => {
-                        let ev =
-                            draw_compact_pill(ui, screen, snap, active_transfer.as_ref(), appear);
-                        if ev.clicked {
-                            request_expand = true;
-                        }
-                        drag_started |= ev.drag_started;
-                        drag_active |= ev.dragged;
-                        drag_stopped |= ev.drag_stopped;
-                    }
-                    Stage::Toast => {
-                        let clicked = if let Some(toast) = &toast_clone {
-                            draw_toast_pill(ui, screen, toast, now, appear)
+                .show(ctx, |ui| {
+                    // 以胶囊贴着的那条边的中点为支点缩放，像从胶囊里弹出来。
+                    if popping {
+                        let pivot = if pivot_top {
+                            screen.center_top()
                         } else {
-                            draw_compact_pill(ui, screen, snap, active_transfer.as_ref(), appear)
-                                .clicked
+                            screen.center_bottom()
                         };
-                        if clicked {
-                            request_expand = true;
+                        let transform = egui::emath::TSTransform::from_translation(pivot.to_vec2())
+                            * egui::emath::TSTransform::from_scaling(pop_scale)
+                            * egui::emath::TSTransform::from_translation(-pivot.to_vec2());
+                        ui.ctx().set_transform_layer(ui.layer_id(), transform);
+                    } else {
+                        ui.ctx()
+                            .set_transform_layer(ui.layer_id(), egui::emath::TSTransform::IDENTITY);
+                    }
+                    ui.multiply_opacity(draw_alpha);
+                    match stage {
+                        Stage::Compact => {
+                            let ev = draw_compact_pill(
+                                ui,
+                                screen,
+                                snap,
+                                active_transfer.as_ref(),
+                                appear,
+                            );
+                            if ev.clicked {
+                                request_expand = true;
+                            }
+                            drag_started |= ev.drag_started;
+                            drag_active |= ev.dragged;
+                            drag_stopped |= ev.drag_stopped;
                         }
+                        Stage::Toast => {
+                            let clicked = if let Some(toast) = &toast_clone {
+                                draw_toast_pill(ui, screen, toast, now, appear)
+                            } else {
+                                draw_compact_pill(
+                                    ui,
+                                    screen,
+                                    snap,
+                                    active_transfer.as_ref(),
+                                    appear,
+                                )
+                                .clicked
+                            };
+                            if clicked {
+                                request_expand = true;
+                            }
+                        }
+                        Stage::Expanded => {
+                            let out = draw_expanded_deck(
+                                ui,
+                                screen,
+                                snap,
+                                &clips,
+                                active_transfer.as_ref(),
+                                &recent_transfers,
+                                appear,
+                                file_drop_hover,
+                                deck_tab,
+                                expanded_display_id,
+                                pending_input_confirm,
+                                now,
+                                search_open,
+                                search_query,
+                                filter,
+                                selected_idx,
+                                focus_search_once,
+                                adding_phrase,
+                                phrase_draft,
+                                phrase_note,
+                                editing_note,
+                                thumb_cache,
+                            );
+                            action = out.action;
+                            request_collapse = out.collapse;
+                            request_focus = out.focus_input;
+                            drag_started |= out.drag_started;
+                            drag_active |= out.dragged;
+                            drag_stopped |= out.drag_stopped;
+                        }
+                        Stage::Hidden => {}
                     }
-                    Stage::Expanded => {
-                        let out = draw_expanded_deck(
-                            ui,
-                            screen,
-                            snap,
-                            &clips,
-                            active_transfer.as_ref(),
-                            &recent_transfers,
-                            appear,
-                            file_drop_hover,
-                            deck_tab,
-                            expanded_display_id,
-                            pending_input_confirm,
-                            now,
-                            search_open,
-                            search_query,
-                            filter,
-                            selected_idx,
-                            focus_search_once,
-                            adding_phrase,
-                            phrase_draft,
-                            phrase_note,
-                            editing_note,
-                            thumb_cache,
-                        );
-                        action = out.action;
-                        request_collapse = out.collapse;
-                        request_focus = out.focus_input;
-                        drag_started |= out.drag_started;
-                        drag_active |= out.dragged;
-                        drag_stopped |= out.drag_stopped;
-                    }
-                    Stage::Hidden => {}
                 });
         });
 
@@ -1289,6 +1452,11 @@ impl StatusCapsule {
         {
             capture_capsule_png(&self.gl, &self.window, PathBuf::from(path));
             self.captured_once = true;
+        }
+        if popping && let Some(dir) = std::env::var_os("FESILENT_CAPSULE_FRAMES_DIR") {
+            let path = PathBuf::from(dir).join(format!("frame-{:03}.png", self.preview_frame));
+            self.preview_frame += 1;
+            capture_capsule_png(&self.gl, &self.window, path);
         }
         let _ = self.gl_surface.swap_buffers(&self.gl_context);
 
@@ -1317,6 +1485,8 @@ impl StatusCapsule {
 
         let needs_anim = moving_expand
             || moving_appear
+            || popping
+            || self.pop_anim.is_some()
             || self.drag_origin.is_some()
             || self.stage == Stage::Toast
             || active_transfer.is_some();
@@ -1588,6 +1758,42 @@ struct CompactEvent {
     drag_stopped: bool,
 }
 
+/// 展开弹出 / 收起缩回的时长（仿 macOS 控制中心、聚焦搜索的弹出；用户要求，2026-12-16）。
+const POP_IN: Duration = Duration::from_millis(220);
+const POP_OUT: Duration = Duration::from_millis(160);
+
+/// 弹出动画：返回（缩放, 不透明度）。展开从 92% 透明放大到 100%（ease-out 先快后慢），
+/// 收起从 100% 缩到 96% 并淡出（ease-in 先慢后快）。窗口尺寸不动，只做绘制变换，开销极小。
+fn pop(t: f32, expanding: bool) -> (f32, f32) {
+    let t = t.clamp(0.0, 1.0);
+    if expanding {
+        let e = 1.0 - (1.0 - t).powi(3);
+        (0.92 + 0.08 * e, e)
+    } else {
+        let e = t * t;
+        (1.0 - 0.04 * e, 1.0 - e)
+    }
+}
+
+/// 收起胶囊上直接显示的外设电量（用户要求，2026-12-16）：只取有读数的，低电量在前，最多 3 个。
+fn compact_peripherals(items: &[CapsulePeripheral]) -> Vec<(PeripheralKind, u8)> {
+    let mut shown: Vec<(PeripheralKind, u8, &str)> = items
+        .iter()
+        .filter(|p| !p.wired)
+        .filter_map(|p| {
+            p.percent
+                .map(|pct| (kind_of(&p.name), pct, p.name.as_str()))
+        })
+        .collect();
+    shown.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.cmp(b.2)));
+    shown.into_iter().take(3).map(|(k, p, _)| (k, p)).collect()
+}
+
+/// 每个外设电量标记（图标 + 百分比）占的宽度。
+fn compact_extra_width(count: usize) -> f64 {
+    count as f64 * 46.0
+}
+
 fn compact_width_for(snap: &CapsuleSnapshot, has_transfer: bool) -> f64 {
     let base = if snap.phase == ConnectionPhase::Connected && !snap.locked {
         if snap.active_device_battery.is_some() {
@@ -1602,6 +1808,7 @@ fn compact_width_for(snap: &CapsuleSnapshot, has_transfer: bool) -> f64 {
     } else {
         186.0
     };
+    let base = base + compact_extra_width(compact_peripherals(&snap.peripherals).len());
     if NATIVE_BLUR { base } else { base + 20.0 }
 }
 
@@ -1654,9 +1861,14 @@ fn draw_compact_pill(
                 )
                 .truncate(),
             );
-            if rtt.is_some() || snap.active_device_battery.is_some() {
+            let peripherals = compact_peripherals(&snap.peripherals);
+            if rtt.is_some() || snap.active_device_battery.is_some() || !peripherals.is_empty() {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
+                    // 外设电量：从左到右按电量由低到高（低电量最先看到）。
+                    for (kind, pct) in peripherals.iter().rev() {
+                        draw_compact_peripheral(ui, *kind, *pct, alpha);
+                    }
                     if let Some((pct, charging)) = snap.active_device_battery {
                         draw_capsule_battery(ui, pct, charging, alpha);
                     }
@@ -1923,6 +2135,23 @@ fn set_capsule_appearance_dark_native(window: &Window, dark: bool) {
     }
 }
 
+/// 整个胶囊窗口的透明度（macOS：连原生毛玻璃与阴影一起淡入淡出，由系统合成，几乎不耗性能）。
+fn set_capsule_alpha_native(window: &Window, alpha: f64) {
+    #[cfg(target_os = "macos")]
+    {
+        use winit::raw_window_handle::RawWindowHandle;
+        if let Ok(handle) = window.window_handle()
+            && let RawWindowHandle::AppKit(appkit) = handle.as_raw()
+        {
+            ms_platform_macos::window::set_window_alpha(appkit.ns_view.as_ptr(), alpha);
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (window, alpha);
+    }
+}
+
 fn set_capsule_corner_radius_native(window: &Window, radius: f64) {
     #[cfg(target_os = "macos")]
     {
@@ -2037,6 +2266,69 @@ fn restore_previous_foreground_native(window: &Window) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 弹出动画_展开放大淡入_收起缩小淡出() {
+        // 展开：从 92% 透明开始，先快后慢放大到 100% 不透明。
+        let (s0, a0) = pop(0.0, true);
+        assert!((s0 - 0.92).abs() < 1e-4 && a0 == 0.0);
+        let (s1, a1) = pop(1.0, true);
+        assert!((s1 - 1.0).abs() < 1e-4 && (a1 - 1.0).abs() < 1e-4);
+        let (s_mid, a_mid) = pop(0.5, true);
+        assert!(s_mid > 0.98, "ease-out：过半时已接近完成，{s_mid}");
+        assert!(a_mid > 0.85);
+        // 收起：从 100% 缩到 96% 并淡出，先慢后快。
+        let (c0, b0) = pop(0.0, false);
+        assert!((c0 - 1.0).abs() < 1e-4 && (b0 - 1.0).abs() < 1e-4);
+        let (c1, b1) = pop(1.0, false);
+        assert!((c1 - 0.96).abs() < 1e-4 && b1 == 0.0);
+        // 超出范围按两端处理。
+        assert_eq!(pop(2.0, true), pop(1.0, true));
+        assert_eq!(pop(-1.0, false), pop(0.0, false));
+    }
+
+    #[test]
+    fn 弹出时长_展开略长于收起() {
+        assert!(POP_IN > POP_OUT);
+        assert!(POP_IN.as_millis() <= 260 && POP_OUT.as_millis() >= 120);
+    }
+
+    fn periph(name: &str, percent: Option<u8>, wired: bool) -> CapsulePeripheral {
+        CapsulePeripheral {
+            name: name.into(),
+            percent,
+            estimated: false,
+            wired,
+            from_peer: false,
+            stale: false,
+        }
+    }
+
+    #[test]
+    fn 收起胶囊上显示外设电量_最多三个_低电量在前() {
+        let items = vec![
+            periph("MX Keys Keyboard", Some(64), false),
+            periph("G316", None, true),
+            periph("MX Master 3S Mouse", Some(15), false),
+            periph("AirPods Pro", Some(80), false),
+            periph("耳机", None, false),
+            periph("Xbox Controller", Some(40), false),
+        ];
+        let shown = compact_peripherals(&items);
+        // 只显示有电量读数的；按电量从低到高，最多 3 个。
+        assert_eq!(
+            shown,
+            vec![
+                (PeripheralKind::Mouse, 15),
+                (PeripheralKind::Gamepad, 40),
+                (PeripheralKind::Keyboard, 64),
+            ]
+        );
+        assert!(compact_peripherals(&[]).is_empty());
+        // 每个电量标记让胶囊变宽，宽度随数量增加。
+        assert!(compact_extra_width(3) > compact_extra_width(1));
+        assert_eq!(compact_extra_width(0), 0.0);
+    }
 
     #[test]
     fn 顶部与底部居中摆放兼容逻辑点与物理像素() {

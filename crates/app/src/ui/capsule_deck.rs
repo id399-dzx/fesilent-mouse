@@ -124,13 +124,9 @@ pub(super) fn draw_expanded_deck(
 
     // ── 1. 顶部极简导航栏（34pt）：左状态胶囊 | 中「剪贴板 / 屏幕与外设」切换 | 右四枚矢量图标 ──
     let top_bar = Rect::from_min_size(inner.min, Vec2::new(inner.width(), 32.0));
-    // 顶栏背景支持按住拖拽移动胶囊
-    let drag_resp = ui
-        .interact(top_bar, ui.id().with("capsule_header_drag"), Sense::drag())
-        .on_hover_cursor(egui::CursorIcon::Grab);
-    out.drag_started |= drag_resp.drag_started();
-    out.dragged |= drag_resp.dragged();
-    out.drag_stopped |= drag_resp.drag_stopped();
+    // 只有左侧状态徽章能拖动胶囊。整条顶栏都可拖时，页签和图标按钮下面也是拖动区：
+    // 点按钮时手一抖、或切页签后窗口重新定位让光标相对位置变化，都会被当成拖动，
+    // 胶囊跟着光标跑（用户回报，2026-12-16）。
 
     ui.scope_builder(egui::UiBuilder::new().max_rect(top_bar), |ui| {
         ui.horizontal_centered(|ui| {
@@ -160,7 +156,7 @@ pub(super) fn draw_expanded_deck(
                 })
                 .response
                 .interact(Sense::drag())
-                .on_hover_text("按住此处或顶栏任意空白处拖动胶囊位置")
+                .on_hover_text("按住这里拖动胶囊位置")
                 .on_hover_cursor(egui::CursorIcon::Grab);
             out.drag_started |= status_resp.drag_started();
             out.dragged |= status_resp.dragged();

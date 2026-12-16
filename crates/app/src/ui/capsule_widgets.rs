@@ -307,3 +307,96 @@ pub(super) fn round_rgba_corners(src: &[u8], w: u32, h: u32, radius: f32) -> Vec
     }
     out
 }
+
+/// 收起胶囊上的一个外设电量标记：设备小图标 + 百分比；≤20% 用橙色。
+pub(super) fn draw_compact_peripheral(
+    ui: &mut egui::Ui,
+    kind: PeripheralKind,
+    pct: u8,
+    alpha: f32,
+) {
+    let color = if pct <= 20 {
+        Color32::from_rgb(0xe6, 0x6c, 0x49)
+    } else {
+        c_secondary()
+    }
+    .gamma_multiply(alpha);
+    ui.label(
+        RichText::new(format!("{pct}%"))
+            .monospace()
+            .size(10.5)
+            .color(color),
+    );
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(13.0, 13.0), Sense::hover());
+    paint_kind_icon(ui.painter(), rect.center(), kind, color);
+}
+
+/// 设备类别小图标（约 12 像素）：鼠标、键盘、耳机、手柄、其他（电池）。
+pub(super) fn paint_kind_icon(p: &egui::Painter, c: Pos2, kind: PeripheralKind, col: Color32) {
+    let stroke = Stroke::new(1.2_f32, col);
+    match kind {
+        PeripheralKind::Mouse => {
+            p.rect_stroke(
+                Rect::from_center_size(c, Vec2::new(7.0, 11.0)),
+                3.5,
+                stroke,
+                egui::StrokeKind::Middle,
+            );
+            p.line_segment([c + Vec2::new(0.0, -4.0), c + Vec2::new(0.0, -1.5)], stroke);
+        }
+        PeripheralKind::Keyboard => {
+            p.rect_stroke(
+                Rect::from_center_size(c, Vec2::new(12.0, 8.0)),
+                1.5,
+                stroke,
+                egui::StrokeKind::Middle,
+            );
+            for dx in [-3.0_f32, 0.0, 3.0] {
+                p.circle_filled(c + Vec2::new(dx, -1.2), 0.6, col);
+            }
+            p.line_segment([c + Vec2::new(-3.0, 1.8), c + Vec2::new(3.0, 1.8)], stroke);
+        }
+        PeripheralKind::Headphones => {
+            let points: Vec<Pos2> = (0..=10)
+                .map(|i| {
+                    let a = std::f32::consts::PI * (1.0 + i as f32 / 10.0);
+                    c + Vec2::new(5.0 * a.cos(), 5.0 * a.sin() + 1.0)
+                })
+                .collect();
+            p.add(egui::Shape::line(points, stroke));
+            p.rect_filled(
+                Rect::from_center_size(c + Vec2::new(-5.0, 3.0), Vec2::new(2.5, 4.0)),
+                1.0,
+                col,
+            );
+            p.rect_filled(
+                Rect::from_center_size(c + Vec2::new(5.0, 3.0), Vec2::new(2.5, 4.0)),
+                1.0,
+                col,
+            );
+        }
+        PeripheralKind::Gamepad => {
+            p.rect_stroke(
+                Rect::from_center_size(c, Vec2::new(12.0, 7.0)),
+                3.5,
+                stroke,
+                egui::StrokeKind::Middle,
+            );
+            p.line_segment([c + Vec2::new(-4.5, 0.0), c + Vec2::new(-1.5, 0.0)], stroke);
+            p.line_segment(
+                [c + Vec2::new(-3.0, -1.5), c + Vec2::new(-3.0, 1.5)],
+                stroke,
+            );
+            p.circle_filled(c + Vec2::new(3.0, 0.0), 0.8, col);
+        }
+        PeripheralKind::Other => {
+            p.rect_stroke(
+                Rect::from_center_size(c - Vec2::new(0.8, 0.0), Vec2::new(10.0, 6.0)),
+                1.2,
+                stroke,
+                egui::StrokeKind::Middle,
+            );
+            p.line_segment([c + Vec2::new(5.2, -1.2), c + Vec2::new(5.2, 1.2)], stroke);
+        }
+    }
+}

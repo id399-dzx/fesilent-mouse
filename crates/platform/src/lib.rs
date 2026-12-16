@@ -6,6 +6,7 @@
 
 pub mod battery;
 pub mod brightness;
+pub mod display_modes;
 pub mod scroll;
 pub mod smooth_scroll;
 pub mod stub;
@@ -348,6 +349,11 @@ pub trait Platform {
     fn screen_info(&self) -> Result<Box<dyn ScreenInfo>>;
     fn autostart(&self) -> Result<Box<dyn Autostart>>;
     fn secure_store(&self) -> Result<Box<dyn SecureStore>>;
+
+    /// 显示设置（分辨率、刷新率、方向、HDR）；默认不支持。
+    fn display_modes(&self) -> Option<Box<dyn display_modes::DisplayModes>> {
+        None
+    }
 
     /// 外设电量（F-1068 二期）；默认不支持。
     fn batteries(&self) -> Option<Box<dyn battery::Batteries>> {
