@@ -17,11 +17,14 @@ use std::time::{Duration, Instant};
 
 #[path = "capsule_deck.rs"]
 mod capsule_deck;
+#[path = "capsule_display.rs"]
+mod capsule_display;
 #[path = "capsule_screen.rs"]
 mod capsule_screen;
 #[path = "capsule_widgets.rs"]
 mod capsule_widgets;
 use capsule_deck::*;
+use capsule_display::*;
 use capsule_screen::*;
 pub(super) use capsule_widgets::truncate_chars;
 use capsule_widgets::*;
@@ -285,34 +288,77 @@ pub(super) struct CapsuleSnapshot {
     pub peripherals_loading: bool,
     pub local_read: Option<Instant>,
     pub keep_awake: bool,
+    /// 分辨率 / 刷新率 / 方向 / HDR 与待确认的改动。
+    pub display_modes: crate::display_settings::DisplayState,
 }
 
 /// 胶囊面板回传给 App 执行的动作。
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum CapsuleAction {
     None,
+    /// 切换分辨率 / 刷新率 / 方向 / HDR（15 秒内需确认）。
+    DisplayChange {
+        id: String,
+        change: crate::display_settings::Change,
+    },
+    DisplayKeep,
+    DisplayRevert,
+    OpenSystemDisplays,
     ToggleLock,
     ToggleRunning,
     SelectDevice(String),
     OpenWorkspace,
-    PasteClip { id: u64, plain_text: bool },
-    CopyClip { id: u64, plain_text: bool },
+    PasteClip {
+        id: u64,
+        plain_text: bool,
+    },
+    CopyClip {
+        id: u64,
+        plain_text: bool,
+    },
     DecideTransfer(u64, bool),
     CancelTransfer(u64),
     SendShelfFile(u64),
     SendBatch(Vec<std::path::PathBuf>),
-    MoveAnchor { edge: CapsuleEdge, anchor_x: f32 },
+    MoveAnchor {
+        edge: CapsuleEdge,
+        anchor_x: f32,
+    },
     SetMode(CapsuleMode),
     RefreshDisplays,
     RefreshBatteries,
-    DisplayBrightnessDrag { id: String, percent: u8 },
-    DisplayBrightnessRelease { id: String, percent: u8 },
-    AllDisplaysBrightness { percent: u8, release: bool },
-    DisplayContrastDrag { id: String, percent: u8 },
-    DisplayContrast { id: String, percent: u8 },
-    DisplayVolumeDrag { id: String, percent: u8 },
-    DisplayVolume { id: String, percent: u8 },
-    DisplayInputSource { id: String, code: u16 },
+    DisplayBrightnessDrag {
+        id: String,
+        percent: u8,
+    },
+    DisplayBrightnessRelease {
+        id: String,
+        percent: u8,
+    },
+    AllDisplaysBrightness {
+        percent: u8,
+        release: bool,
+    },
+    DisplayContrastDrag {
+        id: String,
+        percent: u8,
+    },
+    DisplayContrast {
+        id: String,
+        percent: u8,
+    },
+    DisplayVolumeDrag {
+        id: String,
+        percent: u8,
+    },
+    DisplayVolume {
+        id: String,
+        percent: u8,
+    },
+    DisplayInputSource {
+        id: String,
+        code: u16,
+    },
     ToggleKeepAwake,
     SleepDisplay,
 }

@@ -9,6 +9,8 @@ pub mod autostart;
 #[cfg(any(target_os = "windows", test))]
 pub mod battery;
 pub mod clipboard_fmt;
+#[cfg(any(target_os = "windows", test))]
+pub mod display_modes;
 pub mod event_decode;
 // 纯逻辑部分在 mac 上跑单测；平台实现只在 Windows 编译。
 #[cfg(any(target_os = "windows", test))]
@@ -174,6 +176,9 @@ mod imp {
         }
         fn brightness(&self) -> Option<Box<dyn ms_platform::brightness::Brightness>> {
             Some(Box::new(crate::brightness::WinBrightness::new()))
+        }
+        fn display_modes(&self) -> Option<Box<dyn ms_platform::display_modes::DisplayModes>> {
+            Some(Box::new(crate::display_modes::WinDisplayModes::new()))
         }
         fn batteries(&self) -> Option<Box<dyn ms_platform::battery::Batteries>> {
             Some(Box::new(crate::battery::WinBatteries::new()))

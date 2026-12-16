@@ -880,6 +880,22 @@ fn platform_batteries() -> Option<Box<dyn ms_platform::battery::Batteries>> {
     }
 }
 
+fn platform_display_modes() -> Option<Box<dyn ms_platform::display_modes::DisplayModes>> {
+    use ms_platform::Platform as _;
+    #[cfg(target_os = "macos")]
+    {
+        ms_platform_macos::MacPlatform::new().display_modes()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        ms_platform_windows::WinPlatform::new().display_modes()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        None
+    }
+}
+
 fn platform_brightness() -> Option<Box<dyn ms_platform::brightness::Brightness>> {
     use ms_platform::Platform as _;
     #[cfg(target_os = "macos")]
@@ -1015,6 +1031,8 @@ struct App {
     align_card_open: bool,
     /// 托盘快捷面板与后台亮度服务（第一次打开时创建，F-1068）。
     brightness: Option<crate::brightness::BrightnessService>,
+    /// 分辨率 / 刷新率 / 方向 / HDR（随亮度服务一起懒创建）。
+    display_service: Option<crate::display_settings::DisplayService>,
     #[cfg(target_os = "macos")]
     drop_catcher: Option<drop_catcher::DropCatcher>,
     /// 主窗口自己的下一次唤醒时间：浮层定时器把事件循环叫醒时，主窗口未到期就不重绘。
@@ -1275,6 +1293,7 @@ impl App {
             align_guide_failed: false,
             pending_guide: None,
             brightness: None,
+            display_service: None,
             // 预览可直接打开对齐卡片检查样式（FESILENT_UI_PREVIEW_ALIGN_CARD=1）。
             align_card_open: ui_preview
                 && std::env::var("FESILENT_UI_PREVIEW_ALIGN_CARD")

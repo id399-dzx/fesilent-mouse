@@ -19,6 +19,7 @@ mod daemon;
 mod device_model;
 mod devices;
 mod diag;
+mod display_settings;
 mod drag;
 mod input_activity;
 mod input_metrics;

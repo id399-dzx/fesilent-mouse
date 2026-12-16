@@ -51,256 +51,251 @@ pub(super) fn draw_screen_deck(
             .filter(|d| d.unsupported.is_none())
             .collect();
 
-        egui::ScrollArea::vertical()
+        draw_pending_banner(ui, &snap.display_modes, out);
+        let mut scroll = egui::ScrollArea::vertical()
             .id_salt("capsule_displays_scroll")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 7.0;
-                // 多屏联动总亮度滑块
-                if controllable.len() >= 2 {
-                    let avg = {
-                        let sum: u32 = controllable
-                            .iter()
-                            .map(|d| u32::from(d.percent.unwrap_or(50)))
-                            .sum();
-                        (sum / controllable.len() as u32) as u8
-                    };
-                    egui::Frame::new()
-                        .fill(c_glass_chip(false))
-                        .stroke(Stroke::new(1.0_f32, c_hairline()))
-                        .corner_radius(10)
-                        .inner_margin(egui::Margin::symmetric(10, 7))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
+            .auto_shrink([false, false]);
+        // 预览截图专用：FESILENT_UI_PREVIEW_CAPSULE_SCROLL=像素 让左栏滚到下面（看显示设置区）。
+        if let Some(offset) = std::env::var("FESILENT_UI_PREVIEW_CAPSULE_SCROLL")
+            .ok()
+            .filter(|_| std::env::var_os("FESILENT_UI_PREVIEW").is_some())
+            .and_then(|v| v.parse::<f32>().ok())
+        {
+            scroll = scroll.vertical_scroll_offset(offset);
+        }
+        scroll.show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 7.0;
+            // 多屏联动总亮度滑块
+            if controllable.len() >= 2 {
+                let avg = {
+                    let sum: u32 = controllable
+                        .iter()
+                        .map(|d| u32::from(d.percent.unwrap_or(50)))
+                        .sum();
+                    (sum / controllable.len() as u32) as u8
+                };
+                egui::Frame::new()
+                    .fill(c_glass_chip(false))
+                    .stroke(Stroke::new(1.0_f32, c_hairline()))
+                    .corner_radius(10)
+                    .inner_margin(egui::Margin::symmetric(10, 7))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("全部显示器联动")
+                                    .font(medium_font(12.2))
+                                    .color(c_primary()),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 ui.label(
-                                    RichText::new("全部显示器联动")
-                                        .font(medium_font(12.2))
-                                        .color(c_primary()),
+                                    RichText::new(format!("{avg}%"))
+                                        .monospace()
+                                        .size(11.5)
+                                        .color(c_blue()),
                                 );
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    ui.label(
-                                        RichText::new(format!("{avg}%"))
-                                            .monospace()
-                                            .size(11.5)
-                                            .color(c_blue()),
-                                    );
-                                });
                             });
-                            if let Some((val, released)) =
-                                draw_glass_slider(ui, "all_displays_bri", avg, c_blue())
-                            {
-                                out.action = CapsuleAction::AllDisplaysBrightness {
-                                    percent: val,
-                                    release: released,
-                                };
-                            }
                         });
-                }
+                        if let Some((val, released)) =
+                            draw_glass_slider(ui, "all_displays_bri", avg, c_blue())
+                        {
+                            out.action = CapsuleAction::AllDisplaysBrightness {
+                                percent: val,
+                                release: released,
+                            };
+                        }
+                    });
+            }
 
-                if snap.displays.is_empty() {
-                    ui.add_space(16.0);
-                    ui.label(
-                        RichText::new(if snap.displays_loading {
-                            "正在读取显示器…"
-                        } else {
-                            "未检测到可调节的显示器，点击右上角刷新重试"
-                        })
-                        .size(12.0)
-                        .color(c_muted()),
-                    );
-                }
+            if snap.displays.is_empty() {
+                ui.add_space(16.0);
+                ui.label(
+                    RichText::new(if snap.displays_loading {
+                        "正在读取显示器…"
+                    } else {
+                        "未检测到可调节的显示器，点击右上角刷新重试"
+                    })
+                    .size(12.0)
+                    .color(c_muted()),
+                );
+            }
 
-                for disp in &snap.displays {
-                    let is_open = expanded_display_id.as_deref() == Some(disp.id.as_str());
-                    egui::Frame::new()
-                        .fill(c_glass_chip(false))
-                        .stroke(Stroke::new(1.0_f32, c_hairline()))
-                        .corner_radius(11)
-                        .inner_margin(egui::Margin::symmetric(10, 8))
-                        .show(ui, |ui| {
-                            ui.spacing_mut().item_spacing.y = 5.0;
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(truncate_chars(&disp.name, 20))
-                                        .font(medium_font(12.5))
-                                        .color(c_primary()),
-                                );
-                                if disp.is_external {
-                                    ui.label(RichText::new("DDC").size(10.0).color(c_muted()));
-                                }
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if disp.is_external && disp.unsupported.is_none() {
-                                        let label = if is_open { "收起" } else { "高级" };
-                                        if dark_pill_button(ui, label, is_open) {
-                                            if is_open {
-                                                *expanded_display_id = None;
-                                            } else {
-                                                *expanded_display_id = Some(disp.id.clone());
-                                            }
+            for disp in &snap.displays {
+                let is_open = expanded_display_id.as_deref() == Some(disp.id.as_str());
+                egui::Frame::new()
+                    .fill(c_glass_chip(false))
+                    .stroke(Stroke::new(1.0_f32, c_hairline()))
+                    .corner_radius(11)
+                    .inner_margin(egui::Margin::symmetric(10, 8))
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 5.0;
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(truncate_chars(&disp.name, 20))
+                                    .font(medium_font(12.5))
+                                    .color(c_primary()),
+                            );
+                            if disp.is_external {
+                                ui.label(RichText::new("DDC").size(10.0).color(c_muted()));
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if disp.is_external && disp.unsupported.is_none() {
+                                    let label = if is_open { "收起" } else { "高级" };
+                                    if dark_pill_button(ui, label, is_open) {
+                                        if is_open {
+                                            *expanded_display_id = None;
+                                        } else {
+                                            *expanded_display_id = Some(disp.id.clone());
                                         }
                                     }
-                                    if let Some(pct) = disp.percent {
-                                        let prefix = if disp.estimated { "~" } else { "" };
-                                        ui.label(
-                                            RichText::new(format!("{prefix}{pct}%"))
-                                                .monospace()
-                                                .size(11.8)
-                                                .color(c_primary()),
-                                        );
+                                }
+                                if let Some(pct) = disp.percent {
+                                    let prefix = if disp.estimated { "~" } else { "" };
+                                    ui.label(
+                                        RichText::new(format!("{prefix}{pct}%"))
+                                            .monospace()
+                                            .size(11.8)
+                                            .color(c_primary()),
+                                    );
+                                }
+                            });
+                        });
+
+                        if let Some(reason) = &disp.unsupported {
+                            ui.label(RichText::new(reason).size(11.0).color(c_muted()));
+                        } else {
+                            let cur = disp.percent.unwrap_or(50);
+                            if let Some((val, released)) =
+                                draw_glass_slider(ui, ("bri", &disp.id), cur, c_blue())
+                            {
+                                out.action = if released {
+                                    CapsuleAction::DisplayBrightnessRelease {
+                                        id: disp.id.clone(),
+                                        percent: val,
                                     }
-                                });
+                                } else {
+                                    CapsuleAction::DisplayBrightnessDrag {
+                                        id: disp.id.clone(),
+                                        percent: val,
+                                    }
+                                };
+                            }
+                            // 快捷亮度档位
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0;
+                                for (preset, tag) in
+                                    [(20u8, "暗光"), (50, "办公"), (75, "清晰"), (100, "高亮")]
+                                {
+                                    let active = cur.abs_diff(preset) <= 3;
+                                    if dark_pill_button(ui, tag, active) {
+                                        out.action = CapsuleAction::DisplayBrightnessRelease {
+                                            id: disp.id.clone(),
+                                            percent: preset,
+                                        };
+                                    }
+                                }
                             });
 
-                            if let Some(reason) = &disp.unsupported {
-                                ui.label(RichText::new(reason).size(11.0).color(c_muted()));
-                            } else {
-                                let cur = disp.percent.unwrap_or(50);
+                            // 外接显示器高级 DDC/CI 控制：对比度、音量、输入信号源
+                            if is_open && disp.is_external {
+                                ui.add_space(2.0);
+                                let con = disp.contrast.unwrap_or(50);
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new("对比度").size(11.2).color(c_secondary()),
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.label(
+                                            RichText::new(format!("{con}%"))
+                                                .monospace()
+                                                .size(11.0)
+                                                .color(c_muted()),
+                                        );
+                                    });
+                                });
                                 if let Some((val, released)) =
-                                    draw_glass_slider(ui, ("bri", &disp.id), cur, c_blue())
+                                    draw_glass_slider(ui, ("con", &disp.id), con, ACCENT_SKY)
                                 {
                                     out.action = if released {
-                                        CapsuleAction::DisplayBrightnessRelease {
+                                        CapsuleAction::DisplayContrast {
                                             id: disp.id.clone(),
                                             percent: val,
                                         }
                                     } else {
-                                        CapsuleAction::DisplayBrightnessDrag {
+                                        CapsuleAction::DisplayContrastDrag {
                                             id: disp.id.clone(),
                                             percent: val,
                                         }
                                     };
                                 }
-                                // 快捷亮度档位
+
+                                let vol = disp.volume.unwrap_or(50);
                                 ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 5.0;
-                                    for (preset, tag) in
-                                        [(20u8, "暗光"), (50, "办公"), (75, "清晰"), (100, "高亮")]
-                                    {
-                                        let active = cur.abs_diff(preset) <= 3;
-                                        if dark_pill_button(ui, tag, active) {
-                                            out.action = CapsuleAction::DisplayBrightnessRelease {
-                                                id: disp.id.clone(),
-                                                percent: preset,
-                                            };
+                                    ui.label(
+                                        RichText::new("显示器音量").size(11.2).color(c_secondary()),
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.label(
+                                            RichText::new(format!("{vol}%"))
+                                                .monospace()
+                                                .size(11.0)
+                                                .color(c_muted()),
+                                        );
+                                    });
+                                });
+                                if let Some((val, released)) =
+                                    draw_glass_slider(ui, ("vol", &disp.id), vol, ACCENT_GREEN)
+                                {
+                                    out.action = if released {
+                                        CapsuleAction::DisplayVolume {
+                                            id: disp.id.clone(),
+                                            percent: val,
+                                        }
+                                    } else {
+                                        CapsuleAction::DisplayVolumeDrag {
+                                            id: disp.id.clone(),
+                                            percent: val,
+                                        }
+                                    };
+                                }
+
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                                    ui.label(
+                                        RichText::new("信号源").size(11.2).color(c_secondary()),
+                                    );
+                                    for &(code, label) in ms_platform::brightness::INPUT_SOURCES {
+                                        let selected = disp.input_source == Some(code);
+                                        let confirming = pending_input_confirm
+                                            .as_ref()
+                                            .is_some_and(|(id, c, _)| id == &disp.id && *c == code);
+                                        let btn_text = if confirming {
+                                            format!("确认切 {label}?")
+                                        } else {
+                                            label.to_owned()
+                                        };
+                                        if dark_pill_button(ui, &btn_text, selected || confirming) {
+                                            if confirming {
+                                                *pending_input_confirm = None;
+                                                out.action = CapsuleAction::DisplayInputSource {
+                                                    id: disp.id.clone(),
+                                                    code,
+                                                };
+                                            } else {
+                                                *pending_input_confirm = Some((
+                                                    disp.id.clone(),
+                                                    code,
+                                                    now + INPUT_CONFIRM_TTL,
+                                                ));
+                                            }
                                         }
                                     }
                                 });
-
-                                // 外接显示器高级 DDC/CI 控制：对比度、音量、输入信号源
-                                if is_open && disp.is_external {
-                                    ui.add_space(2.0);
-                                    let con = disp.contrast.unwrap_or(50);
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new("对比度").size(11.2).color(c_secondary()),
-                                        );
-                                        ui.with_layout(
-                                            Layout::right_to_left(Align::Center),
-                                            |ui| {
-                                                ui.label(
-                                                    RichText::new(format!("{con}%"))
-                                                        .monospace()
-                                                        .size(11.0)
-                                                        .color(c_muted()),
-                                                );
-                                            },
-                                        );
-                                    });
-                                    if let Some((val, released)) =
-                                        draw_glass_slider(ui, ("con", &disp.id), con, ACCENT_SKY)
-                                    {
-                                        out.action = if released {
-                                            CapsuleAction::DisplayContrast {
-                                                id: disp.id.clone(),
-                                                percent: val,
-                                            }
-                                        } else {
-                                            CapsuleAction::DisplayContrastDrag {
-                                                id: disp.id.clone(),
-                                                percent: val,
-                                            }
-                                        };
-                                    }
-
-                                    let vol = disp.volume.unwrap_or(50);
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new("显示器音量")
-                                                .size(11.2)
-                                                .color(c_secondary()),
-                                        );
-                                        ui.with_layout(
-                                            Layout::right_to_left(Align::Center),
-                                            |ui| {
-                                                ui.label(
-                                                    RichText::new(format!("{vol}%"))
-                                                        .monospace()
-                                                        .size(11.0)
-                                                        .color(c_muted()),
-                                                );
-                                            },
-                                        );
-                                    });
-                                    if let Some((val, released)) =
-                                        draw_glass_slider(ui, ("vol", &disp.id), vol, ACCENT_GREEN)
-                                    {
-                                        out.action = if released {
-                                            CapsuleAction::DisplayVolume {
-                                                id: disp.id.clone(),
-                                                percent: val,
-                                            }
-                                        } else {
-                                            CapsuleAction::DisplayVolumeDrag {
-                                                id: disp.id.clone(),
-                                                percent: val,
-                                            }
-                                        };
-                                    }
-
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
-                                        ui.label(
-                                            RichText::new("信号源").size(11.2).color(c_secondary()),
-                                        );
-                                        for &(code, label) in ms_platform::brightness::INPUT_SOURCES
-                                        {
-                                            let selected = disp.input_source == Some(code);
-                                            let confirming =
-                                                pending_input_confirm.as_ref().is_some_and(
-                                                    |(id, c, _)| id == &disp.id && *c == code,
-                                                );
-                                            let btn_text = if confirming {
-                                                format!("确认切 {label}?")
-                                            } else {
-                                                label.to_owned()
-                                            };
-                                            if dark_pill_button(
-                                                ui,
-                                                &btn_text,
-                                                selected || confirming,
-                                            ) {
-                                                if confirming {
-                                                    *pending_input_confirm = None;
-                                                    out.action =
-                                                        CapsuleAction::DisplayInputSource {
-                                                            id: disp.id.clone(),
-                                                            code,
-                                                        };
-                                                } else {
-                                                    *pending_input_confirm = Some((
-                                                        disp.id.clone(),
-                                                        code,
-                                                        now + INPUT_CONFIRM_TTL,
-                                                    ));
-                                                }
-                                            }
-                                        }
-                                    });
-                                }
                             }
-                        });
-                }
-            });
+                        }
+                    });
+            }
+            draw_display_modes(ui, &snap.display_modes, out);
+        });
     });
 
     // ── 右栏：屏幕快捷功能 + 跨机外设电量 ──

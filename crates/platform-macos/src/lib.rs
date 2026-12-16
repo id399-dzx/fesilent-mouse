@@ -9,6 +9,8 @@
 pub mod battery;
 pub mod breaker;
 pub mod brightness;
+#[cfg(target_os = "macos")]
+pub mod display_modes;
 pub mod event_decode;
 pub mod inject_state;
 pub mod keymap;
@@ -110,6 +112,9 @@ mod imp {
         }
         fn brightness(&self) -> Option<Box<dyn ms_platform::brightness::Brightness>> {
             Some(Box::new(crate::brightness::MacBrightness::new()))
+        }
+        fn display_modes(&self) -> Option<Box<dyn ms_platform::display_modes::DisplayModes>> {
+            Some(Box::new(crate::display_modes::MacDisplayModes::new()))
         }
         fn batteries(&self) -> Option<Box<dyn ms_platform::battery::Batteries>> {
             Some(Box::new(crate::battery::MacBatteries::new()))

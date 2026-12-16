@@ -5,6 +5,26 @@ use super::*;
 impl App {
     /// 懒启动后台显示器亮度/DDC 与外设电量服务（供胶囊、主窗口与托盘面板共用）。
     pub(super) fn ensure_brightness_service(&mut self) {
+        if self.display_service.is_none() {
+            let proxy = std::sync::Mutex::new(self.proxy.clone());
+            let preview = self.ui_preview;
+            let service = crate::display_settings::DisplayService::spawn(
+                move || {
+                    if preview {
+                        Some(crate::display_settings::preview_backend())
+                    } else {
+                        platform_display_modes()
+                    }
+                },
+                move || {
+                    if let Ok(proxy) = proxy.lock() {
+                        let _ = proxy.send_event(UserEvent::PanelRepaint);
+                    }
+                },
+            );
+            service.refresh();
+            self.display_service = Some(service);
+        }
         if self.brightness.is_some() {
             return;
         }
@@ -198,7 +218,13 @@ impl App {
                 .collect()
         };
         let peripherals = self.combine_peripherals(active_id.as_deref(), local);
+        let display_modes = self
+            .display_service
+            .as_ref()
+            .map(|s| s.snapshot())
+            .unwrap_or_default();
         status_capsule::CapsuleSnapshot {
+            display_modes,
             dark,
             mode: cfg.capsule_mode,
             edge: cfg.capsule_edge,
@@ -417,6 +443,33 @@ impl App {
                 self.ensure_brightness_service();
                 if let Some(service) = &self.brightness {
                     service.refresh();
+                }
+                if let Some(service) = &self.display_service {
+                    service.refresh();
+                }
+            }
+            CapsuleAction::DisplayChange { id, change } => {
+                if let Some(service) = &self.display_service {
+                    service.apply(&id, change);
+                }
+            }
+            CapsuleAction::DisplayKeep => {
+                if let Some(service) = &self.display_service {
+                    service.keep();
+                }
+            }
+            CapsuleAction::DisplayRevert => {
+                if let Some(service) = &self.display_service {
+                    service.revert();
+                }
+            }
+            CapsuleAction::OpenSystemDisplays => {
+                #[cfg(target_os = "macos")]
+                if let Err(error) = std::process::Command::new("open")
+                    .arg("x-apple.systempreferences:com.apple.Displays-Settings.extension")
+                    .spawn()
+                {
+                    tracing::warn!(target: "mouseshare::ui", %error, "打开系统显示设置失败");
                 }
             }
             CapsuleAction::DisplayBrightnessDrag { id, percent } => {
