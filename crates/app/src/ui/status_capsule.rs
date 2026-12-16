@@ -273,7 +273,6 @@ pub(super) struct CapsuleSnapshot {
     pub peripherals_loading: bool,
     pub local_read: Option<Instant>,
     pub keep_awake: bool,
-    pub physical_align: bool,
 }
 
 /// 胶囊面板回传给 App 执行的动作。
@@ -284,7 +283,6 @@ pub(super) enum CapsuleAction {
     ToggleRunning,
     SelectDevice(String),
     OpenWorkspace,
-    OpenAlignCard,
     PasteClip { id: u64, plain_text: bool },
     CopyClip { id: u64, plain_text: bool },
     DecideTransfer(u64, bool),
@@ -2828,10 +2826,6 @@ fn draw_screen_deck(
             }
             if dark_pill_button(ui, "立即息屏", false) {
                 out.action = CapsuleAction::SleepDisplay;
-                out.collapse = true;
-            }
-            if dark_pill_button(ui, "调整对齐", snap.physical_align) {
-                out.action = CapsuleAction::OpenAlignCard;
                 out.collapse = true;
             }
         });

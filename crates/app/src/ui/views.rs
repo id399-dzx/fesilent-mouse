@@ -928,17 +928,8 @@ if self.section!=Section::Connection && (self.section!=Section::Sharing){
                                 };
                                 ui.label(RichText::new(sharing).size(12.5).color(muted()));
                             }
-                            if (self.section != Section::Sharing || pending > 0)
-                                && compact_button(
-                                    ui,
-                                    if pending > 0 {
-                                        "查看并确认"
-                                    } else {
-                                        "共享记录"
-                                    },
-                                )
-                                .clicked()
-                            {
+                            // 共享记录已在顶部导航；底栏只在有文件等待确认时给出直达按钮。
+                            if pending > 0 && compact_button(ui, "查看并确认").clicked() {
                                 self.section = Section::Sharing;
                                 if pending > 0 {
                                     self.sharing_files = true;
@@ -1462,9 +1453,6 @@ if self.section!=Section::Connection && (self.section!=Section::Sharing){
                                 if ui.available_width() > 420.0 {
                                     ui.label(RichText::new(hint).size(12.5).color(muted()));
                                 }
-                                if side.vertical() && compact_button(ui, "调整对齐").clicked() {
-                                    self.align_card_open = true;
-                                }
                                 if editable {
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         let selected = match side {
@@ -1502,20 +1490,23 @@ if self.section!=Section::Connection && (self.section!=Section::Sharing){
 
         if self.handle.status.connected() && !cfg.onboarding_done {
             ui.add_space(12.0);
-            card(ui, "连接成功，试试这三步", "", |ui| {
-                ui.label("1. 朝对端所在边缘继续推鼠标，即可跨屏。");
-                ui.label(format!(
-                    "2. {} 切换/返回；{} 临时锁在本机。",
-                    cfg.switch_shortcut.label(),
-                    cfg.lock_shortcut.label()
-                ));
-                ui.label(
-                    "3. 复制文件后跨屏，在对端粘贴；关闭窗口仍在托盘运行，托盘退出才结束共享。",
-                );
-                if secondary_button(ui, "知道了").clicked() {
-                    cfg.onboarding_done = true;
-                    *dirty = true;
-                }
+            // 首次连接成功的一行提示（快捷键已常驻底栏，这里不再重复）。
+            surface_well(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(
+                            "已连接：朝对端所在边缘继续推鼠标即可跨屏；复制文件后到另一台直接粘贴。",
+                        )
+                        .size(12.5)
+                        .color(ink()),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if compact_button(ui, "知道了").clicked() {
+                            cfg.onboarding_done = true;
+                            *dirty = true;
+                        }
+                    });
+                });
             });
         }
 
@@ -1526,9 +1517,11 @@ if self.section!=Section::Connection && (self.section!=Section::Sharing){
             self.draw_device_catalog(ui, cfg, dirty);
         }
 
-        // 3. 整宽：局域网里的附近设备
-        ui.add_space(12.0);
-        self.draw_nearby_devices(ui, cfg, dirty);
+        // 3. 局域网里的附近未配对设备：有新设备、或还没有任何已保存设备时才出现。
+        if cfg.devices.records.is_empty() || self.unpaired_nearby_count(cfg) > 0 {
+            ui.add_space(12.0);
+            self.draw_nearby_devices(ui, cfg, dirty);
+        }
 
         // 4. 底部整宽收起态：高级连接与配对（删去无意义的布局方案，界面清爽无冗余）
         ui.add_space(12.0);
@@ -1977,15 +1970,8 @@ if self.section!=Section::Connection && (self.section!=Section::Sharing){
             };
             painter.line_segment([start, end], Stroke::new(1.8_f32, beam_color));
             let mid = start.lerp(end, 0.5);
-            let badge_text = if connected {
-                Some("调整对齐".to_owned())
-            } else {
-                self.handle
-                    .status
-                    .rtt_ms()
-                    .filter(|_| connected)
-                    .map(|rtt| format!("{rtt} ms"))
-            };
+            // 延迟只在顶栏状态胶囊里显示一次；两台设备之间放对齐入口。
+            let badge_text = connected.then(|| "调整对齐".to_owned());
             if let Some(label) = badge_text {
                 let badge = egui::Rect::from_center_size(mid, Vec2::new(56., 22.));
                 let badge_bg = if is_dark() {
@@ -2089,16 +2075,38 @@ if self.section!=Section::Connection && (self.section!=Section::Sharing){
                         .show(ui, |ui| {
                             ui.set_width(540.0);
                             eyebrow(ui, "ALIGN SCREENS");
-let title=RichText::new("调整两块屏幕的对齐").size(19.0).strong();
-ui.label({title.color(ink())});
+                            ui.label(
+                                RichText::new("调整两块屏幕的对齐")
+                                    .size(19.0)
+                                    .strong()
+                                    .color(ink()),
+                            );
                             ui.add_space(4.0);
+                            if editable
+                                && setting_toggle_row(
+                                    ui,
+                                    "按显示器真实尺寸对齐光标",
+                                    "两块屏幕大小不同时，光标从同一物理高度穿过；读不到尺寸时自动按比例。",
+                                    &mut cfg.physical_align,
+                                )
+                            {
+                                *dirty = true;
+                            }
+                            ui.label(
+                                RichText::new(crossing_mode_text(
+                                    self.handle.status.crossing_mode(),
+                                ))
+                                .size(12.0)
+                                .color(muted()),
+                            );
+                            ui.add_space(8.0);
                             match &physical {
                                 None => {
                                     ui.label(
                                         RichText::new(align_unavailable_text(cfg, self.handle.status.crossing_mode()))
                                             .size(12.5)
                                             .color(muted()),
-);if !cfg.physical_align&&editable&&secondary_button(ui,"启用物理对齐").clicked(){cfg.physical_align=true;*dirty=true;}
+);
                                 }
                                 Some(p) => {
                                     ui.label(
@@ -2625,21 +2633,6 @@ ui.label({title.color(ink())});
                     });
                 },
             );
-            ui.add_space(8.0);
-            if setting_toggle_row(
-                ui,
-                "按显示器真实尺寸对齐光标",
-                "两块屏幕大小不同时，光标从同一物理高度穿过；读不到尺寸时自动按比例。",
-                &mut cfg.physical_align,
-            ) {
-                *dirty = true;
-            }
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new(crossing_mode_text(self.handle.status.crossing_mode()))
-                    .size(12.5)
-                    .color(MUTED),
-            );
             let side = Side::from_config(&cfg.side);
             ui.add_space(8.0);
             notice(
@@ -3117,10 +3110,6 @@ ui.label({title.color(ink())});
                     ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
                     if compact_button(ui, "立即息屏").clicked() && !self.ui_preview {
                         crate::brightness::sleep_display();
-                    }
-                    if compact_button(ui, "调整对齐").clicked() {
-                        self.section = Section::Connection;
-                        self.align_card_open = true;
                     }
                     if compact_button(ui, "刷新硬件").clicked()
                         && let Some(service) = &self.brightness

@@ -2054,7 +2054,6 @@ impl App {
             local_read: panel_state.local_read,
             peripherals_loading: panel_state.batteries_loading,
             keep_awake: cfg.keep_awake,
-            physical_align: cfg.physical_align,
         }
     }
 
@@ -2197,12 +2196,6 @@ impl App {
                 {
                     self.section = views::Section::Connection;
                 }
-                self.activate_window();
-                self.redraw();
-            }
-            CapsuleAction::OpenAlignCard => {
-                self.section = views::Section::Connection;
-                self.align_card_open = true;
                 self.activate_window();
                 self.redraw();
             }

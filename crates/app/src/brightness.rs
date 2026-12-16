@@ -2,7 +2,6 @@
 
 use std::time::{Duration, Instant};
 
-
 /// 拖动中两次写入的最小间隔：DDC/CI 一次写入要数十毫秒，太快会堵塞显示器。
 pub const WRITE_INTERVAL: Duration = Duration::from_millis(150);
 

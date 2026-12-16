@@ -819,6 +819,23 @@ impl App {
 
     /// 「附近的设备」：同一局域网里正在广播的 Fesilent Mouse。只用于展示与选择；
     /// 连接仍走已配对校验或两端核对配对码。
+    /// 附近还没有配对保存的设备数（决定首页是否显示「附近未配对的设备」）。
+    pub(super) fn unpaired_nearby_count(&self, cfg: &Config) -> usize {
+        self.handle
+            .status
+            .nearby()
+            .iter()
+            .filter(|p| {
+                p.device_id.is_empty()
+                    || !cfg
+                        .devices
+                        .records
+                        .iter()
+                        .any(|r| r.fingerprint.starts_with(&p.device_id))
+            })
+            .count()
+    }
+
     pub(super) fn draw_nearby_devices(
         &mut self,
         ui: &mut egui::Ui,
