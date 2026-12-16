@@ -411,6 +411,10 @@ impl App {
         let reduced_motion = self.motion.prefers_reduced_motion(now);
 
         let setup = self.first_pairing(cfg);
+        if cfg.devices.records.is_empty() {
+            self.draw_first_run_guide(ui, cfg);
+            ui.add_space(CARD_GAP);
+        }
         if !setup {
             self.draw_connection_status(ui, cfg);
             ui.add_space(CARD_GAP);
@@ -1528,9 +1532,192 @@ pub(super) fn crossing_mode_text(mode: Option<ms_core::physical::CrossingMode>) 
     }
 }
 
+/// 首次使用引导的步骤（F-1072）：还没有保存任何设备时显示在工作空间最上方。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum GuideStep {
+    /// macOS：授予辅助功能权限。
+    Permission,
+    /// 另一台电脑也打开 Fesilent Mouse（局域网里能发现它）。
+    OtherSide,
+    /// 两台各点一次配对并核对六位码。
+    Pair,
+}
+
+impl GuideStep {
+    fn title(self) -> &'static str {
+        match self {
+            Self::Permission => "允许 Fesilent Mouse 控制这台 Mac",
+            Self::OtherSide => "在另一台电脑上也打开 Fesilent Mouse",
+            Self::Pair => "两台各点一次「配对」，核对六位码",
+        }
+    }
+
+    fn detail(self) -> &'static str {
+        match self {
+            Self::Permission => "系统设置 → 隐私与安全性 → 辅助功能，打开 Fesilent Mouse 的开关。",
+            Self::OtherSide => "两台连在同一个网络即可，会自动出现在下方列表里。",
+            Self::Pair => "配对后把另一台拖到它实际所在的方位，推鼠标过边缘就能用了。",
+        }
+    }
+}
+
+/// 按当前状态给出各步是否已完成；Windows 没有授权这一步。
+pub(super) fn guide_steps(
+    is_mac: bool,
+    permission: bool,
+    other_seen: bool,
+    paired: bool,
+) -> Vec<(GuideStep, bool)> {
+    let mut steps = Vec::with_capacity(3);
+    if is_mac {
+        steps.push((GuideStep::Permission, permission));
+    }
+    steps.push((GuideStep::OtherSide, other_seen || paired));
+    steps.push((GuideStep::Pair, paired));
+    steps
+}
+
+/// 第一个还没完成的步骤（全部完成为 None）。
+pub(super) fn current_step(steps: &[(GuideStep, bool)]) -> Option<GuideStep> {
+    steps.iter().find(|(_, done)| !done).map(|(step, _)| *step)
+}
+
+/// 打开 macOS 的辅助功能设置页。
+fn open_accessibility_settings() {
+    #[cfg(target_os = "macos")]
+    {
+        let result = std::process::Command::new("open")
+            .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
+            .spawn();
+        if let Err(error) = result {
+            tracing::warn!(target: "mouseshare::ui", %error, "打开辅助功能设置失败");
+        }
+    }
+}
+
+impl App {
+    /// 首次使用引导卡：三步（Windows 两步）逐项打勾，当前一步给出直接可点的操作。
+    pub(super) fn draw_first_run_guide(&mut self, ui: &mut egui::Ui, cfg: &Config) {
+        let is_mac = self.is_mac_ui();
+        let permission = self.ui_preview || daemon::input_permission_granted();
+        let steps = guide_steps(
+            is_mac,
+            permission,
+            !self.handle.status.nearby().is_empty(),
+            !cfg.devices.records.is_empty(),
+        );
+        let current = current_step(&steps);
+        card(ui, "", "", |ui| {
+            ui.label(medium_text("开始使用", 16.0));
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new("跟着做完这几步，就能用一套键鼠操作两台电脑。")
+                    .size(12.5)
+                    .color(muted()),
+            );
+            ui.add_space(10.0);
+            for (index, (step, done)) in steps.iter().enumerate() {
+                let active = current == Some(*step);
+                surface_well(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let (dot, _) =
+                            ui.allocate_exact_size(Vec2::splat(22.0), egui::Sense::hover());
+                        let painter = ui.painter();
+                        if *done {
+                            painter.circle_filled(dot.center(), 10.0, GREEN);
+                            painter.text(
+                                dot.center(),
+                                egui::Align2::CENTER_CENTER,
+                                "✓",
+                                FontId::proportional(12.0),
+                                Color32::WHITE,
+                            );
+                        } else {
+                            painter.circle_stroke(
+                                dot.center(),
+                                9.5,
+                                Stroke::new(1.5_f32, if active { purple() } else { muted() }),
+                            );
+                            painter.text(
+                                dot.center(),
+                                egui::Align2::CENTER_CENTER,
+                                format!("{}", index + 1),
+                                FontId::proportional(12.0),
+                                if active { purple() } else { muted() },
+                            );
+                        }
+                        ui.add_space(4.0);
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new(step.title()).size(13.5).color(if *done {
+                                muted()
+                            } else {
+                                ink()
+                            }));
+                            if active {
+                                ui.label(RichText::new(step.detail()).size(12.0).color(muted()));
+                            }
+                        });
+                        if active {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| match step {
+                                GuideStep::Permission => {
+                                    if primary_button(ui, "打开系统设置").clicked() {
+                                        open_accessibility_settings();
+                                    }
+                                }
+                                GuideStep::OtherSide => {
+                                    if !self.handle.is_running() {
+                                        if primary_button(ui, "开始搜索").clicked() {
+                                            self.handle.start();
+                                        }
+                                    } else {
+                                        ui.label(
+                                            RichText::new("正在局域网中寻找…")
+                                                .size(12.0)
+                                                .color(GREEN),
+                                        );
+                                    }
+                                }
+                                GuideStep::Pair => {
+                                    ui.label(
+                                        RichText::new("在下方列表里点「配对」")
+                                            .size(12.0)
+                                            .color(purple()),
+                                    );
+                                }
+                            });
+                        }
+                    });
+                });
+                ui.add_space(6.0);
+            }
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 首次使用三步_按实际状态逐步点亮() {
+        use GuideStep::*;
+        // 刚装好：只有本机。Mac 先要授权；Windows 跳过授权这一步。
+        let s = guide_steps(true, false, false, false);
+        assert_eq!(
+            s,
+            vec![(Permission, false), (OtherSide, false), (Pair, false)]
+        );
+        let s = guide_steps(false, false, false, false);
+        assert_eq!(s, vec![(OtherSide, false), (Pair, false)]);
+        // 授权好了、局域网里出现另一台：前两步完成，等配对。
+        let s = guide_steps(true, true, true, false);
+        assert_eq!(
+            s,
+            vec![(Permission, true), (OtherSide, true), (Pair, false)]
+        );
+        assert_eq!(current_step(&s), Some(Pair));
+        assert_eq!(current_step(&guide_steps(true, true, true, true)), None);
+    }
 
     #[test]
     fn 对齐卡片入口在两设备之间() {
