@@ -1047,17 +1047,10 @@ fn build_tray_menu(running: bool) -> Menu {
         "连接设备"
     };
     let toggle = MenuItem::with_id("toggle", toggle_label, true, None);
-    let capsule = MenuItem::with_id("capsule", "展开快捷胶囊", true, None);
     let settings = MenuItem::with_id("settings", "打开工作空间…", true, None);
     let quit = MenuItem::with_id("quit", "退出 Fesilent Mouse", true, None);
     let menu = Menu::new();
-    let _ = menu.append_items(&[
-        &toggle,
-        &capsule,
-        &settings,
-        &PredefinedMenuItem::separator(),
-        &quit,
-    ]);
+    let _ = menu.append_items(&[&toggle, &settings, &PredefinedMenuItem::separator(), &quit]);
     menu
 }
 
@@ -1211,8 +1204,6 @@ struct App {
     /// 对齐调整卡片是否打开（点击空间排列两设备之间弹出）。
     align_card_open: bool,
     /// 托盘快捷面板与后台亮度服务（第一次打开时创建，F-1068）。
-    panel: Option<views::tray_panel::TrayPanel>,
-    panel_failed: bool,
     brightness: Option<crate::brightness::BrightnessService>,
     #[cfg(target_os = "macos")]
     drop_catcher: Option<drop_catcher::DropCatcher>,
@@ -1473,8 +1464,6 @@ impl App {
             align_guide: None,
             align_guide_failed: false,
             pending_guide: None,
-            panel: None,
-            panel_failed: false,
             brightness: None,
             // 预览可直接打开对齐卡片检查样式（FESILENT_UI_PREVIEW_ALIGN_CARD=1）。
             align_card_open: ui_preview
@@ -1618,21 +1607,6 @@ impl App {
                 };
                 self.set_toggle_text(running);
             }
-            "capsule" => {
-                let mode = self
-                    .config
-                    .lock()
-                    .map(|c| c.capsule_mode)
-                    .unwrap_or(config::CapsuleMode::AlwaysVisible);
-                if let Some(capsule) = self.status_capsule.as_mut() {
-                    let effective = if mode == config::CapsuleMode::Off {
-                        config::CapsuleMode::EventOnly
-                    } else {
-                        mode
-                    };
-                    capsule.toggle_expanded(effective);
-                }
-            }
             "settings" => {
                 self.activate_window();
                 // 主动渲染一帧：不等系统 RedrawRequested，规避"被遮挡窗口不重绘"导致的空白
@@ -1750,8 +1724,7 @@ impl App {
             }
         }
         egui_glow.paint(gl_window.window());
-        // 托盘面板打开时截图请求留给面板（预览检查面板样式）。
-        if self.ui_preview && !self.panel.as_ref().is_some_and(|p| p.is_open()) {
+        if self.ui_preview {
             capture_frame_if_requested(self.gl.as_deref(), gl_window.window());
         }
         gl_window.swap_buffers();
@@ -2485,39 +2458,6 @@ impl App {
     }
 
     /// 预先创建拖放图标窗口：首次拖到本机时不必当场建 GL 上下文（会卡一下）。
-    /// 左键托盘图标：打开 / 收起快捷面板。面板与亮度服务第一次打开时创建（F-1068）。
-    fn toggle_panel(&mut self, event_loop: &ActiveEventLoop, icon: egui::Rect) {
-        if let Some(panel) = self.panel.as_mut()
-            && panel.is_open()
-        {
-            panel.hide();
-            return;
-        }
-        if self.gl_window.is_none() {
-            return;
-        }
-        if self.panel.is_none() && !self.panel_failed {
-            // SAFETY: 在事件循环回调（主线程、循环活跃）中创建面板 GL 上下文。
-            match unsafe { views::tray_panel::TrayPanel::new(event_loop, self.proxy.clone()) } {
-                Ok(panel) => {
-                    tracing::info!(target: "mouseshare::ui", "托盘面板已创建");
-                    self.panel = Some(panel);
-                }
-                Err(error) => {
-                    tracing::warn!(target: "mouseshare::ui", %error, "托盘面板不可用，本次运行不再尝试");
-                    self.panel_failed = true;
-                }
-            }
-            // 创建会切换当前 GL 上下文：让主窗口下次绘制前切回。
-            self.current_overlay = Some(OverlayKind::Panel);
-        }
-        self.ensure_brightness_service();
-        if let (Some(panel), Some(service)) = (self.panel.as_mut(), &self.brightness) {
-            service.refresh();
-            panel.show_near(event_loop, icon);
-        }
-    }
-
     fn ensure_drag_badge(&mut self, event_loop: &ActiveEventLoop) {
         // 主窗口建好之前不建：各窗口 GL 上下文的切换以主窗口为基准。
         if self.drag_badge.is_none() && !self.drag_badge_failed && self.gl_window.is_some() {
@@ -2631,7 +2571,6 @@ enum OverlayKind {
     Badge,
     Capsule,
     Guide,
-    Panel,
 }
 
 /// 本机参考线的显示请求（空间排列拖动时由界面发出）。
@@ -2694,18 +2633,6 @@ impl ApplicationHandler<UserEvent> for App {
             self.ensure_drag_badge(event_loop);
             self.ensure_status_capsule(event_loop);
         }
-        // 预览：FESILENT_UI_PREVIEW_PANEL=1 启动即打开托盘面板（假装点了主显示器右上角的图标）。
-        if self.ui_preview
-            && std::env::var("FESILENT_UI_PREVIEW_PANEL").ok().as_deref() == Some("1")
-            && let Some(monitor) = event_loop.primary_monitor()
-        {
-            let (p, s) = (monitor.position(), monitor.size());
-            let icon = egui::Rect::from_min_size(
-                egui::pos2((p.x + s.width as i32 - 160) as f32, p.y as f32 + 2.0),
-                egui::vec2(44.0, 44.0),
-            );
-            self.toggle_panel(event_loop, icon);
-        }
         #[cfg(target_os = "macos")]
         {
             match drop_catcher::DropCatcher::new(event_loop) {
@@ -2763,34 +2690,6 @@ impl ApplicationHandler<UserEvent> for App {
                 WindowEvent::HoveredFile(_) => catcher.on_hovered(),
                 WindowEvent::DroppedFile(_) => catcher.on_dropped(),
                 _ => {}
-            }
-            return;
-        }
-        if let Some(panel) = self.panel.as_mut()
-            && panel.id() == id
-        {
-            match event {
-                WindowEvent::RedrawRequested => {
-                    if let Some(service) = &self.brightness {
-                        let close =
-                            panel.draw(self.current_overlay != Some(OverlayKind::Panel), service);
-                        self.current_overlay = Some(OverlayKind::Panel);
-                        if close {
-                            panel.hide();
-                        }
-                    }
-                }
-                WindowEvent::Focused(focused) => panel.on_focus(focused),
-                WindowEvent::CloseRequested => panel.hide(),
-                WindowEvent::Resized(size) => {
-                    panel.resize(size);
-                    panel.request_redraw();
-                }
-                other => {
-                    if panel.on_window_event(&other) {
-                        panel.request_redraw();
-                    }
-                }
             }
             return;
         }
@@ -2948,9 +2847,6 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             UserEvent::PanelRepaint => {
-                if let Some(panel) = &self.panel {
-                    panel.request_redraw();
-                }
                 if let Some(capsule) = self.status_capsule.as_mut() {
                     capsule.request_frame();
                 }

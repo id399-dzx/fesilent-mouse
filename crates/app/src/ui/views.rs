@@ -15,8 +15,6 @@ mod local_network;
 mod motion;
 #[path = "theme.rs"]
 mod theme;
-#[path = "tray_panel.rs"]
-pub(super) mod tray_panel;
 #[path = "workspace.rs"]
 mod workspace;
 pub(super) use motion::MotionState;
