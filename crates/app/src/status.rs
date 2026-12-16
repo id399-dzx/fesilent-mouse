@@ -200,7 +200,6 @@ impl ConnStatus {
         self.connected.store(on, Ordering::Relaxed);
         if !on {
             // A queued Windows shelf send belongs to the current session only.
-            #[cfg(windows)]
             self.take_shelf_send();
             *self
                 .peer_fingerprint
@@ -422,18 +421,6 @@ impl ConnStatus {
             .clone()
     }
 
-    #[cfg(not(windows))]
-    pub fn queue_shelf_send(&self, paths: Vec<std::path::PathBuf>) {
-        if paths.is_empty() {
-            return;
-        }
-        self.shelf_send_outbox
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .extend(paths);
-    }
-
-    #[cfg(windows)]
     pub fn queue_for_peer(&self, expected: [u8; 32], paths: Vec<std::path::PathBuf>) -> bool {
         let mut outbox = self
             .shelf_send_outbox
@@ -446,7 +433,6 @@ impl ConnStatus {
         true
     }
 
-    #[cfg(windows)]
     pub fn shelf_pending(&self) -> bool {
         !self
             .shelf_send_outbox
@@ -599,7 +585,6 @@ impl ConnStatus {
     }
 
     /// 排除与本机建立会话的对端，只屏蔽正在与其他电脑互控的设备。
-    #[cfg(windows)]
     pub fn peer_busy(&self, fingerprint: &str) -> bool {
         if self.connected()
             && self.peer_fingerprint().is_some_and(|fp| {
@@ -758,8 +743,8 @@ impl ConnStatus {
     pub fn summary(&self) -> String {
         if self.connected() {
             match self.rtt_ms() {
-                Some(ms) => format!("● 已连接 · RTT {ms}ms · 断连 {}", self.disconnects()),
-                None => format!("● 已连接 · RTT -- · 断连 {}", self.disconnects()),
+                Some(ms) => format!("● 已连接 · 延迟 {ms} ms · 断连 {} 次", self.disconnects()),
+                None => format!("● 已连接 · 延迟 -- · 断连 {} 次", self.disconnects()),
             }
         } else {
             match self.last_error() {
@@ -803,7 +788,6 @@ mod tests {
         assert_eq!(s.summary(), "○ 未连接 · 断连 0");
     }
 
-    #[cfg(windows)]
     #[test]
     fn shelf_queue_does_not_cross_sessions() {
         let s = ConnStatus::new();
@@ -823,7 +807,7 @@ mod tests {
         s.set_connected(true);
         s.set_rtt_ms(12);
         assert_eq!(s.rtt_ms(), Some(12));
-        assert_eq!(s.summary(), "● 已连接 · RTT 12ms · 断连 0");
+        assert_eq!(s.summary(), "● 已连接 · 延迟 12 ms · 断连 0 次");
     }
 
     #[test]

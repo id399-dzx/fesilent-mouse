@@ -1006,8 +1006,6 @@ pub(super) enum GlassButtonStyle {
     Primary,
     /// 翠绿液态玻璃（用于连接设备 / 重新连接 / 等待接入等正向启动操作）。
     Success,
-    /// 绯红液态玻璃（用于暂停连接 / 取消连接等中止操作）。
-    DangerSolid,
     /// 冰晶白玻（次级操作按钮）。
     Clear,
     /// 紧凑冰晶白玻胶囊（卡片右上角与列表内操作）。
@@ -1259,9 +1257,7 @@ impl LiquidGlassEngine {
                 Vec2::new(13.0, 5.0)
             }
             GlassButtonStyle::Clear => Vec2::new(16.0, 8.0),
-            GlassButtonStyle::Primary
-            | GlassButtonStyle::Success
-            | GlassButtonStyle::DangerSolid => Vec2::new(18.0, 8.0),
+            GlassButtonStyle::Primary | GlassButtonStyle::Success => Vec2::new(18.0, 8.0),
         };
         let galley = ui
             .painter()
@@ -1431,20 +1427,10 @@ impl LiquidGlassEngine {
                         0.14,
                         0.13,
                     ),
-                    GlassButtonStyle::DangerSolid => (
-                        (0.90 - 0.18 * saturate(press_val)).clamp(0.64, 0.93),
-                        [0.87, 0.16, 0.22],
-                        [0.69, 0.09, 0.16],
-                        0.72,
-                        18.0,
-                        0.06,
-                        0.14,
-                        0.13,
-                    ),
                     GlassButtonStyle::Clear
                     | GlassButtonStyle::CompactClear
                     | GlassButtonStyle::Link
-                        if cfg!(windows) && super::theme::is_dark() =>
+                        if super::theme::is_dark() =>
                     {
                         (
                             0.90 - 0.16 * saturate(press_val),

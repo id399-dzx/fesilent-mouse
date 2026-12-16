@@ -2,8 +2,6 @@
 
 use std::time::{Duration, Instant};
 
-use egui::{Pos2, Rect, Vec2};
-
 /// 拖动中两次写入的最小间隔：DDC/CI 一次写入要数十毫秒，太快会堵塞显示器。
 pub const WRITE_INTERVAL: Duration = Duration::from_millis(150);
 
@@ -37,30 +35,6 @@ impl Throttle {
         self.last_value = None;
         percent
     }
-}
-
-/// 面板左上角（逻辑坐标）：贴着托盘图标、朝工作区内侧弹出，并整体夹在工作区内。
-/// 任务栏方向由图标相对工作区的位置判断（图标在工作区之外的那一侧就是任务栏）。
-pub fn panel_origin(icon: Rect, work: Rect, size: Vec2) -> Pos2 {
-    const GAP: f32 = 8.0;
-    let c = icon.center();
-    let (x, y) = if c.y >= work.max.y {
-        (c.x - size.x / 2.0, work.max.y - size.y - GAP)
-    } else if c.y <= work.min.y {
-        (c.x - size.x / 2.0, work.min.y + GAP)
-    } else if c.x <= work.min.x {
-        (work.min.x + GAP, c.y - size.y / 2.0)
-    } else if c.x >= work.max.x {
-        (work.max.x - size.x - GAP, c.y - size.y / 2.0)
-    } else {
-        // 图标在工作区内（如溢出托盘弹窗里）：放在图标上方。
-        (c.x - size.x / 2.0, icon.min.y - size.y - GAP)
-    };
-    let clamp = |v: f32, lo: f32, hi: f32| v.min(hi).max(lo);
-    Pos2::new(
-        clamp(x, work.min.x + GAP, work.max.x - size.x - GAP),
-        clamp(y, work.min.y + GAP, work.max.y - size.y - GAP),
-    )
 }
 
 /// 预览用的假亮度后端：两块显示器，一块不支持（检查面板样式）。
@@ -159,7 +133,6 @@ pub struct PanelState {
     pub batteries_loading: bool,
     /// 已至少读过一次外设电量。
     pub batteries_read: bool,
-    #[cfg(windows)]
     pub local_read: Option<Instant>,
 }
 
@@ -237,7 +210,6 @@ impl BrightnessService {
         let _ = self.tx.send(Command::Refresh);
         let _ = self.battery_tx.send(());
     }
-    #[cfg(windows)]
     pub fn refresh_batteries(&self, force: bool) {
         let Ok(mut state) = self.state.lock() else {
             return;
@@ -402,7 +374,6 @@ fn battery_worker(
             s.peripherals = peripherals;
             s.batteries_loading = false;
             s.batteries_read = true;
-            #[cfg(windows)]
             {
                 s.local_read = Some(Instant::now());
             }
@@ -536,30 +507,6 @@ fn worker(
     }
 }
 
-/// 由托盘图标位置推出工作区：图标离显示器哪条边最近，任务栏就在哪边，工作区到图标为止。
-/// （winit 只给整块显示器的范围，不给任务栏；这样不必调平台接口。）
-pub fn work_area_from_icon(monitor: Rect, icon: Rect) -> Rect {
-    const GAP: f32 = 2.0;
-    let c = icon.center();
-    let distances = [
-        c.y - monitor.min.y,
-        monitor.max.y - c.y,
-        c.x - monitor.min.x,
-        monitor.max.x - c.x,
-    ];
-    let nearest = (0..4)
-        .min_by(|a, b| distances[*a].total_cmp(&distances[*b]))
-        .unwrap_or(1);
-    let mut work = monitor;
-    match nearest {
-        0 => work.min.y = icon.max.y + GAP,
-        1 => work.max.y = icon.min.y - GAP,
-        2 => work.min.x = icon.max.x + GAP,
-        _ => work.max.x = icon.min.x - GAP,
-    }
-    work
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
@@ -637,7 +584,6 @@ mod tests {
         }
     }
 
-    #[cfg(windows)]
     #[test]
     fn battery_refresh_is_on_demand_and_independent_of_display_reads() {
         let reads = Arc::new(Mutex::new(0));
@@ -684,26 +630,6 @@ mod tests {
     }
 
     #[test]
-    fn 由图标位置推出工作区() {
-        let monitor = Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(1920.0, 1080.0));
-        let bottom = Rect::from_min_size(Pos2::new(1700.0, 1048.0), Vec2::new(24.0, 24.0));
-        assert_eq!(work_area_from_icon(monitor, bottom).max.y, 1046.0);
-        let top = Rect::from_min_size(Pos2::new(1300.0, 2.0), Vec2::new(22.0, 22.0));
-        assert_eq!(work_area_from_icon(monitor, top).min.y, 26.0);
-        let left = Rect::from_min_size(Pos2::new(18.0, 500.0), Vec2::new(24.0, 24.0));
-        assert_eq!(work_area_from_icon(monitor, left).min.x, 44.0);
-        let right = Rect::from_min_size(Pos2::new(1878.0, 500.0), Vec2::new(24.0, 24.0));
-        assert_eq!(work_area_from_icon(monitor, right).max.x, 1876.0);
-        // 推出的工作区配合 panel_origin：任务栏在下时面板在图标上方。
-        let p = panel_origin(
-            bottom,
-            work_area_from_icon(monitor, bottom),
-            Vec2::new(300.0, 200.0),
-        );
-        assert_eq!(p.y, 1046.0 - 200.0 - 8.0);
-    }
-
-    #[test]
     fn 节流只写最新值且间隔足够_松手必写() {
         let t0 = Instant::now();
         let mut throttle = Throttle::default();
@@ -727,39 +653,5 @@ mod tests {
             None,
             "值没变不重复写"
         );
-    }
-
-    fn work() -> Rect {
-        Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1920.0, 1040.0))
-    }
-
-    #[test]
-    fn 任务栏在下_面板在图标上方() {
-        let icon = Rect::from_min_size(Pos2::new(1700.0, 1048.0), Vec2::new(24.0, 24.0));
-        let p = panel_origin(icon, work(), Vec2::new(300.0, 200.0));
-        assert_eq!(p.y, 1040.0 - 200.0 - 8.0);
-        assert!(p.x + 300.0 <= 1920.0 && p.x >= 0.0);
-    }
-
-    #[test]
-    fn 菜单栏在上_面板在图标下方() {
-        let work = Rect::from_min_max(Pos2::new(0.0, 25.0), Pos2::new(1512.0, 982.0));
-        let icon = Rect::from_min_size(Pos2::new(1300.0, 2.0), Vec2::new(22.0, 22.0));
-        let p = panel_origin(icon, work, Vec2::new(300.0, 200.0));
-        assert_eq!(p.y, 25.0 + 8.0);
-        assert!((p.x - (1311.0 - 150.0)).abs() < 0.01, "水平居中对准图标");
-    }
-
-    #[test]
-    fn 任务栏在左右_面板在图标侧边且不出界() {
-        let left_work = Rect::from_min_max(Pos2::new(60.0, 0.0), Pos2::new(1920.0, 1080.0));
-        let icon = Rect::from_min_size(Pos2::new(18.0, 1050.0), Vec2::new(24.0, 24.0));
-        let p = panel_origin(icon, left_work, Vec2::new(300.0, 200.0));
-        assert_eq!(p.x, 60.0 + 8.0);
-        assert_eq!(p.y, 1080.0 - 200.0 - 8.0, "贴底角时夹回工作区");
-        let right_work = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1860.0, 1080.0));
-        let icon = Rect::from_min_size(Pos2::new(1878.0, 500.0), Vec2::new(24.0, 24.0));
-        let p = panel_origin(icon, right_work, Vec2::new(300.0, 200.0));
-        assert_eq!(p.x, 1860.0 - 300.0 - 8.0);
     }
 }

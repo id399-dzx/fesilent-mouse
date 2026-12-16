@@ -4,7 +4,7 @@
 ; 建开始菜单快捷方式（桌面快捷方式可选），在「设置 → 应用」登记卸载项。
 ; 安装前若检测到软件正在运行，提示用户先从托盘退出（不强杀：互控中强杀会留下被拦截的输入）。
 ;
-; 构建：makensis /DVERSION=0.2.4 /DVERSION_NUM=0.2.4 /DEXE=<exe 绝对路径> /DOUTFILE=<输出绝对路径> scripts\windows-installer.nsi
+; 构建：makensis /DVERSION=0.2.5 /DVERSION_NUM=0.2.5 /DEXE=<exe 绝对路径> /DOUTFILE=<输出绝对路径> scripts\windows-installer.nsi
 ;（makensis 会切到 scripts\ 目录执行，EXE / OUTFILE 必须传绝对路径）
 ; 静默安装 / 卸载：安装程序 /S；卸载程序 /S。
 

@@ -52,17 +52,13 @@ pub(in crate::ui) struct MotionState {
     pub(super) nav_pill: SlidingPill,
     pub(super) section_content: SectionMotion,
     pub(super) side_pill: SlidingPill,
-    #[cfg(windows)]
     pub(super) control_mode_pill: SlidingPill,
-    #[cfg(windows)]
     pub(super) sharing_pill: SlidingPill,
     pub(super) discovery_pill: SlidingPill,
     pub(super) preset_pill: SlidingPill,
     /// Phase 2：顶部状态胶囊形态、停靠边、剪贴板点击行为、保留周期与筛选胶囊。
     pub(super) capsule_mode_pill: SlidingPill,
-    pub(super) capsule_edge_pill: SlidingPill,
     pub(super) theme_mode_pill: SlidingPill,
-    pub(super) clip_click_pill: SlidingPill,
     pub(super) clip_retention_pill: SlidingPill,
     pub(super) clip_filter_pill: SlidingPill,
     /// 「我的设备」编辑区：方位与对齐方式（同一时间只展开一台设备）。
@@ -90,16 +86,12 @@ impl MotionState {
             nav_pill: SlidingPill::new(),
             section_content: SectionMotion::new(),
             side_pill: SlidingPill::new(),
-            #[cfg(windows)]
             control_mode_pill: SlidingPill::new(),
-            #[cfg(windows)]
             sharing_pill: SlidingPill::new(),
             discovery_pill: SlidingPill::new(),
             preset_pill: SlidingPill::new(),
             capsule_mode_pill: SlidingPill::new(),
-            capsule_edge_pill: SlidingPill::new(),
             theme_mode_pill: SlidingPill::new(),
-            clip_click_pill: SlidingPill::new(),
             clip_retention_pill: SlidingPill::new(),
             clip_filter_pill: SlidingPill::new(),
             device_side_pill: SlidingPill::new(),
@@ -655,13 +647,7 @@ impl WorkspaceMotion {
         now: f64,
         reduced_motion: bool,
     ) -> (f32, bool) {
-        let target_height = if target_side.vertical() {
-            360.0
-        } else if cfg!(windows) {
-            176.0
-        } else {
-            244.0
-        };
+        let target_height = if target_side.vertical() { 360.0 } else { 176.0 };
         if !self.initialized || reduced_motion {
             self.from_height = target_height;
             self.target_height = target_height;

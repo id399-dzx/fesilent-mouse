@@ -44,7 +44,6 @@ mod drag_badge;
 mod drop_catcher;
 mod status_capsule;
 mod views;
-#[cfg(windows)]
 mod windows_ui;
 
 /// 独立 UI 预览不读取用户设置、不发起连接，也不申请输入权限。
@@ -1048,17 +1047,10 @@ fn build_tray_menu(running: bool) -> Menu {
         "连接设备"
     };
     let toggle = MenuItem::with_id("toggle", toggle_label, true, None);
-    let capsule = MenuItem::with_id("capsule", "展开快捷胶囊", true, None);
     let settings = MenuItem::with_id("settings", "打开工作空间…", true, None);
     let quit = MenuItem::with_id("quit", "退出 Fesilent Mouse", true, None);
     let menu = Menu::new();
-    let _ = menu.append_items(&[
-        &toggle,
-        &capsule,
-        &settings,
-        &PredefinedMenuItem::separator(),
-        &quit,
-    ]);
+    let _ = menu.append_items(&[&toggle, &settings, &PredefinedMenuItem::separator(), &quit]);
     menu
 }
 
@@ -1212,8 +1204,6 @@ struct App {
     /// 对齐调整卡片是否打开（点击空间排列两设备之间弹出）。
     align_card_open: bool,
     /// 托盘快捷面板与后台亮度服务（第一次打开时创建，F-1068）。
-    panel: Option<views::tray_panel::TrayPanel>,
-    panel_failed: bool,
     brightness: Option<crate::brightness::BrightnessService>,
     #[cfg(target_os = "macos")]
     drop_catcher: Option<drop_catcher::DropCatcher>,
@@ -1249,7 +1239,6 @@ struct App {
     clip_thumbs: std::collections::HashMap<u64, egui::TextureHandle>,
     /// 按前台应用自动锁定规则的文本编辑草稿（逗号分隔）。
     auto_lock_apps_draft: String,
-    #[cfg(windows)]
     sharing_files: bool,
     section: views::Section,
     motion: views::MotionState,
@@ -1475,8 +1464,6 @@ impl App {
             align_guide: None,
             align_guide_failed: false,
             pending_guide: None,
-            panel: None,
-            panel_failed: false,
             brightness: None,
             // 预览可直接打开对齐卡片检查样式（FESILENT_UI_PREVIEW_ALIGN_CARD=1）。
             align_card_open: ui_preview
@@ -1510,7 +1497,6 @@ impl App {
             clip_thumbs: std::collections::HashMap::new(),
             auto_lock_apps_draft,
             // 预览可直接打开指定页面检查布局（FESILENT_UI_PREVIEW_SECTION=controls 等）。
-            #[cfg(windows)]
             sharing_files: ui_preview
                 && std::env::var("FESILENT_UI_PREVIEW_SECTION").as_deref() == Ok("files"),
             section: if ui_preview {
@@ -1620,21 +1606,6 @@ impl App {
                     self.handle.is_running()
                 };
                 self.set_toggle_text(running);
-            }
-            "capsule" => {
-                let mode = self
-                    .config
-                    .lock()
-                    .map(|c| c.capsule_mode)
-                    .unwrap_or(config::CapsuleMode::AlwaysVisible);
-                if let Some(capsule) = self.status_capsule.as_mut() {
-                    let effective = if mode == config::CapsuleMode::Off {
-                        config::CapsuleMode::EventOnly
-                    } else {
-                        mode
-                    };
-                    capsule.toggle_expanded(effective);
-                }
             }
             "settings" => {
                 self.activate_window();
@@ -1753,8 +1724,7 @@ impl App {
             }
         }
         egui_glow.paint(gl_window.window());
-        // 托盘面板打开时截图请求留给面板（预览检查面板样式）。
-        if self.ui_preview && !self.panel.as_ref().is_some_and(|p| p.is_open()) {
+        if self.ui_preview {
             capture_frame_if_requested(self.gl.as_deref(), gl_window.window());
         }
         gl_window.swap_buffers();
@@ -1989,24 +1959,18 @@ impl App {
                     percent: p.percent,
                     estimated: p.estimated,
                     wired: p.wired,
-                    #[cfg(windows)]
                     stale: p.stale,
                     from_peer: false,
                 });
             }
         }
         for p in self.handle.status.peer_peripherals(active_id) {
-            if cfg!(windows)
-                || !out
-                    .iter()
-                    .any(|existing| existing.name.eq_ignore_ascii_case(&p.name))
             {
                 out.push(status_capsule::CapsulePeripheral {
                     name: p.name,
                     percent: p.percent,
                     estimated: p.estimated,
                     wired: p.wired,
-                    #[cfg(windows)]
                     stale: !self.handle.status.connected(),
                     from_peer: true,
                 });
@@ -2027,13 +1991,10 @@ impl App {
             .and_then(|id| cfg.devices.record(id))
             .map(|r| r.name.clone())
             .or_else(|| cfg.connect.clone());
-        #[cfg(windows)]
         let peer = self.handle.status.peer_fingerprint();
-        #[cfg(windows)]
         let active_id = peer
             .map(|fp| ms_core::topology::DeviceId::from_fingerprint(fp).to_string())
             .or(active_id);
-        #[cfg(windows)]
         let active_name = if peer.is_some() {
             active_id
                 .as_deref()
@@ -2051,11 +2012,9 @@ impl App {
                 id: r.fingerprint.clone(),
                 name: r.name.clone(),
                 battery: self.handle.status.battery_for_fingerprint(&r.fingerprint),
-                #[cfg(windows)]
                 busy: self.handle.status.peer_busy(&r.fingerprint),
             })
             .collect();
-        #[cfg(windows)]
         let devices = windows_ui::active_first(devices, active_id.as_deref());
         let active_device_battery = self.handle.status.active_peer_battery().or_else(|| {
             active_id
@@ -2069,10 +2028,7 @@ impl App {
             .as_ref()
             .map(|s| s.snapshot())
             .unwrap_or_default();
-        #[cfg(windows)]
         let peripherals = self.combine_peripherals(active_id.as_deref(), panel_state.peripherals);
-        #[cfg(not(windows))]
-        let peripherals = self.merged_peripherals(active_id.as_deref());
         status_capsule::CapsuleSnapshot {
             dark,
             mode: cfg.capsule_mode,
@@ -2086,7 +2042,6 @@ impl App {
             locked: self.handle.status.local_locked(),
             auto_lock_reason: self.handle.status.auto_lock_reason(),
             rtt_ms: self.handle.status.rtt_ms(),
-            #[cfg(windows)]
             peer,
             active_device_id: active_id,
             active_device_name: active_name,
@@ -2096,11 +2051,9 @@ impl App {
             displays: panel_state.displays,
             displays_loading: panel_state.loading,
             peripherals,
-            #[cfg(windows)]
             local_read: panel_state.local_read,
             peripherals_loading: panel_state.batteries_loading,
             keep_awake: cfg.keep_awake,
-            physical_align: cfg.physical_align,
         }
     }
 
@@ -2226,63 +2179,23 @@ impl App {
                 self.on_menu("toggle");
             }
             CapsuleAction::SelectDevice(id) => {
-                #[cfg(windows)]
-                {
-                    let mut cfg = self
-                        .config
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .clone();
-                    let mut dirty = false;
-                    self.connect_saved_device(&mut cfg, &mut dirty, &id);
-                    if self.form_error.is_some() {
-                        self.section = views::Section::Connection;
-                        self.activate_window();
-                        self.redraw();
-                    }
-                }
-                #[cfg(not(windows))]
-                {
-                    let mut cfg = self
-                        .config
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .clone();
-                    if cfg.devices.select(&id).is_ok() {
-                        if let Some(rec) = cfg.devices.record(&id) {
-                            if let Some(placement) = rec.placement {
-                                cfg.side = match placement.side {
-                                    ms_proto::Edge::Left => "left",
-                                    ms_proto::Edge::Top => "top",
-                                    ms_proto::Edge::Bottom => "bottom",
-                                    ms_proto::Edge::Right => "right",
-                                }
-                                .to_owned();
-                                cfg.display_offset = placement.offset_px;
-                            }
-                            cfg.connect = rec.address.clone();
-                            self.peer_ip = cfg.connect.clone().unwrap_or_default();
-                            self.manual_connection = !self.peer_ip.is_empty();
-                        }
-                        self.store_config(&cfg);
-                        if self.handle.is_running() {
-                            self.handle.stop();
-                            self.handle.start();
-                        }
-                    }
+                let mut cfg = self
+                    .config
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                let mut dirty = false;
+                self.connect_saved_device(&mut cfg, &mut dirty, &id);
+                if self.form_error.is_some() {
+                    self.section = views::Section::Connection;
+                    self.activate_window();
+                    self.redraw();
                 }
             }
             CapsuleAction::OpenWorkspace => {
-                #[cfg(windows)]
                 {
                     self.section = views::Section::Connection;
                 }
-                self.activate_window();
-                self.redraw();
-            }
-            CapsuleAction::OpenAlignCard => {
-                self.section = views::Section::Connection;
-                self.align_card_open = true;
                 self.activate_window();
                 self.redraw();
             }
@@ -2300,17 +2213,9 @@ impl App {
             }
             CapsuleAction::SendShelfFile(id) => {
                 let paths = crate::shelf::path_by_id(id).into_iter().collect();
-                #[cfg(windows)]
                 self.send_shelf_to(_snapshot.peer, paths);
-                #[cfg(not(windows))]
-                self.send_shelf_paths(paths);
             }
-            #[cfg(windows)]
             CapsuleAction::SendBatch(paths) => self.send_shelf_to(_snapshot.peer, paths),
-            #[cfg(not(windows))]
-            CapsuleAction::SendAllShelf => {
-                self.send_shelf_paths(crate::shelf::all_sendable_paths());
-            }
             CapsuleAction::MoveAnchor { edge, anchor_x } => {
                 let mut cfg = self
                     .config
@@ -2333,7 +2238,6 @@ impl App {
                     capsule.sync_mode(mode);
                 }
             }
-            #[cfg(windows)]
             CapsuleAction::RefreshBatteries => {
                 self.ensure_brightness_service();
                 if let Some(service) = &self.brightness {
@@ -2428,10 +2332,6 @@ impl App {
     }
 
     /// 将文件中转架选定文件通过既有 QUIC 后台通道直传对端。
-    #[cfg(not(windows))]
-    pub(super) fn send_shelf_paths(&mut self, paths: Vec<PathBuf>) {
-        self.send_shelf_to(None, paths);
-    }
     fn send_shelf_to(&mut self, _peer: Option<[u8; 32]>, paths: Vec<PathBuf>) {
         if paths.is_empty() {
             return;
@@ -2442,12 +2342,12 @@ impl App {
             .map(|c| (c.capsule_mode, c.capsule_toasts))
             .unwrap_or((config::CapsuleMode::AlwaysVisible, true));
         if self.ui_preview {
-            let msg = format!("预览模式：已模拟发送 {} 个中转架文件。", paths.len());
+            let msg = format!("预览模式：已模拟发送 {} 个待发文件。", paths.len());
             self.settings_notice = Some((msg.clone(), std::time::Instant::now()));
             if toasts_on && let Some(capsule) = self.status_capsule.as_mut() {
                 capsule.show_toast(
                     status_capsule::CapsuleToast::info(
-                        "中转架",
+                        "待发文件",
                         "预览发送",
                         msg,
                         egui::Color32::from_rgb(79, 70, 229),
@@ -2458,27 +2358,24 @@ impl App {
             return;
         }
         if !self.handle.status.connected() {
-            self.form_error = Some("请先连接对端设备，再发送中转架文件。".into());
+            self.form_error = Some("请先连接对端设备，再发送待发文件。".into());
             return;
         }
         let count = paths.len();
-        #[cfg(windows)]
         if paths.iter().any(|p| !p.is_file())
             || !_peer.is_some_and(|fp| self.handle.status.queue_for_peer(fp, paths))
         {
-            self.form_error = Some("文件或连接目标已变化，请核对中转架后再发送。".into());
+            self.form_error = Some("文件或连接目标已变化，请核对待发文件后再发送。".into());
             self.section = views::Section::Sharing;
             self.activate_window();
             self.redraw();
             return;
         }
-        #[cfg(not(windows))]
-        self.handle.status.queue_shelf_send(paths);
         if toasts_on && let Some(capsule) = self.status_capsule.as_mut() {
             capsule.show_toast(
                 status_capsule::CapsuleToast::info(
                     "发送中",
-                    "开始发送中转架文件",
+                    "开始发送待发文件",
                     format!("正在发往对端（{count} 个文件）"),
                     egui::Color32::from_rgb(79, 70, 229),
                 ),
@@ -2554,39 +2451,6 @@ impl App {
     }
 
     /// 预先创建拖放图标窗口：首次拖到本机时不必当场建 GL 上下文（会卡一下）。
-    /// 左键托盘图标：打开 / 收起快捷面板。面板与亮度服务第一次打开时创建（F-1068）。
-    fn toggle_panel(&mut self, event_loop: &ActiveEventLoop, icon: egui::Rect) {
-        if let Some(panel) = self.panel.as_mut()
-            && panel.is_open()
-        {
-            panel.hide();
-            return;
-        }
-        if self.gl_window.is_none() {
-            return;
-        }
-        if self.panel.is_none() && !self.panel_failed {
-            // SAFETY: 在事件循环回调（主线程、循环活跃）中创建面板 GL 上下文。
-            match unsafe { views::tray_panel::TrayPanel::new(event_loop, self.proxy.clone()) } {
-                Ok(panel) => {
-                    tracing::info!(target: "mouseshare::ui", "托盘面板已创建");
-                    self.panel = Some(panel);
-                }
-                Err(error) => {
-                    tracing::warn!(target: "mouseshare::ui", %error, "托盘面板不可用，本次运行不再尝试");
-                    self.panel_failed = true;
-                }
-            }
-            // 创建会切换当前 GL 上下文：让主窗口下次绘制前切回。
-            self.current_overlay = Some(OverlayKind::Panel);
-        }
-        self.ensure_brightness_service();
-        if let (Some(panel), Some(service)) = (self.panel.as_mut(), &self.brightness) {
-            service.refresh();
-            panel.show_near(event_loop, icon);
-        }
-    }
-
     fn ensure_drag_badge(&mut self, event_loop: &ActiveEventLoop) {
         // 主窗口建好之前不建：各窗口 GL 上下文的切换以主窗口为基准。
         if self.drag_badge.is_none() && !self.drag_badge_failed && self.gl_window.is_some() {
@@ -2700,7 +2564,6 @@ enum OverlayKind {
     Badge,
     Capsule,
     Guide,
-    Panel,
 }
 
 /// 本机参考线的显示请求（空间排列拖动时由界面发出）。
@@ -2763,18 +2626,6 @@ impl ApplicationHandler<UserEvent> for App {
             self.ensure_drag_badge(event_loop);
             self.ensure_status_capsule(event_loop);
         }
-        // 预览：FESILENT_UI_PREVIEW_PANEL=1 启动即打开托盘面板（假装点了主显示器右上角的图标）。
-        if self.ui_preview
-            && std::env::var("FESILENT_UI_PREVIEW_PANEL").ok().as_deref() == Some("1")
-            && let Some(monitor) = event_loop.primary_monitor()
-        {
-            let (p, s) = (monitor.position(), monitor.size());
-            let icon = egui::Rect::from_min_size(
-                egui::pos2((p.x + s.width as i32 - 160) as f32, p.y as f32 + 2.0),
-                egui::vec2(44.0, 44.0),
-            );
-            self.toggle_panel(event_loop, icon);
-        }
         #[cfg(target_os = "macos")]
         {
             match drop_catcher::DropCatcher::new(event_loop) {
@@ -2832,34 +2683,6 @@ impl ApplicationHandler<UserEvent> for App {
                 WindowEvent::HoveredFile(_) => catcher.on_hovered(),
                 WindowEvent::DroppedFile(_) => catcher.on_dropped(),
                 _ => {}
-            }
-            return;
-        }
-        if let Some(panel) = self.panel.as_mut()
-            && panel.id() == id
-        {
-            match event {
-                WindowEvent::RedrawRequested => {
-                    if let Some(service) = &self.brightness {
-                        let close =
-                            panel.draw(self.current_overlay != Some(OverlayKind::Panel), service);
-                        self.current_overlay = Some(OverlayKind::Panel);
-                        if close {
-                            panel.hide();
-                        }
-                    }
-                }
-                WindowEvent::Focused(focused) => panel.on_focus(focused),
-                WindowEvent::CloseRequested => panel.hide(),
-                WindowEvent::Resized(size) => {
-                    panel.resize(size);
-                    panel.request_redraw();
-                }
-                other => {
-                    if panel.on_window_event(&other) {
-                        panel.request_redraw();
-                    }
-                }
             }
             return;
         }
@@ -2955,16 +2778,11 @@ impl ApplicationHandler<UserEvent> for App {
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| "文件".into());
                 let _ = crate::shelf::add_paths([path]);
-                #[cfg(windows)]
                 {
                     self.sharing_files = true;
                 }
                 self.settings_notice = Some((
-                    if cfg!(windows) {
-                        format!("已加入文件中转架：{name}")
-                    } else {
-                        format!("已加入零拷贝文件中转架：{name}")
-                    },
+                    { format!("已加入待发文件：{name}") },
                     std::time::Instant::now(),
                 ));
                 if let Some(w) = &self.gl_window {
@@ -2998,7 +2816,6 @@ impl ApplicationHandler<UserEvent> for App {
                     .unwrap_or(config::CapsuleMode::AlwaysVisible);
                 if let Some(capsule) = self.status_capsule.as_mut() {
                     capsule.toggle_screen_tab(mode);
-                    #[cfg(windows)]
                     if capsule.screen_open()
                         && let Some(service) = &self.brightness
                     {
@@ -3014,22 +2831,15 @@ impl ApplicationHandler<UserEvent> for App {
                     .map(|c| c.capsule_mode)
                     .unwrap_or(config::CapsuleMode::AlwaysVisible);
                 if let Some(capsule) = self.status_capsule.as_mut() {
-                    #[cfg(windows)]
                     if !capsule.screen_open() {
                         capsule.toggle_screen_tab(mode);
                     }
-                    #[cfg(not(windows))]
-                    capsule.toggle_screen_tab(mode);
-                    #[cfg(windows)]
                     if let Some(service) = &self.brightness {
                         service.refresh_batteries(false);
                     }
                 }
             }
             UserEvent::PanelRepaint => {
-                if let Some(panel) = &self.panel {
-                    panel.request_redraw();
-                }
                 if let Some(capsule) = self.status_capsule.as_mut() {
                     capsule.request_frame();
                 }
