@@ -161,17 +161,6 @@ pub fn path_by_id(id: u64) -> Option<PathBuf> {
         .map(|e| e.path.clone())
 }
 
-/// 取出全部有效非目录文件路径（用于一键全部发往对端）。
-#[cfg(not(windows))]
-pub fn all_sendable_paths() -> Vec<PathBuf> {
-    let items = STORE.items.lock().unwrap_or_else(|e| e.into_inner());
-    items
-        .iter()
-        .filter(|e| !e.missing && !e.is_dir && e.path.exists())
-        .map(|e| e.path.clone())
-        .collect()
-}
-
 /// 预览模式专用虚构样例（绝不写盘）。
 pub fn seed_preview_samples() {
     *STORE.storage_path.lock().unwrap_or_else(|e| e.into_inner()) = None;

@@ -43,10 +43,7 @@ impl App {
                     ui.label(medium_text("我的设备", 16.0));
                     tag_pill(
                         ui,
-                        &format!(
-                            "{} 台",
-                            cfg.devices.records.len() + usize::from(cfg!(windows))
-                        ),
+                        &format!("{} 台", cfg.devices.records.len() + 1),
                         muted(),
                         track(),
                     );
@@ -62,7 +59,6 @@ impl App {
                         if add_resp.clicked() {
                             self.add_saved_device(cfg, dirty);
                         }
-                        #[cfg(windows)]
                         if self.first_pairing(cfg) && compact_button(ui, "外设电量").clicked() {
                             let _ = self.proxy.send_event(UserEvent::OpenCapsuleScreen);
                         }
@@ -71,7 +67,7 @@ impl App {
             );
             ui.add_space(2.0);
             ui.label(
-                RichText::new(if cfg!(windows) && cfg.devices.records.is_empty() {
+                RichText::new(if cfg.devices.records.is_empty() {
                     "点“添加设备”，在两台电脑上核对配对码。"
                 } else {
                     "点「连接」切换目标；点「编辑」修改名称、方位与对齐。"
@@ -235,13 +231,13 @@ impl App {
                         ui.spacing_mut().item_spacing.x = 10.0;
                         device_glyph(ui, form, false);
                         ui.vertical(|ui| {
-                            if cfg!(windows) {
+                            {
                                 ui.set_width((ui.available_width() - 88.).max(90.));
                             }
                             ui.spacing_mut().item_spacing.y = 2.0;
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0;
-                                if cfg!(windows) {
+                                {
                                     let w = (ui.available_width() - 119.).max(50.);
                                     ui.allocate_ui(Vec2::new(w, 20.), |ui| {
                                         ui.add(
@@ -249,8 +245,6 @@ impl App {
                                         )
                                         .on_hover_text(&name);
                                     });
-                                } else {
-                                    ui.add(egui::Label::new(medium_text(&name, 14.0)).truncate());
                                 }
                                 tag_pill(ui, "本机", PURPLE, Color32::WHITE);
                                 if let Some((pct, charging)) = crate::battery::local() {
@@ -267,7 +261,7 @@ impl App {
                             if computer != name {
                                 parts.push(format!("电脑名 {computer}"));
                             }
-                            if cfg!(windows) {
+                            {
                                 let detail = parts.join(" · ");
                                 ui.add(
                                     egui::Label::new(
@@ -276,10 +270,6 @@ impl App {
                                     .truncate(),
                                 )
                                 .on_hover_text(detail);
-                            } else {
-                                ui.label(
-                                    RichText::new(parts.join(" · ")).size(12.0).color(muted()),
-                                );
                             }
                         });
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -395,12 +385,8 @@ impl App {
                     battery_inline_pill(ui, pct, charging);
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    #[cfg(windows)]
                     let blocked = self.switch_blocked(&record.fingerprint);
-                    #[cfg(not(windows))]
-                    let blocked: Option<&str> = None;
                     let btn_label = if selected { "重连" } else { "连接" };
-                    #[cfg(windows)]
                     let btn_label = if blocked == Some(windows_ui::BUSY) {
                         "使用中"
                     } else {
@@ -852,7 +838,7 @@ impl App {
         let pair_target = self.handle.status.pair_target();
         // 当前连接 → 已配对 → 可连接 → 使用中，同组按名称。
         let mut peers = peers;
-        if cfg!(windows) {
+        {
             peers.retain(|p| {
                 p.device_id.is_empty()
                     || !cfg
@@ -879,14 +865,7 @@ impl App {
                 Layout::left_to_right(Align::Center),
                 |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
-                    ui.label(medium_text(
-                        if cfg!(windows) {
-                            "附近未配对的设备"
-                        } else {
-                            "附近的设备"
-                        },
-                        16.0,
-                    ));
+                    ui.label(medium_text("附近未配对的设备", 16.0));
                     tag_pill(ui, &format!("{} 台", peers.len()), muted(), track());
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let (text, color) = if running {
@@ -901,7 +880,7 @@ impl App {
                             let t = ui.ctx().input(|i| i.time);
                             // Windows：圆点完全滚出裁剪区时不为它唤醒整个设置窗口。
                             // 仍按绝对时间计算相位，重新可见时立即接续。留出抗锯齿边缘。
-                            if !cfg!(windows) || ui.is_rect_visible(dot.expand(1.0)) {
+                            if ui.is_rect_visible(dot.expand(1.0)) {
                                 ui.ctx()
                                     .request_repaint_after(std::time::Duration::from_millis(60));
                             }
@@ -916,9 +895,9 @@ impl App {
             );
             ui.add_space(2.0);
             ui.label(
-                RichText::new(
-if cfg!(windows){"在两台电脑上打开 Fesilent Mouse，选择配对并核对配对码。"}else{"同一局域网里打开了 Fesilent Mouse 的电脑会出现在这里；配对需两台各点一次并核对配对码。"},
-                )
+                RichText::new({
+                    "在两台电脑上打开 Fesilent Mouse，选择配对并核对配对码。"
+                })
                 .size(12.5)
                 .color(muted()),
             );
@@ -926,10 +905,10 @@ if cfg!(windows){"在两台电脑上打开 Fesilent Mouse，选择配对并核�
             if peers.is_empty() {
                 surface_well(ui, |ui| {
                     ui.label(
-                        RichText::new(if cfg!(windows)&&running{"尚未发现未配对设备。可在高级连接与配对里填写 IP。"}else if running {
-                            "暂未发现其他设备。请在另一台电脑上打开 Fesilent Mouse 并启用互控；路由器开启 AP 隔离或不在同一网段时，请在下方「高级连接与配对」里填写 IP。"
+                        RichText::new(if running {
+                            "尚未发现未配对设备。可在高级连接与配对里填写 IP。"
                         } else {
-if cfg!(windows){"点上方“添加设备”开始搜索。"}else{"互控已暂停，暂不搜索附近设备。"}
+                            "点上方“添加设备”开始搜索。"
                         })
                         .size(12.5)
                         .color(muted()),
@@ -1115,14 +1094,8 @@ if cfg!(windows){"点上方“添加设备”开始搜索。"}else{"互控已暂
         dirty: &mut bool,
         fingerprint: &str,
     ) {
-        #[cfg(windows)]
         if let Some(reason) = self.switch_blocked(fingerprint) {
             self.form_error = Some(reason.into());
-            return;
-        }
-        #[cfg(not(windows))]
-        if transfers::center().has_active() {
-            self.form_error = Some("请先完成或取消文件传输，再切换设备。".into());
             return;
         }
         let mut next = cfg.clone();

@@ -44,7 +44,6 @@ mod drag_badge;
 mod drop_catcher;
 mod status_capsule;
 mod views;
-#[cfg(windows)]
 mod windows_ui;
 
 /// 独立 UI 预览不读取用户设置、不发起连接，也不申请输入权限。
@@ -1249,7 +1248,6 @@ struct App {
     clip_thumbs: std::collections::HashMap<u64, egui::TextureHandle>,
     /// 按前台应用自动锁定规则的文本编辑草稿（逗号分隔）。
     auto_lock_apps_draft: String,
-    #[cfg(windows)]
     sharing_files: bool,
     section: views::Section,
     motion: views::MotionState,
@@ -1510,7 +1508,6 @@ impl App {
             clip_thumbs: std::collections::HashMap::new(),
             auto_lock_apps_draft,
             // 预览可直接打开指定页面检查布局（FESILENT_UI_PREVIEW_SECTION=controls 等）。
-            #[cfg(windows)]
             sharing_files: ui_preview
                 && std::env::var("FESILENT_UI_PREVIEW_SECTION").as_deref() == Ok("files"),
             section: if ui_preview {
@@ -1989,24 +1986,18 @@ impl App {
                     percent: p.percent,
                     estimated: p.estimated,
                     wired: p.wired,
-                    #[cfg(windows)]
                     stale: p.stale,
                     from_peer: false,
                 });
             }
         }
         for p in self.handle.status.peer_peripherals(active_id) {
-            if cfg!(windows)
-                || !out
-                    .iter()
-                    .any(|existing| existing.name.eq_ignore_ascii_case(&p.name))
             {
                 out.push(status_capsule::CapsulePeripheral {
                     name: p.name,
                     percent: p.percent,
                     estimated: p.estimated,
                     wired: p.wired,
-                    #[cfg(windows)]
                     stale: !self.handle.status.connected(),
                     from_peer: true,
                 });
@@ -2027,13 +2018,10 @@ impl App {
             .and_then(|id| cfg.devices.record(id))
             .map(|r| r.name.clone())
             .or_else(|| cfg.connect.clone());
-        #[cfg(windows)]
         let peer = self.handle.status.peer_fingerprint();
-        #[cfg(windows)]
         let active_id = peer
             .map(|fp| ms_core::topology::DeviceId::from_fingerprint(fp).to_string())
             .or(active_id);
-        #[cfg(windows)]
         let active_name = if peer.is_some() {
             active_id
                 .as_deref()
@@ -2051,11 +2039,9 @@ impl App {
                 id: r.fingerprint.clone(),
                 name: r.name.clone(),
                 battery: self.handle.status.battery_for_fingerprint(&r.fingerprint),
-                #[cfg(windows)]
                 busy: self.handle.status.peer_busy(&r.fingerprint),
             })
             .collect();
-        #[cfg(windows)]
         let devices = windows_ui::active_first(devices, active_id.as_deref());
         let active_device_battery = self.handle.status.active_peer_battery().or_else(|| {
             active_id
@@ -2069,10 +2055,7 @@ impl App {
             .as_ref()
             .map(|s| s.snapshot())
             .unwrap_or_default();
-        #[cfg(windows)]
         let peripherals = self.combine_peripherals(active_id.as_deref(), panel_state.peripherals);
-        #[cfg(not(windows))]
-        let peripherals = self.merged_peripherals(active_id.as_deref());
         status_capsule::CapsuleSnapshot {
             dark,
             mode: cfg.capsule_mode,
@@ -2086,7 +2069,6 @@ impl App {
             locked: self.handle.status.local_locked(),
             auto_lock_reason: self.handle.status.auto_lock_reason(),
             rtt_ms: self.handle.status.rtt_ms(),
-            #[cfg(windows)]
             peer,
             active_device_id: active_id,
             active_device_name: active_name,
@@ -2096,7 +2078,6 @@ impl App {
             displays: panel_state.displays,
             displays_loading: panel_state.loading,
             peripherals,
-            #[cfg(windows)]
             local_read: panel_state.local_read,
             peripherals_loading: panel_state.batteries_loading,
             keep_awake: cfg.keep_awake,
@@ -2226,54 +2207,20 @@ impl App {
                 self.on_menu("toggle");
             }
             CapsuleAction::SelectDevice(id) => {
-                #[cfg(windows)]
-                {
-                    let mut cfg = self
-                        .config
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .clone();
-                    let mut dirty = false;
-                    self.connect_saved_device(&mut cfg, &mut dirty, &id);
-                    if self.form_error.is_some() {
-                        self.section = views::Section::Connection;
-                        self.activate_window();
-                        self.redraw();
-                    }
-                }
-                #[cfg(not(windows))]
-                {
-                    let mut cfg = self
-                        .config
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .clone();
-                    if cfg.devices.select(&id).is_ok() {
-                        if let Some(rec) = cfg.devices.record(&id) {
-                            if let Some(placement) = rec.placement {
-                                cfg.side = match placement.side {
-                                    ms_proto::Edge::Left => "left",
-                                    ms_proto::Edge::Top => "top",
-                                    ms_proto::Edge::Bottom => "bottom",
-                                    ms_proto::Edge::Right => "right",
-                                }
-                                .to_owned();
-                                cfg.display_offset = placement.offset_px;
-                            }
-                            cfg.connect = rec.address.clone();
-                            self.peer_ip = cfg.connect.clone().unwrap_or_default();
-                            self.manual_connection = !self.peer_ip.is_empty();
-                        }
-                        self.store_config(&cfg);
-                        if self.handle.is_running() {
-                            self.handle.stop();
-                            self.handle.start();
-                        }
-                    }
+                let mut cfg = self
+                    .config
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                let mut dirty = false;
+                self.connect_saved_device(&mut cfg, &mut dirty, &id);
+                if self.form_error.is_some() {
+                    self.section = views::Section::Connection;
+                    self.activate_window();
+                    self.redraw();
                 }
             }
             CapsuleAction::OpenWorkspace => {
-                #[cfg(windows)]
                 {
                     self.section = views::Section::Connection;
                 }
@@ -2300,17 +2247,9 @@ impl App {
             }
             CapsuleAction::SendShelfFile(id) => {
                 let paths = crate::shelf::path_by_id(id).into_iter().collect();
-                #[cfg(windows)]
                 self.send_shelf_to(_snapshot.peer, paths);
-                #[cfg(not(windows))]
-                self.send_shelf_paths(paths);
             }
-            #[cfg(windows)]
             CapsuleAction::SendBatch(paths) => self.send_shelf_to(_snapshot.peer, paths),
-            #[cfg(not(windows))]
-            CapsuleAction::SendAllShelf => {
-                self.send_shelf_paths(crate::shelf::all_sendable_paths());
-            }
             CapsuleAction::MoveAnchor { edge, anchor_x } => {
                 let mut cfg = self
                     .config
@@ -2333,7 +2272,6 @@ impl App {
                     capsule.sync_mode(mode);
                 }
             }
-            #[cfg(windows)]
             CapsuleAction::RefreshBatteries => {
                 self.ensure_brightness_service();
                 if let Some(service) = &self.brightness {
@@ -2428,10 +2366,6 @@ impl App {
     }
 
     /// 将文件中转架选定文件通过既有 QUIC 后台通道直传对端。
-    #[cfg(not(windows))]
-    pub(super) fn send_shelf_paths(&mut self, paths: Vec<PathBuf>) {
-        self.send_shelf_to(None, paths);
-    }
     fn send_shelf_to(&mut self, _peer: Option<[u8; 32]>, paths: Vec<PathBuf>) {
         if paths.is_empty() {
             return;
@@ -2462,7 +2396,6 @@ impl App {
             return;
         }
         let count = paths.len();
-        #[cfg(windows)]
         if paths.iter().any(|p| !p.is_file())
             || !_peer.is_some_and(|fp| self.handle.status.queue_for_peer(fp, paths))
         {
@@ -2472,8 +2405,6 @@ impl App {
             self.redraw();
             return;
         }
-        #[cfg(not(windows))]
-        self.handle.status.queue_shelf_send(paths);
         if toasts_on && let Some(capsule) = self.status_capsule.as_mut() {
             capsule.show_toast(
                 status_capsule::CapsuleToast::info(
@@ -2955,16 +2886,11 @@ impl ApplicationHandler<UserEvent> for App {
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| "文件".into());
                 let _ = crate::shelf::add_paths([path]);
-                #[cfg(windows)]
                 {
                     self.sharing_files = true;
                 }
                 self.settings_notice = Some((
-                    if cfg!(windows) {
-                        format!("已加入文件中转架：{name}")
-                    } else {
-                        format!("已加入零拷贝文件中转架：{name}")
-                    },
+                    { format!("已加入文件中转架：{name}") },
                     std::time::Instant::now(),
                 ));
                 if let Some(w) = &self.gl_window {
@@ -2998,7 +2924,6 @@ impl ApplicationHandler<UserEvent> for App {
                     .unwrap_or(config::CapsuleMode::AlwaysVisible);
                 if let Some(capsule) = self.status_capsule.as_mut() {
                     capsule.toggle_screen_tab(mode);
-                    #[cfg(windows)]
                     if capsule.screen_open()
                         && let Some(service) = &self.brightness
                     {
@@ -3014,13 +2939,9 @@ impl ApplicationHandler<UserEvent> for App {
                     .map(|c| c.capsule_mode)
                     .unwrap_or(config::CapsuleMode::AlwaysVisible);
                 if let Some(capsule) = self.status_capsule.as_mut() {
-                    #[cfg(windows)]
                     if !capsule.screen_open() {
                         capsule.toggle_screen_tab(mode);
                     }
-                    #[cfg(not(windows))]
-                    capsule.toggle_screen_tab(mode);
-                    #[cfg(windows)]
                     if let Some(service) = &self.brightness {
                         service.refresh_batteries(false);
                     }

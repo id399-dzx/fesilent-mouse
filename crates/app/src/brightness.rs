@@ -159,7 +159,6 @@ pub struct PanelState {
     pub batteries_loading: bool,
     /// 已至少读过一次外设电量。
     pub batteries_read: bool,
-    #[cfg(windows)]
     pub local_read: Option<Instant>,
 }
 
@@ -237,7 +236,6 @@ impl BrightnessService {
         let _ = self.tx.send(Command::Refresh);
         let _ = self.battery_tx.send(());
     }
-    #[cfg(windows)]
     pub fn refresh_batteries(&self, force: bool) {
         let Ok(mut state) = self.state.lock() else {
             return;
@@ -402,7 +400,6 @@ fn battery_worker(
             s.peripherals = peripherals;
             s.batteries_loading = false;
             s.batteries_read = true;
-            #[cfg(windows)]
             {
                 s.local_read = Some(Instant::now());
             }
@@ -637,7 +634,6 @@ mod tests {
         }
     }
 
-    #[cfg(windows)]
     #[test]
     fn battery_refresh_is_on_demand_and_independent_of_display_reads() {
         let reads = Arc::new(Mutex::new(0));

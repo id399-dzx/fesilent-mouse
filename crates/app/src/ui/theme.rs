@@ -266,13 +266,9 @@ pub(super) fn install(ctx: &egui::Context) {
         widget.fg_stroke = Stroke::new(1.0_f32, ink());
         widget.corner_radius = 10.into();
     }
-    style.spacing.item_spacing = if cfg!(windows) {
-        Vec2::new(8., 4.)
-    } else {
-        Vec2::new(10., 9.)
-    };
+    style.spacing.item_spacing = Vec2::new(8., 4.);
     style.spacing.button_padding = Vec2::new(14.0, 8.0);
-    style.spacing.interact_size.y = if cfg!(windows) { 21. } else { 34. };
+    style.spacing.interact_size.y = 21.;
     style.spacing.slider_width = 210.0;
     for (kind, font) in [
         (egui::TextStyle::Heading, medium_font(20.0)),
@@ -283,7 +279,7 @@ pub(super) fn install(ctx: &egui::Context) {
     ] {
         style.text_styles.insert(kind, font);
     }
-    if cfg!(windows) {
+    {
         // Winit may resolve the OS theme on the first frame after style installation.
         let theme = if dark {
             egui::Theme::Dark
@@ -292,8 +288,6 @@ pub(super) fn install(ctx: &egui::Context) {
         };
         ctx.set_theme(theme);
         ctx.set_style_of(theme, style);
-    } else {
-        ctx.set_style(style);
     }
 }
 
@@ -344,24 +338,6 @@ pub(super) fn success_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
         id,
         label,
         GlassButtonStyle::Success,
-        Vec2::new(112.0, 37.0),
-        medium_font(13.5),
-        Color32::WHITE,
-    )
-}
-
-/// 绯红液态玻璃主操作按钮（用于暂停连接、取消连接）。
-pub(super) fn danger_solid_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
-    let id = ui.make_persistent_id(("glass_danger_solid_btn", label));
-    let glass = context_glass(ui.ctx());
-    let Ok(mut engine) = glass.lock() else {
-        return ui.button(label);
-    };
-    engine.button(
-        ui,
-        id,
-        label,
-        GlassButtonStyle::DangerSolid,
         Vec2::new(112.0, 37.0),
         medium_font(13.5),
         Color32::WHITE,
@@ -423,12 +399,12 @@ pub(super) fn danger_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
 
 /// 小号圆角标签药丸（用于状态、方位、数量摘要）。
 pub(super) fn tag_pill(ui: &mut egui::Ui, label: &str, fg: Color32, bg: Color32) {
-    let fg = if cfg!(windows) && is_dark() && fg == PURPLE {
+    let fg = if is_dark() && fg == PURPLE {
         purple()
     } else {
         fg
     };
-    let bg = if cfg!(windows) && is_dark() && bg == Color32::WHITE {
+    let bg = if is_dark() && bg == Color32::WHITE {
         track()
     } else {
         bg

@@ -233,7 +233,6 @@ pub(super) struct CapsuleDevice {
     pub id: String,
     pub name: String,
     pub battery: Option<(u8, bool)>,
-    #[cfg(windows)]
     pub busy: bool,
 }
 
@@ -245,7 +244,6 @@ pub(super) struct CapsulePeripheral {
     pub estimated: bool,
     pub wired: bool,
     pub from_peer: bool,
-    #[cfg(windows)]
     pub stale: bool,
 }
 
@@ -263,7 +261,6 @@ pub(super) struct CapsuleSnapshot {
     pub locked: bool,
     pub auto_lock_reason: Option<String>,
     pub rtt_ms: Option<u32>,
-    #[cfg(windows)]
     pub peer: Option<[u8; 32]>,
     pub active_device_id: Option<String>,
     pub active_device_name: Option<String>,
@@ -274,7 +271,6 @@ pub(super) struct CapsuleSnapshot {
     pub displays_loading: bool,
     pub peripherals: Vec<CapsulePeripheral>,
     pub peripherals_loading: bool,
-    #[cfg(windows)]
     pub local_read: Option<Instant>,
     pub keep_awake: bool,
     pub physical_align: bool,
@@ -289,61 +285,24 @@ pub(super) enum CapsuleAction {
     SelectDevice(String),
     OpenWorkspace,
     OpenAlignCard,
-    PasteClip {
-        id: u64,
-        plain_text: bool,
-    },
-    CopyClip {
-        id: u64,
-        plain_text: bool,
-    },
+    PasteClip { id: u64, plain_text: bool },
+    CopyClip { id: u64, plain_text: bool },
     DecideTransfer(u64, bool),
     CancelTransfer(u64),
     SendShelfFile(u64),
-    #[cfg(windows)]
     SendBatch(Vec<std::path::PathBuf>),
-    #[cfg(not(windows))]
-    SendAllShelf,
-    MoveAnchor {
-        edge: CapsuleEdge,
-        anchor_x: f32,
-    },
+    MoveAnchor { edge: CapsuleEdge, anchor_x: f32 },
     SetMode(CapsuleMode),
     RefreshDisplays,
-    #[cfg(windows)]
     RefreshBatteries,
-    DisplayBrightnessDrag {
-        id: String,
-        percent: u8,
-    },
-    DisplayBrightnessRelease {
-        id: String,
-        percent: u8,
-    },
-    AllDisplaysBrightness {
-        percent: u8,
-        release: bool,
-    },
-    DisplayContrastDrag {
-        id: String,
-        percent: u8,
-    },
-    DisplayContrast {
-        id: String,
-        percent: u8,
-    },
-    DisplayVolumeDrag {
-        id: String,
-        percent: u8,
-    },
-    DisplayVolume {
-        id: String,
-        percent: u8,
-    },
-    DisplayInputSource {
-        id: String,
-        code: u16,
-    },
+    DisplayBrightnessDrag { id: String, percent: u8 },
+    DisplayBrightnessRelease { id: String, percent: u8 },
+    AllDisplaysBrightness { percent: u8, release: bool },
+    DisplayContrastDrag { id: String, percent: u8 },
+    DisplayContrast { id: String, percent: u8 },
+    DisplayVolumeDrag { id: String, percent: u8 },
+    DisplayVolume { id: String, percent: u8 },
+    DisplayInputSource { id: String, code: u16 },
     ToggleKeepAwake,
     SleepDisplay,
 }
@@ -644,7 +603,6 @@ impl StatusCapsule {
     }
 
     /// 托盘左键或主设置页直达：展开/切换胶囊并直接切到「屏幕与外设」页签。
-    #[cfg(windows)]
     pub(super) fn screen_open(&self) -> bool {
         self.stage == Stage::Expanded && self.deck_tab == DeckTab::Screen
     }
@@ -684,7 +642,6 @@ impl StatusCapsule {
     }
 
     fn collapse(&mut self, mode: CapsuleMode, restore_focus: bool) {
-        #[cfg(windows)]
         super::windows_ui::cancel_clear(&self.egui_glow.egui_ctx);
         self.hover_enter_at = None;
         self.hover_leave_at = None;
@@ -1892,10 +1849,8 @@ fn draw_expanded_deck(
 
     // 键盘全导航（Esc 分层收起，Tab 切类，↑/↓ 选条，Enter 一键直贴）
     let typing_modal = *adding_phrase || editing_note.is_some();
-    #[cfg(windows)]
     let confirming = super::windows_ui::clearing(ui.ctx());
     ui.ctx().input(|input| {
-        #[cfg(windows)]
         if confirming {
             return;
         }
@@ -2154,13 +2109,11 @@ fn draw_expanded_deck(
                     {
                         *deck_tab = tab;
                         if tab == DeckTab::Screen
-                            && (snap.displays.is_empty()
-                                || cfg!(windows) && snap.peripherals.is_empty())
+                            && (snap.displays.is_empty() || snap.peripherals.is_empty())
                             && !snap.displays_loading
                         {
                             out.action = CapsuleAction::RefreshDisplays;
                         }
-                        #[cfg(windows)]
                         if tab == DeckTab::Screen
                             && out.action == CapsuleAction::None
                             && snap.local_read.is_some_and(|t| t.elapsed().as_secs() >= 60)
@@ -2202,7 +2155,6 @@ fn draw_expanded_deck(
 
     // ── 左栏：跨机剪贴板 ──
     let unpinned_count = clips.iter().filter(|e| !e.pinned).count();
-    #[cfg(windows)]
     super::windows_ui::confirm_clear(ui.ctx());
     ui.scope_builder(egui::UiBuilder::new().max_rect(left_rect), |ui| {
         ui.spacing_mut().item_spacing.y = 8.0;
@@ -2243,10 +2195,7 @@ fn draw_expanded_deck(
                         )
                         .clicked()
                     {
-                        #[cfg(windows)]
                         super::windows_ui::request_clear(ui.ctx(), clips);
-                        #[cfg(not(windows))]
-                        cliphist::clear();
                     }
                     let plus_col = if *adding_phrase {
                         c_blue()
@@ -2423,11 +2372,10 @@ fn draw_expanded_deck(
                         .color(c_primary()),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    #[cfg(windows)]
                     if snap.devices.len() > 3 && dark_pill_button(ui, "全部设备", false) {
                         out.action = CapsuleAction::OpenWorkspace;
                     }
-                    let label = if cfg!(windows) && snap.phase == ConnectionPhase::Reconnecting {
+                    let label = if snap.phase == ConnectionPhase::Reconnecting {
                         "停止重试"
                     } else if snap.running {
                         "暂停"
@@ -2458,7 +2406,6 @@ fn draw_expanded_deck(
                     snap.phase,
                     snap.rtt_ms,
                     dev.battery,
-                    #[cfg(windows)]
                     dev.busy,
                 ) && !active
                 {
@@ -2501,7 +2448,6 @@ fn draw_expanded_deck(
                     ui.label(RichText::new("传输中").size(11.0).color(c_blue()));
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    #[cfg(windows)]
                     if snap.phase == ConnectionPhase::Connected {
                         let count = snap
                             .shelf_items
@@ -2520,14 +2466,6 @@ fn draw_expanded_deck(
                             }
                         }
                     }
-                    #[cfg(not(windows))]
-                    {
-                        let can_send_all = snap.phase == ConnectionPhase::Connected
-                            && snap.shelf_items.iter().any(|s| !s.missing && !s.is_dir);
-                        if can_send_all && dark_pill_button(ui, "全部发往对端", true) {
-                            out.action = CapsuleAction::SendAllShelf;
-                        }
-                    }
                 });
             },
         );
@@ -2541,11 +2479,7 @@ fn draw_expanded_deck(
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
-                    for item in snap.shelf_items.iter().take(if cfg!(windows) {
-                        snap.shelf_items.len()
-                    } else {
-                        6
-                    }) {
+                    for item in snap.shelf_items.iter().take({ snap.shelf_items.len() }) {
                         if let Some(act) =
                             draw_shelf_row(ui, item, snap.phase == ConnectionPhase::Connected)
                         {
@@ -2896,17 +2830,7 @@ fn draw_screen_deck(
                 out.action = CapsuleAction::SleepDisplay;
                 out.collapse = true;
             }
-            if dark_pill_button(
-                ui,
-                if cfg!(windows) {
-                    "调整对齐"
-                } else if snap.physical_align {
-                    "屏幕物理对准 · 开"
-                } else {
-                    "屏幕物理对准"
-                },
-                snap.physical_align,
-            ) {
+            if dark_pill_button(ui, "调整对齐", snap.physical_align) {
                 out.action = CapsuleAction::OpenAlignCard;
                 out.collapse = true;
             }
@@ -2923,7 +2847,6 @@ fn draw_screen_deck(
         );
         ui.add_space(4.0);
 
-        #[cfg(windows)]
         ui.horizontal(|ui| {
             if !snap.peripherals_loading && dark_pill_button(ui, "刷新电量", false) {
                 out.action = CapsuleAction::RefreshBatteries;
@@ -2948,25 +2871,20 @@ fn draw_screen_deck(
                 ui.label(RichText::new("扫描中…").size(10.8).color(c_muted()));
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                #[cfg(windows)]
+                if !snap.peripherals_loading
+                    && let Some(read) = snap.local_read
                 {
-                    if !snap.peripherals_loading
-                        && let Some(read) = snap.local_read
-                    {
-                        let minutes = read.elapsed().as_secs() / 60;
-                        ui.label(
-                            RichText::new(if minutes == 0 {
-                                "本机刚读取".to_string()
-                            } else {
-                                format!("本机 {minutes} 分钟前")
-                            })
-                            .size(10.5)
-                            .color(c_muted()),
-                        );
-                    }
+                    let minutes = read.elapsed().as_secs() / 60;
+                    ui.label(
+                        RichText::new(if minutes == 0 {
+                            "本机刚读取".to_string()
+                        } else {
+                            format!("本机 {minutes} 分钟前")
+                        })
+                        .size(10.5)
+                        .color(c_muted()),
+                    );
                 }
-                #[cfg(not(windows))]
-                ui.label(RichText::new("本机 + 对端").size(10.5).color(c_muted()));
             });
         });
 
@@ -2997,20 +2915,13 @@ fn draw_screen_deck(
                                 ui.horizontal(|ui| {
                                     let name_label = ui.add(
                                         egui::Label::new(
-                                            RichText::new(truncate_chars(
-                                                &p.name,
-                                                if cfg!(windows) { 12 } else { 15 },
-                                            ))
-                                            .font(medium_font(12.2))
-                                            .color(c_primary()),
+                                            RichText::new(truncate_chars(&p.name, 12))
+                                                .font(medium_font(12.2))
+                                                .color(c_primary()),
                                         )
                                         .truncate(),
                                     );
-                                    #[cfg(windows)]
                                     name_label.on_hover_text(&p.name);
-                                    #[cfg(not(windows))]
-                                    let _ = name_label;
-                                    #[cfg(windows)]
                                     {
                                         let source = match (p.from_peer, p.stale) {
                                             (false, false) => "本机",
@@ -3026,10 +2937,6 @@ fn draw_screen_deck(
                                             }),
                                         );
                                     }
-                                    #[cfg(not(windows))]
-                                    if p.from_peer {
-                                        ui.label(RichText::new("对端").size(10.0).color(c_blue()));
-                                    }
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         if let Some(pct) = p.percent {
                                             draw_capsule_battery(ui, pct, false, 1.0);
@@ -3044,7 +2951,7 @@ fn draw_screen_deck(
                                                     .size(11.0)
                                                     .color(c_muted()),
                                             );
-                                        } else if cfg!(windows) {
+                                        } else {
                                             ui.label(
                                                 RichText::new("未知").size(11.).color(c_muted()),
                                             );
@@ -3569,10 +3476,8 @@ fn draw_obsidian_device_row(
     phase: ConnectionPhase,
     rtt_ms: Option<u32>,
     battery: Option<(u8, bool)>,
-    #[cfg(windows)] busy: bool,
+    busy: bool,
 ) -> bool {
-    #[cfg(not(windows))]
-    let busy = false;
     let (rect, resp) =
         ui.allocate_exact_size(Vec2::new(ui.available_width(), 42.0), Sense::click());
     let hovered = resp.hovered();
@@ -3632,7 +3537,7 @@ fn draw_obsidian_device_row(
             } else {
                 "当前目标".into()
             }
-        } else if cfg!(windows) && transfers::center().has_active() {
+        } else if transfers::center().has_active() {
             "传输中，暂不可切换".into()
         } else if busy {
             "使用中，暂不可切换".into()
@@ -3672,7 +3577,7 @@ fn draw_obsidian_device_row(
         );
     }
 
-    if cfg!(windows) && !active && (busy || transfers::center().has_active()) {
+    if !active && (busy || transfers::center().has_active()) {
         return false;
     }
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)

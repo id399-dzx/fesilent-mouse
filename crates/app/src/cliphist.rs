@@ -370,23 +370,12 @@ pub fn snapshot() -> Vec<Entry> {
     lock_items().clone()
 }
 
-/// 清空普通历史（保留已收藏条目与常用短语）。
-#[cfg(not(windows))]
-pub fn clear() {
-    {
-        let mut items = lock_items();
-        items.retain(|e| e.pinned);
-    }
-    persist_all();
-}
-
-#[cfg(windows)]
+/// 清空普通历史：只删除确认时列出的条目，期间新到或已收藏的保留。
 pub fn clear_confirmed(ids: &[u64]) {
     // Preserve entries received or pinned while the dialog was open.
     retain_unconfirmed(&mut lock_items(), ids);
     persist_all();
 }
-#[cfg(windows)]
 fn retain_unconfirmed(entries: &mut Vec<Entry>, ids: &[u64]) {
     entries.retain(|e| e.pinned || !ids.contains(&e.id));
 }
@@ -1046,7 +1035,6 @@ mod tests {
     use super::*;
 
     #[test]
-    #[cfg(windows)]
     fn clear_preserves_pins_and_entries_arriving_during_confirmation() {
         let mut items = Vec::new();
         for (i, label) in ["keep", "remove", "arrived"].into_iter().enumerate() {

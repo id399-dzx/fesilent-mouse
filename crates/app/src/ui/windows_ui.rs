@@ -1,4 +1,5 @@
-//! Windows-specific interactions shared by the workspace and floating capsule.
+//! 工作空间与悬浮胶囊共用的安全交互：传输中禁止切换设备、发送前核对接收方、清空历史前确认。
+//! （原为 Windows 专用，2026-12-15 起两端共用。）
 use super::{App, status_capsule::CapsuleDevice};
 use crate::{cliphist, shelf::ShelfItem, transfers};
 use std::path::PathBuf;
