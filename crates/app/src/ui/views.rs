@@ -3734,6 +3734,17 @@ if self.section!=Section::Connection && (self.section!=Section::Sharing){
                         if item_frame.alpha < 0.999 {
                             ui.multiply_opacity(item_frame.alpha);
                         }
+                        // 操作按钮只在鼠标停在这一条上（或正在写备注）时出现，列表平时保持干净。
+                        let rect_id = ui.id().with(("clip_row_rect", entry.id));
+                        let row_hot = ui
+                            .ctx()
+                            .data(|d| d.get_temp::<egui::Rect>(rect_id))
+                            .is_some_and(|r| ui.rect_contains_pointer(r))
+                            || self
+                                .clip_editing_note
+                                .as_ref()
+                                .is_some_and(|(id, _)| *id == entry.id);
+                        let row_top = ui.cursor().min.y;
                         surface_well(ui, |ui| {
                             ui.allocate_ui_with_layout(
                                 Vec2::new(ui.available_width(), 28.0),
@@ -3769,6 +3780,9 @@ if self.section!=Section::Connection && (self.section!=Section::Sharing){
                                     );
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         ui.spacing_mut().item_spacing.x = 5.0;
+                                        if !row_hot {
+                                            return;
+                                        }
                                         if compact_button(ui, "删除").clicked() {
                                             cliphist::remove(entry.id);
                                         }
@@ -3948,6 +3962,11 @@ if self.section!=Section::Connection && (self.section!=Section::Sharing){
                                 );
                             }
                         });
+                        let row_rect = egui::Rect::from_min_max(
+                            egui::pos2(ui.min_rect().left(), row_top),
+                            egui::pos2(ui.max_rect().right(), ui.cursor().min.y),
+                        );
+                        ui.ctx().data_mut(|d| d.insert_temp(rect_id, row_rect));
                     },
                 );
             }
@@ -3996,11 +4015,11 @@ if self.section!=Section::Connection && (self.section!=Section::Sharing){
                 Layout::left_to_right(Align::Center),
                 |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
-                    ui.label(medium_text("文件中转架", 16.));
+                    ui.label(medium_text("待发文件", 16.));
                     tag_pill(ui, &format!("{} 项", items.len()), muted(), track());
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
-                        if !items.is_empty() && compact_button(ui, "清空引用").clicked() {
+                        if !items.is_empty() && compact_button(ui, "清空列表").clicked() {
                             crate::shelf::clear();
                         }
                         {
@@ -4025,7 +4044,7 @@ if self.section!=Section::Connection && (self.section!=Section::Sharing){
             ui.add_space(10.0);
             if items.is_empty() {
                 surface_well(ui, |ui| {
-                    ui.label(medium_text("中转架为空", 13.5));
+                    ui.label(medium_text("还没有待发文件", 13.5));
                     ui.add_space(2.0);
                     ui.label(
                         RichText::new("从访达 / 资源管理器把任意文件拖到这里或顶部胶囊即可加入。")

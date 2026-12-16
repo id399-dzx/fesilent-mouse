@@ -2342,12 +2342,12 @@ impl App {
             .map(|c| (c.capsule_mode, c.capsule_toasts))
             .unwrap_or((config::CapsuleMode::AlwaysVisible, true));
         if self.ui_preview {
-            let msg = format!("预览模式：已模拟发送 {} 个中转架文件。", paths.len());
+            let msg = format!("预览模式：已模拟发送 {} 个待发文件。", paths.len());
             self.settings_notice = Some((msg.clone(), std::time::Instant::now()));
             if toasts_on && let Some(capsule) = self.status_capsule.as_mut() {
                 capsule.show_toast(
                     status_capsule::CapsuleToast::info(
-                        "中转架",
+                        "待发文件",
                         "预览发送",
                         msg,
                         egui::Color32::from_rgb(79, 70, 229),
@@ -2358,14 +2358,14 @@ impl App {
             return;
         }
         if !self.handle.status.connected() {
-            self.form_error = Some("请先连接对端设备，再发送中转架文件。".into());
+            self.form_error = Some("请先连接对端设备，再发送待发文件。".into());
             return;
         }
         let count = paths.len();
         if paths.iter().any(|p| !p.is_file())
             || !_peer.is_some_and(|fp| self.handle.status.queue_for_peer(fp, paths))
         {
-            self.form_error = Some("文件或连接目标已变化，请核对中转架后再发送。".into());
+            self.form_error = Some("文件或连接目标已变化，请核对待发文件后再发送。".into());
             self.section = views::Section::Sharing;
             self.activate_window();
             self.redraw();
@@ -2375,7 +2375,7 @@ impl App {
             capsule.show_toast(
                 status_capsule::CapsuleToast::info(
                     "发送中",
-                    "开始发送中转架文件",
+                    "开始发送待发文件",
                     format!("正在发往对端（{count} 个文件）"),
                     egui::Color32::from_rgb(79, 70, 229),
                 ),
@@ -2782,7 +2782,7 @@ impl ApplicationHandler<UserEvent> for App {
                     self.sharing_files = true;
                 }
                 self.settings_notice = Some((
-                    { format!("已加入文件中转架：{name}") },
+                    { format!("已加入待发文件：{name}") },
                     std::time::Instant::now(),
                 ));
                 if let Some(w) = &self.gl_window {

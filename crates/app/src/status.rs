@@ -743,8 +743,8 @@ impl ConnStatus {
     pub fn summary(&self) -> String {
         if self.connected() {
             match self.rtt_ms() {
-                Some(ms) => format!("● 已连接 · RTT {ms}ms · 断连 {}", self.disconnects()),
-                None => format!("● 已连接 · RTT -- · 断连 {}", self.disconnects()),
+                Some(ms) => format!("● 已连接 · 延迟 {ms} ms · 断连 {} 次", self.disconnects()),
+                None => format!("● 已连接 · 延迟 -- · 断连 {} 次", self.disconnects()),
             }
         } else {
             match self.last_error() {
@@ -807,7 +807,7 @@ mod tests {
         s.set_connected(true);
         s.set_rtt_ms(12);
         assert_eq!(s.rtt_ms(), Some(12));
-        assert_eq!(s.summary(), "● 已连接 · RTT 12ms · 断连 0");
+        assert_eq!(s.summary(), "● 已连接 · 延迟 12 ms · 断连 0 次");
     }
 
     #[test]

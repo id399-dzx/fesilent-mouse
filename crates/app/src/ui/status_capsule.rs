@@ -974,9 +974,9 @@ impl StatusCapsule {
                 if self.stage != Stage::Expanded {
                     self.show_toast(
                         CapsuleToast::info(
-                            "中转架",
-                            "已暂存到零拷贝文件中转架",
-                            format!("{name} · 已暂存引用"),
+                            "待发文件",
+                            "已加入待发文件",
+                            format!("{name} · 已暂存"),
                             c_blue(),
                         ),
                         mode,
@@ -2431,9 +2431,9 @@ fn draw_expanded_deck(
             |ui| {
                 ui.label(
                     RichText::new(if file_drop_hover {
-                        "松手加入中转架"
+                        "松手加入待发文件"
                     } else {
-                        "文件中转架"
+                        "待发文件"
                     })
                     .font(medium_font(14.0))
                     .color(if file_drop_hover {
@@ -2492,7 +2492,7 @@ fn draw_expanded_deck(
         } else {
             ui.add_space(8.0);
             ui.label(
-                RichText::new("拖入文件到此胶囊即可零拷贝暂存，一键直传对端")
+                RichText::new("把文件拖到胶囊上暂存（不复制原文件），一键发往对端")
                     .size(11.8)
                     .color(c_muted()),
             );
@@ -2601,7 +2601,7 @@ fn draw_screen_deck(
                     ui.add_space(16.0);
                     ui.label(
                         RichText::new(if snap.displays_loading {
-                            "正在扫描显示器与 DDC/CI 参数…"
+                            "正在读取显示器…"
                         } else {
                             "未检测到可调节的显示器，点击右上角刷新重试"
                         })
@@ -4100,7 +4100,7 @@ fn draw_shelf_row(
         let sub = if item.missing {
             "原文件已移动".into()
         } else if item.is_dir {
-            "文件夹（暂存引用）".into()
+            "文件夹".into()
         } else {
             super::human_size(item.size)
         };
@@ -4117,7 +4117,7 @@ fn draw_shelf_row(
                 if tiny_vector_action(
                     ui,
                     ("rm_shelf", item.id),
-                    "移出中转架（不删原文件）",
+                    "移出列表（不删原文件）",
                     c_muted(),
                     ACCENT_RED,
                     draw_close_icon,

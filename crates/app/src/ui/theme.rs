@@ -689,10 +689,11 @@ pub(super) fn paint_window_backdrop(ctx: &egui::Context) {
             screen.min,
             Pos2::new(screen.right(), screen.top() + h * 0.38),
         );
+        // 深色下高光要很淡，否则顶部发灰、压低标题区文字的对比度。
         vertical_gradient(
             &painter,
             sheen,
-            rgba(255, 255, 255, 70),
+            rgba(255, 255, 255, if dark { 10 } else { 70 }),
             rgba(255, 255, 255, 0),
         );
         let base = egui::Rect::from_min_max(
@@ -703,7 +704,7 @@ pub(super) fn paint_window_backdrop(ctx: &egui::Context) {
         painter.hline(
             screen.x_range(),
             screen.top() + 0.5,
-            Stroke::new(1.0_f32, rgba(255, 255, 255, 150)),
+            Stroke::new(1.0_f32, rgba(255, 255, 255, if dark { 40 } else { 150 })),
         );
     }
 
