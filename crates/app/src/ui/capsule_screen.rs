@@ -393,61 +393,17 @@ pub(super) fn draw_screen_deck(
                 .id_salt("capsule_periph_scroll")
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 4.0;
-                    for p in &snap.peripherals {
-                        egui::Frame::new()
-                            .fill(c_glass_chip(false))
-                            .stroke(Stroke::new(1.0_f32, c_hairline()))
-                            .corner_radius(9)
-                            .inner_margin(egui::Margin::symmetric(9, 6))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    let name_label = ui.add(
-                                        egui::Label::new(
-                                            RichText::new(truncate_chars(&p.name, 12))
-                                                .font(medium_font(12.2))
-                                                .color(c_primary()),
-                                        )
-                                        .truncate(),
-                                    );
-                                    name_label.on_hover_text(&p.name);
-                                    {
-                                        let source = match (p.from_peer, p.stale) {
-                                            (false, false) => "本机",
-                                            (true, false) => "对端",
-                                            (false, true) => "本机·旧值",
-                                            (true, true) => "对端·旧值",
-                                        };
-                                        ui.label(
-                                            RichText::new(source).size(10.).color(if p.stale {
-                                                c_muted()
-                                            } else {
-                                                c_blue()
-                                            }),
-                                        );
-                                    }
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        if let Some(pct) = p.percent {
-                                            draw_capsule_battery(ui, pct, false, 1.0);
-                                            if p.estimated {
-                                                ui.label(
-                                                    RichText::new("约").size(10.0).color(c_muted()),
-                                                );
-                                            }
-                                        } else if p.wired {
-                                            ui.label(
-                                                RichText::new("有线连接")
-                                                    .size(11.0)
-                                                    .color(c_muted()),
-                                            );
-                                        } else {
-                                            ui.label(
-                                                RichText::new("未知").size(11.).color(c_muted()),
-                                            );
-                                        }
-                                    });
-                                });
-                            });
+                    let gap = 8.0_f32;
+                    let avail = ui.available_width().max(180.0);
+                    let tile_w = ((avail - gap) * 0.5).floor();
+                    ui.spacing_mut().item_spacing.y = gap;
+                    for pair in snap.peripherals.chunks(2) {
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = gap;
+                            for p in pair {
+                                draw_peripheral_ring_tile(ui, p, tile_w);
+                            }
+                        });
                     }
                 });
         }

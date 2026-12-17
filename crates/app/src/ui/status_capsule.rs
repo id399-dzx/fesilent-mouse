@@ -1775,8 +1775,15 @@ fn pop(t: f32, expanding: bool) -> (f32, f32) {
     }
 }
 
-/// 收起胶囊上直接显示的外设电量（用户要求，2026-12-16）：只取有读数的，低电量在前，最多 3 个。
+/// 收起胶囊上直接显示的外设电量（方案 A 极简环形微章）：只取有读数的，低电量在前，最多 3 个。
 fn compact_peripherals(items: &[CapsulePeripheral]) -> Vec<(PeripheralKind, u8)> {
+    compact_peripherals_named(items)
+        .into_iter()
+        .map(|(k, p, _)| (k, p))
+        .collect()
+}
+
+fn compact_peripherals_named(items: &[CapsulePeripheral]) -> Vec<(PeripheralKind, u8, String)> {
     let mut shown: Vec<(PeripheralKind, u8, &str)> = items
         .iter()
         .filter(|p| !p.wired)
@@ -1786,12 +1793,29 @@ fn compact_peripherals(items: &[CapsulePeripheral]) -> Vec<(PeripheralKind, u8)>
         })
         .collect();
     shown.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.cmp(b.2)));
-    shown.into_iter().take(3).map(|(k, p, _)| (k, p)).collect()
+    shown
+        .into_iter()
+        .take(3)
+        .map(|(k, p, n)| (k, p, n.to_string()))
+        .collect()
 }
 
-/// 每个外设电量标记（图标 + 百分比）占的宽度。
+/// 方案 A：每个健康环形微章仅占 24pt，比原先图标+百分比（46pt）紧凑约一半；
+/// 有外设时额外留 10pt 竖向细分隔线，低电量项（≤20%）附带精简数字角标多占 22pt。
 fn compact_extra_width(count: usize) -> f64 {
-    count as f64 * 46.0
+    if count == 0 {
+        0.0
+    } else {
+        10.0 + count as f64 * 24.0
+    }
+}
+
+fn compact_peripherals_width(items: &[(PeripheralKind, u8)]) -> f64 {
+    if items.is_empty() {
+        return 0.0;
+    }
+    let low_extra = items.iter().filter(|(_, pct)| *pct <= 20).count() as f64 * 24.0;
+    compact_extra_width(items.len()) + low_extra
 }
 
 fn compact_width_for(snap: &CapsuleSnapshot, has_transfer: bool) -> f64 {
@@ -1808,7 +1832,8 @@ fn compact_width_for(snap: &CapsuleSnapshot, has_transfer: bool) -> f64 {
     } else {
         186.0
     };
-    let base = base + compact_extra_width(compact_peripherals(&snap.peripherals).len());
+    let shown = compact_peripherals(&snap.peripherals);
+    let base = base + compact_peripherals_width(&shown);
     if NATIVE_BLUR { base } else { base + 20.0 }
 }
 
@@ -1861,13 +1886,27 @@ fn draw_compact_pill(
                 )
                 .truncate(),
             );
-            let peripherals = compact_peripherals(&snap.peripherals);
+            let peripherals = compact_peripherals_named(&snap.peripherals);
             if rtt.is_some() || snap.active_device_battery.is_some() || !peripherals.is_empty() {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    // 外设电量：从左到右按电量由低到高（低电量最先看到）。
-                    for (kind, pct) in peripherals.iter().rev() {
-                        draw_compact_peripheral(ui, *kind, *pct, alpha);
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    // 方案 A 外设环形微章：从左到右按电量由低到高（低电量最先看到并亮起数字角标）。
+                    for (kind, pct, name) in peripherals.iter().rev() {
+                        draw_compact_peripheral(ui, *kind, *pct, name, alpha);
+                    }
+                    if !peripherals.is_empty()
+                        && (rtt.is_some() || snap.active_device_battery.is_some())
+                    {
+                        let (div_rect, _) =
+                            ui.allocate_exact_size(Vec2::new(5.0, 14.0), Sense::hover());
+                        let x = div_rect.center().x;
+                        ui.painter().line_segment(
+                            [
+                                Pos2::new(x, div_rect.top() + 1.0),
+                                Pos2::new(x, div_rect.bottom() - 1.0),
+                            ],
+                            Stroke::new(1.0_f32, c_hairline().gamma_multiply(alpha)),
+                        );
                     }
                     if let Some((pct, charging)) = snap.active_device_battery {
                         draw_capsule_battery(ui, pct, charging, alpha);
