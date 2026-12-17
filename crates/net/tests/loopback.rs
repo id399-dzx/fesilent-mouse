@@ -200,8 +200,9 @@ async fn 协商到两端共同最高版本() {
     let server = Endpoint::new(loopback(), &Identity::generate().unwrap()).unwrap();
     let client = Endpoint::new(loopback(), &Identity::generate().unwrap()).unwrap();
     let (client_conn, server_conn) = pair_with(server, client).await;
-    assert_eq!(client_conn.protocol_version(), 12);
-    assert_eq!(server_conn.protocol_version(), 12);
+    assert_eq!(client_conn.protocol_version(), 13);
+    assert_eq!(server_conn.protocol_version(), 13);
+    assert!(client_conn.peripheral_battery() && server_conn.peripheral_battery());
     assert!(client_conn.align_guide() && server_conn.align_guide());
     assert!(client_conn.display_physical() && server_conn.display_physical());
     assert!(client_conn.move_stamps() && server_conn.move_stamps());
@@ -212,6 +213,21 @@ async fn 协商到两端共同最高版本() {
     assert!(client_conn.device_info() && client_conn.motion_datagrams() && client_conn.name_sync());
     assert!(client_conn.file_link() && server_conn.file_link());
     assert!(!client_conn.is_file_link() && !server_conn.is_file_link());
+    // v12 版本 ↔ 新版：v12，不经连接同步电量、其余能力（含参考线）不变（两种角色都验）
+    for old_is_server in [true, false] {
+        let old = Endpoint::new_legacy_v12(loopback(), &Identity::generate().unwrap()).unwrap();
+        let new = Endpoint::new(loopback(), &Identity::generate().unwrap()).unwrap();
+        let (client_conn, server_conn) = if old_is_server {
+            pair_with(old, new).await
+        } else {
+            pair_with(new, old).await
+        };
+        for conn in [&client_conn, &server_conn] {
+            assert_eq!(conn.protocol_version(), 12);
+            assert!(!conn.peripheral_battery());
+            assert!(conn.align_guide() && conn.display_physical() && conn.file_link());
+        }
+    }
     // v11 版本 ↔ 新版：v11，不发参考线、仍交换物理尺寸（两种角色都验）
     for old_is_server in [true, false] {
         let old = Endpoint::new_legacy_v11(loopback(), &Identity::generate().unwrap()).unwrap();

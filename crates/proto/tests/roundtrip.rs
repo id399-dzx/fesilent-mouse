@@ -224,11 +224,35 @@ fn 全消息样本_roundtrip_且编号锁定() {
             .into(),
             0x1B,
         ),
+        (
+            PeripheralBattery {
+                own: Some(BatteryLevel {
+                    percent: 84,
+                    charging: true,
+                }),
+                items: vec![
+                    PeripheralLevel {
+                        name: "MX Master 3S".into(),
+                        percent: Some(15),
+                        estimated: false,
+                        wired: false,
+                    },
+                    PeripheralLevel {
+                        name: "G316".into(),
+                        percent: None,
+                        estimated: false,
+                        wired: true,
+                    },
+                ],
+            }
+            .into(),
+            0x1C,
+        ),
     ];
     assert_eq!(
         samples.len(),
-        31,
-        "SPEC §3 共 31 种消息（含 v3 DeviceInfo、v4 DeviceName、v6 DragDrop、v7 DragHold/DragPull、v8 DragCarry、v9 PlatformInfo、v10 MouseMoveStamped、v11 DisplayPhysical、v12 AlignGuide），缺一不可"
+        32,
+        "SPEC §3 共 32 种消息（含 v3 DeviceInfo、v4 DeviceName、v6 DragDrop、v7 DragHold/DragPull、v8 DragCarry、v9 PlatformInfo、v10 MouseMoveStamped、v11 DisplayPhysical、v12 AlignGuide、v13 PeripheralBattery），缺一不可"
     );
     for (msg, expect_code) in samples {
         assert_eq!(msg.msg_type(), expect_code, "{msg:?} 编号与 SPEC §3 不符");

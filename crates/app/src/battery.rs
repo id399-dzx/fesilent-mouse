@@ -89,6 +89,43 @@ pub fn peripherals_for_broadcast() -> Vec<ms_net::PeerPeripheral> {
     local_peripherals()
 }
 
+/// 经连接发给对端的电量报告（ALPN v13）：只读缓存，不触发扫描；名字截到 40 字符、最多 12 个。
+pub fn wire_report() -> ms_proto::PeripheralBattery {
+    ms_proto::PeripheralBattery {
+        own: local().map(|(percent, charging)| ms_proto::BatteryLevel { percent, charging }),
+        items: local_peripherals()
+            .into_iter()
+            .take(ms_proto::MAX_PERIPHERALS)
+            .map(|p| ms_proto::PeripheralLevel {
+                name: p.name.chars().take(40).collect(),
+                percent: p.percent.map(|v| v.min(100)),
+                estimated: p.estimated,
+                wired: p.wired,
+            })
+            .collect(),
+    }
+}
+
+/// 把对端报来的电量换成界面使用的结构（百分比夹到 100，外设最多 12 个）。
+pub fn from_wire(
+    msg: &ms_proto::PeripheralBattery,
+) -> (Option<(u8, bool)>, Vec<ms_net::PeerPeripheral>) {
+    (
+        msg.own.map(|b| (b.percent.min(100), b.charging)),
+        msg.items
+            .iter()
+            .take(ms_proto::MAX_PERIPHERALS)
+            .filter(|p| !p.name.trim().is_empty())
+            .map(|p| ms_net::PeerPeripheral {
+                name: p.name.chars().take(40).collect(),
+                percent: p.percent.map(|v| v.min(100)),
+                estimated: p.estimated,
+                wired: p.wired,
+            })
+            .collect(),
+    )
+}
+
 /// 读取最近缓存的本机无线外设电量。
 pub fn local_peripherals() -> Vec<ms_net::PeerPeripheral> {
     peripherals_store()
@@ -180,6 +217,36 @@ mod scan_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn 对端电量报告_夹到100_截断名字_丢掉空名() {
+        let msg = ms_proto::PeripheralBattery {
+            own: Some(ms_proto::BatteryLevel {
+                percent: 250,
+                charging: false,
+            }),
+            items: vec![
+                ms_proto::PeripheralLevel {
+                    name: "键".repeat(60),
+                    percent: Some(140),
+                    estimated: true,
+                    wired: false,
+                },
+                ms_proto::PeripheralLevel {
+                    name: "  ".into(),
+                    percent: Some(10),
+                    estimated: false,
+                    wired: false,
+                },
+            ],
+        };
+        let (own, items) = from_wire(&msg);
+        assert_eq!(own, Some((100, false)));
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].name.chars().count(), 40);
+        assert_eq!(items[0].percent, Some(100));
+        assert!(items[0].estimated);
+    }
+
     use super::*;
 
     #[test]

@@ -39,6 +39,14 @@ struct PendingPairing {
     decision: Option<bool>,
 }
 
+/// 对端经连接报来的电量（ALPN v13 PeripheralBattery）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PeerBatteryReport {
+    pub fingerprint_hex: String,
+    pub own: Option<(u8, bool)>,
+    pub items: Vec<ms_net::PeerPeripheral>,
+}
+
 pub struct ConnStatus {
     connected: AtomicBool,
     /// 平滑 RTT（毫秒）；[`RTT_UNKNOWN`] 表示未知。
@@ -86,6 +94,8 @@ pub struct ConnStatus {
     align_guide_outbox: Mutex<Option<ms_proto::AlignGuide>>,
     /// 守护 → 界面：对端发来的参考线。
     align_guide_listener: Mutex<Option<AlignGuideListener>>,
+    /// 对端经连接报来的电量（ALPN v13）：(对端指纹十六进制, 本机电池, 外设)。
+    peer_battery_report: Mutex<Option<PeerBatteryReport>>,
     /// 名称同步：界面 → 守护（待发给对端）。
     name_outbox: Mutex<Vec<ms_proto::DeviceName>>,
     /// 名称同步：守护 → 界面（对端报来的自己的名字）。
@@ -160,6 +170,7 @@ impl ConnStatus {
             physical_layout: Mutex::new(None),
             align_guide_outbox: Mutex::new(None),
             align_guide_listener: Mutex::new(None),
+            peer_battery_report: Mutex::new(None),
             name_outbox: Mutex::new(Vec::new()),
             peer_reported_name: Mutex::new(None),
             local_rename_request: Mutex::new(None),
@@ -612,14 +623,42 @@ impl ConnStatus {
         })
     }
 
-    /// 当前已连接对端的实时电量（若对端通过局域网 mDNS 广播了电量）。
+    /// 当前已连接对端的实时电量：优先用连接报来的（ALPN v13），否则用局域网 mDNS 广播的。
     pub fn active_peer_battery(&self) -> Option<(u8, bool)> {
         let fp = self.peer_fingerprint()?;
         let hex: String = fp.iter().map(|b| format!("{b:02x}")).collect();
+        if let Some(report) = self.battery_report_for(&hex) {
+            return report.own;
+        }
         self.battery_for_fingerprint(&hex)
     }
 
-    /// 当前已连接对端（或指定指纹对端）通过 mDNS 同步过来的无线外设电量列表。
+    /// 记下对端经连接报来的电量（ALPN v13）。
+    pub(crate) fn set_peer_battery_report(&self, report: PeerBatteryReport) {
+        *self
+            .peer_battery_report
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(report);
+    }
+
+    /// 新连接开始时清掉上一次连接报来的电量，免得旧版对端（不发 v13 消息）沿用旧数据。
+    pub(crate) fn clear_peer_battery_report(&self) {
+        *self
+            .peer_battery_report
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    fn battery_report_for(&self, hex: &str) -> Option<PeerBatteryReport> {
+        self.peer_battery_report
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .filter(|r| !hex.is_empty() && r.fingerprint_hex == hex)
+            .cloned()
+    }
+
+    /// 当前已连接对端（或指定指纹对端）的无线外设电量：优先用连接报来的（ALPN v13），否则用 mDNS 广播的。
     pub fn peer_peripherals(&self, fingerprint_hex: Option<&str>) -> Vec<ms_net::PeerPeripheral> {
         let target_hex = self
             .peer_fingerprint()
@@ -628,6 +667,9 @@ impl ConnStatus {
         let Some(hex) = target_hex else {
             return Vec::new();
         };
+        if let Some(report) = self.battery_report_for(&hex) {
+            return report.items;
+        }
         let guard = self.nearby.lock().unwrap_or_else(|e| e.into_inner());
         guard
             .values()
@@ -763,6 +805,52 @@ impl Default for ConnStatus {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn 连接报来的电量优先于广播_新连接清空() {
+        let status = ConnStatus::new();
+        let fp = [0xab_u8; 32];
+        let hex: String = fp.iter().map(|b| format!("{b:02x}")).collect();
+        let periph = |name: &str, pct| ms_net::PeerPeripheral {
+            name: name.into(),
+            percent: Some(pct),
+            estimated: false,
+            wired: false,
+        };
+        status.upsert_nearby(ms_net::PeerInfo {
+            device_id: hex[..16].to_owned(),
+            name: "win".into(),
+            proto_ver: 1,
+            addrs: Vec::new(),
+            port: 1,
+            model: None,
+            form: None,
+            os: None,
+            busy: false,
+            battery: Some((50, false)),
+            peripherals: vec![periph("广播鼠标", 30)],
+        });
+        status.set_peer_fingerprint(fp);
+        // 没有连接报告时沿用广播。
+        assert_eq!(status.peer_peripherals(None)[0].name, "广播鼠标");
+        assert_eq!(status.active_peer_battery(), Some((50, false)));
+        status.set_peer_battery_report(PeerBatteryReport {
+            fingerprint_hex: hex.clone(),
+            own: Some((84, true)),
+            items: vec![periph("MX Master 3S", 15)],
+        });
+        assert_eq!(status.peer_peripherals(None)[0].name, "MX Master 3S");
+        assert_eq!(status.active_peer_battery(), Some((84, true)));
+        // 别的对端的报告不串用。
+        status.set_peer_battery_report(PeerBatteryReport {
+            fingerprint_hex: "00".repeat(32),
+            own: None,
+            items: Vec::new(),
+        });
+        assert_eq!(status.peer_peripherals(None)[0].name, "广播鼠标");
+        status.clear_peer_battery_report();
+        assert_eq!(status.active_peer_battery(), Some((50, false)));
+    }
+
     use super::*;
 
     #[test]

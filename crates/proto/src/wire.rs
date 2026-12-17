@@ -97,6 +97,7 @@ messages! {
     0x19 => MouseMoveStamped,
     0x1A => DisplayPhysical,
     0x1B => AlignGuide,
+    0x1C => PeripheralBattery,
     0x20 => ClipboardData,
     0x30 => FileOffer,
     0x31 => FileAccept,

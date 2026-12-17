@@ -636,6 +636,7 @@ async fn run_async(
             break;
         }
         status.set_phase(ConnectionPhase::Connecting);
+        status.clear_peer_battery_report();
         if let Some(fp) = conn.peer_fingerprint() {
             status.set_peer_fingerprint(fp);
             // 本轮连接固定认证后的身份，断网不能静默换到另一台已配对电脑。
@@ -1256,6 +1257,26 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
         };
         sent?;
     }
+    // v13：报上本机与无线外设电量（局域网组播不通时 mDNS 广播到不了对端）。
+    let mut battery_sent = None;
+    if conn.peripheral_battery() {
+        let report = crate::battery::wire_report();
+        let msg = Msg::from(report.clone());
+        let Some(sent) = handshake_step(send_bounded(&mut send_stream, &msg), running).await?
+        else {
+            return Ok(());
+        };
+        match sent {
+            Ok(()) => {
+                tracing::info!(target: "mouseshare::app", own = ?report.own, count = report.items.len(), "电量：已经连接发给对端");
+                battery_sent = Some(report);
+            }
+            Err(e) => {
+                tracing::warn!(target: "mouseshare::app", error = %e, "电量：经连接发给对端失败");
+                return Err(e);
+            }
+        }
+    }
     // v4：报上本机名字；本机离线时给对方改过名的，先把新名字推过去。
     // 连接时发的就是最新状态，之前排队未发的作废。
     let _ = status.take_name_outbox();
@@ -1357,6 +1378,8 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
     engine.set_own_physical(own_monitors.clone());
     let mut crossing_shown = None;
     let (mut guide_sending, mut guide_showing) = (false, false);
+    // 电量报告：每 5 秒对比一次缓存，变了才发（v13）。
+    let mut battery_check = std::time::Instant::now();
     report_crossing_mode(&engine, conn, status, &mut crossing_shown);
     engine.set_collision_priority(collision_priority);
     engine.set_motion_scale(ms_core::engine::cross_scale(own_scale, peer_scale));
@@ -1583,6 +1606,17 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
                         guide_sending = guide.on;
                     }
                     sender.send(&Msg::from(guide), &mut input_stats).await?;
+                }
+                if conn.peripheral_battery()
+                    && battery_check.elapsed() >= std::time::Duration::from_secs(5)
+                {
+                    battery_check = std::time::Instant::now();
+                    let report = crate::battery::wire_report();
+                    if battery_sent.as_ref() != Some(&report) {
+                        tracing::info!(target: "mouseshare::app", own = ?report.own, count = report.items.len(), "电量：读数变化，发给对端");
+                        sender.send(&Msg::from(report.clone()), &mut input_stats).await?;
+                        battery_sent = Some(report);
+                    }
                 }
                 if let Some(locked) = status.take_lock_request() {
                     manual_locked = locked;
@@ -1884,6 +1918,19 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
                             guide_showing = guide.on;
                         }
                         status.notify_align_guide(guide);
+                    }
+                    Ok(Some(Msg::PeripheralBattery(report))) => {
+                        let (own, items) = crate::battery::from_wire(&report);
+                        if let Some(fp) = status.peer_fingerprint() {
+                            tracing::info!(target: "mouseshare::app", own = ?own, count = items.len(), "电量：收到对端报告");
+                            status.set_peer_battery_report(crate::status::PeerBatteryReport {
+                                fingerprint_hex: fp.iter().map(|b| format!("{b:02x}")).collect(),
+                                own,
+                                items,
+                            });
+                        } else {
+                            tracing::warn!(target: "mouseshare::app", "电量：收到对端报告但对端指纹未知，忽略");
+                        }
                     }
                     Ok(Some(Msg::DisplayPhysical(info))) => {
                         let monitors = info
