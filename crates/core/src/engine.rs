@@ -37,6 +37,10 @@ pub struct EngineOut {
 /// 交还控制权返回本机时，光标还原到「离开点」后再朝屏幕内侧回缩的距离（像素）。
 /// 避免还原到正贴边缘的位置——既贴边手感差，又容易立刻再次触发穿越。
 const RETURN_INSET: f64 = 20.0;
+/// F-1077：贴边时背离边缘超过这么多像素就清零推挤蓄力（滤掉来回抖动）。
+const AWAY_RESET_PX: f64 = 2.0;
+/// F-1077：被控时本机鼠标净位移超过这么多像素即收回控制权。
+const CONTROLLED_TAKEBACK_PX: f64 = 120.0;
 
 /// 边缘触发参数。
 pub struct EdgeConfig {
@@ -99,6 +103,8 @@ pub struct Engine {
     return_push_dist: f64,
     /// 当前返回边累计的推挤量（达 `return_push_dist` 即交还并清零；离开返回带也清零）。
     return_push_accum: f64,
+    /// F-1077：被控时本机物理鼠标的净位移（来回抖动相互抵消），超过阈值即收回控制权。
+    controlled_local_net: (f64, f64),
     local_locked: bool,
     shortcuts: Option<(Shortcut, Shortcut)>,
     switch_tracker: ShortcutTracker,
@@ -143,6 +149,7 @@ impl Engine {
             edge_push_accum: 0.0,
             return_push_dist: 0.0,
             return_push_accum: 0.0,
+            controlled_local_net: (0.0, 0.0),
             local_locked: false,
             shortcuts: None,
             switch_tracker: ShortcutTracker::default(),
@@ -452,8 +459,24 @@ impl Engine {
         match self.machine.state() {
             ControlState::Local => self.local_input(ev, &mut out),
             ControlState::Remote => self.remote_input(ev, &mut out),
-            // 被控时本机物理输入忽略（避免与注入冲突）
-            ControlState::Controlled => {}
+            // 被控时本机物理输入不转发；但用户持续移动本机鼠标说明人就在这台电脑前，
+            // 收回控制权并通知对端退出（F-1077：对端误穿过来后，本机鼠标不会一直失灵）。
+            ControlState::Controlled => {
+                if let InputEvent::MouseMove { dx, dy, .. } = ev {
+                    let net = &mut self.controlled_local_net;
+                    net.0 += dx;
+                    net.1 += dy;
+                    let dist = net.0.hypot(net.1);
+                    if dist >= CONTROLLED_TAKEBACK_PX {
+                        tracing::info!(
+                            target: "mouseshare::engine",
+                            net_px = dist,
+                            "被控时本机鼠标持续移动 → 收回控制权并通知对端退出"
+                        );
+                        return self.return_local();
+                    }
+                }
+            }
         }
         out
     }
@@ -477,6 +500,10 @@ impl Engine {
                 self.edge_push_accum = 0.0;
                 return;
             };
+            // F-1077：贴边时背离边缘的移动（抖动、漂移）清零蓄力，只有连续朝边推才算刻意穿越。
+            if push_toward(self.layout.peer_position, -dx, -dy) > AWAY_RESET_PX {
+                self.edge_push_accum = 0.0;
+            }
             // F-1067：两端尺寸都已知且开关开着时按毫米换算；否则保持原比例 / 像素偏移逻辑。
             let physical = if self.physical_align {
                 self.peer_physical.as_deref().and_then(|peer| {
@@ -635,6 +662,12 @@ impl Engine {
         }
     }
 
+    fn reset_push_state(&mut self) {
+        self.edge_push_accum = 0.0;
+        self.return_push_accum = 0.0;
+        self.controlled_local_net = (0.0, 0.0);
+    }
+
     /// 处理收到的对端消息。
     pub fn feed_peer(&mut self, msg: Msg) -> EngineOut {
         let mut out = EngineOut::default();
@@ -659,6 +692,7 @@ impl Engine {
                     ratio = e.ratio,
                     "收到对端 EnterScreen → 进入 CONTROLLED 被对端控制"
                 );
+                self.reset_push_state();
                 let acts = self.machine.on_event(ControlEvent::PeerEnter {
                     edge: e.entry_edge,
                     ratio: e.ratio,
@@ -674,6 +708,8 @@ impl Engine {
                     state = ?self.machine.state(),
                     "收到对端 LeaveScreen → 退出当前控制关系"
                 );
+                // F-1077：交还后光标正停在边缘，残留蓄力不能带过来。
+                self.reset_push_state();
                 let acts = self.machine.on_event(ControlEvent::PeerLeave);
                 self.apply_actions(acts, &mut out, None);
             }
@@ -1255,6 +1291,110 @@ mod tests {
             ControlState::Local,
             "背离边缘方向不应累积致误穿越"
         );
+    }
+
+    fn push_engine() -> Engine {
+        let mut a = Engine::new(
+            rect(1000.0, 1000.0),
+            rect(1000.0, 1000.0),
+            Layout {
+                peer_position: Edge::Right,
+            },
+            EdgeConfig {
+                threshold: 2.0,
+                corner_dead: 10.0,
+            },
+        );
+        a.set_edge_push(40.0);
+        a
+    }
+
+    fn at_edge(a: &mut Engine, dx: f64) -> EngineOut {
+        a.feed_local(InputEvent::MouseMove {
+            dx,
+            dy: 0.0,
+            ax: 999.0,
+            ay: 500.0,
+        })
+    }
+
+    /// F-1077：光标停在边缘时鼠标的细微来回抖动（如桌面震动、触控板/妙控鼠标漂移），
+    /// 朝边的分量曾被无限累加，几秒到几十秒后「自己」穿屏。背离边缘的移动应清零蓄力。
+    #[test]
+    fn 边缘推挤_贴边来回抖动不会累积误穿() {
+        let mut a = push_engine();
+        for i in 0..40 {
+            at_edge(&mut a, 3.0);
+            at_edge(&mut a, -3.0);
+            assert_eq!(
+                a.state(),
+                ControlState::Local,
+                "第 {i} 次来回抖动后不应穿越"
+            );
+        }
+        // 抖动之后一次刻意推挤仍能穿越
+        at_edge(&mut a, 25.0);
+        at_edge(&mut a, 25.0);
+        assert_eq!(a.state(), ControlState::Remote, "刻意推挤仍应穿越");
+    }
+
+    /// F-1077：被对端控制前残留的蓄力不能带到交还之后（交还后光标正停在边缘，
+    /// 残留蓄力加一点点移动就会立刻反穿回去）。
+    #[test]
+    fn 边缘推挤_被控结束后蓄力从零开始() {
+        let mut a = push_engine();
+        at_edge(&mut a, 30.0);
+        assert_eq!(a.state(), ControlState::Local);
+        a.feed_peer(Msg::EnterScreen(proto::EnterScreen {
+            entry_edge: Edge::Right,
+            ratio: 0.5,
+        }));
+        assert_eq!(a.state(), ControlState::Controlled);
+        a.feed_peer(Msg::LeaveScreen(proto::LeaveScreen {}));
+        assert_eq!(a.state(), ControlState::Local);
+        at_edge(&mut a, 15.0);
+        assert_eq!(
+            a.state(),
+            ControlState::Local,
+            "被控前的残留蓄力不应让交还后的小移动直接穿越"
+        );
+    }
+
+    /// F-1077：被控时用户动了本机的物理鼠标，说明人就在这台电脑前：
+    /// 应收回控制权并通知对端退出控制，而不是一直忽略本机鼠标。
+    #[test]
+    fn 被控时本机鼠标持续移动_收回控制权并通知对端() {
+        let mut a = push_engine();
+        a.feed_peer(Msg::EnterScreen(proto::EnterScreen {
+            entry_edge: Edge::Right,
+            ratio: 0.5,
+        }));
+        // 少量移动（低于阈值）不收回
+        let out = a.feed_local(InputEvent::MouseMove {
+            dx: 3.0,
+            dy: 2.0,
+            ax: 500.0,
+            ay: 500.0,
+        });
+        assert_eq!(a.state(), ControlState::Controlled, "细微移动不应收回");
+        assert!(out.to_peer.is_empty());
+        let mut sent = Vec::new();
+        for _ in 0..20 {
+            let out = a.feed_local(InputEvent::MouseMove {
+                dx: -6.0,
+                dy: 4.0,
+                ax: 500.0,
+                ay: 500.0,
+            });
+            sent.extend(out.to_peer);
+        }
+        assert_eq!(
+            a.state(),
+            ControlState::Local,
+            "持续移动本机鼠标应收回控制权"
+        );
+        assert!(sent.iter().any(|m| matches!(m, Msg::ReleaseAll(_))));
+        assert!(sent.iter().any(|m| matches!(m, Msg::LeaveScreen(_))));
     }
 
     /// 交还推挤（T-515）：控制端开启 60px 交还推挤后，影子回到返回边但累计推进不够
