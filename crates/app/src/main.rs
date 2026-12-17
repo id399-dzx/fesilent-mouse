@@ -35,6 +35,7 @@ mod single_instance;
 mod status;
 mod transfers;
 mod ui;
+mod updater;
 mod xfer;
 
 use std::process::ExitCode;

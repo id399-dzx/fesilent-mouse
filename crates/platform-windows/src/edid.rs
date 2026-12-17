@@ -27,6 +27,25 @@ pub fn edid_size_mm(edid: &[u8]) -> Option<(f64, f64, &'static str)> {
     })
 }
 
+/// 按显示器当前像素朝向校正 EDID 物理尺寸。
+///
+/// EDID 始终记录面板原生横屏宽高；竖屏（90° / 270° 旋转）时像素矩形高大于宽，
+/// 需对调物理宽高才能与实际像素矩形匹配，避免物理尺寸校验误判为 `plausible=false`。
+pub fn orient_edid_mm(width_mm: f64, height_mm: f64, pixel_w: f64, pixel_h: f64) -> (f64, f64) {
+    if width_mm <= 0.0 || height_mm <= 0.0 || pixel_w <= 0.0 || pixel_h <= 0.0 {
+        return (width_mm, height_mm);
+    }
+    let pixel_portrait = pixel_h > pixel_w + 1.0;
+    let pixel_landscape = pixel_w > pixel_h + 1.0;
+    let mm_portrait = height_mm > width_mm + 1.0;
+    let mm_landscape = width_mm > height_mm + 1.0;
+    if (pixel_portrait && mm_landscape) || (pixel_landscape && mm_portrait) {
+        (height_mm, width_mm)
+    } else {
+        (width_mm, height_mm)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -83,5 +102,16 @@ mod tests {
         bad_header[0] = 0x12;
         assert_eq!(edid_size_mm(&bad_header), None);
         assert_eq!(edid_size_mm(&sample()[..100]), None);
+    }
+
+    #[test]
+    fn 竖屏旋转时自动对调物理宽高() {
+        // 1600x2560 竖屏副屏，EDID 原生记录横屏 354x199 mm → 应校正为 199x354 mm
+        assert_eq!(orient_edid_mm(354.0, 199.0, 1600.0, 2560.0), (199.0, 354.0));
+        // 横屏保持不变
+        assert_eq!(orient_edid_mm(302.0, 189.0, 2880.0, 1800.0), (302.0, 189.0));
+        // 正方形或未知尺寸不乱动
+        assert_eq!(orient_edid_mm(300.0, 300.0, 1600.0, 2560.0), (300.0, 300.0));
+        assert_eq!(orient_edid_mm(0.0, 0.0, 1600.0, 2560.0), (0.0, 0.0));
     }
 }

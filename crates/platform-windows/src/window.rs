@@ -313,13 +313,68 @@ fn dwm_set_attr_i32(hwnd: isize, attr: u32, val: i32) -> bool {
 }
 
 /// 为 Windows 11 主窗口开启原生 Mica 材质与深/浅色沉浸式标题栏。
+/// 先将 DWM 玻璃帧延伸至客户区全屏（`-1`），使 OpenGL 清屏透明区透出系统 Mica 壁纸混色；
 /// Windows 10 或不支持的版本安全返回 `false`（回退应用自绘背景）。
 pub fn install_window_material(hwnd: isize, dark: bool) -> bool {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Dwm::DwmExtendFrameIntoClientArea;
+    use windows::Win32::UI::Controls::MARGINS;
     const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
     const DWMWA_SYSTEMBACKDROP_TYPE: u32 = 38;
     const DWMSBT_MAINWINDOW: i32 = 2;
     let _ = dwm_set_attr_i32(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, i32::from(dark));
-    dwm_set_attr_i32(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_MAINWINDOW)
+    if !dwm_set_attr_i32(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_MAINWINDOW) {
+        return false;
+    }
+    let margins = MARGINS {
+        cxLeftWidth: -1,
+        cxRightWidth: -1,
+        cyTopHeight: -1,
+        cyBottomHeight: -1,
+    };
+    // SAFETY: hwnd 为本进程存活主窗口句柄，margins 为栈上有效结构体。
+    unsafe {
+        let _ = DwmExtendFrameIntoClientArea(HWND(hwnd as *mut core::ffi::c_void), &margins);
+    }
+    true
+}
+
+/// 释放空闲 GL 窗口与缓存后，提示操作系统回收已释放的工作集物理页，降低托盘常驻内存。
+pub fn trim_working_set() {
+    use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+    // SAFETY: 传入当前进程伪句柄与 `(usize::MAX, usize::MAX)`，Windows 规范定义为裁剪工作集，
+    // 不影响任何已分配指针的有效性。
+    unsafe {
+        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
+}
+
+/// 查询当前进程是否以管理员（提权）令牌运行。
+pub fn is_running_elevated() -> bool {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Security::{
+        GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    let mut token = HANDLE::default();
+    // SAFETY: 只读打开当前进程令牌查询提权标志，句柄用完即关。
+    unsafe {
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return false;
+        }
+        let mut elevation = TOKEN_ELEVATION::default();
+        let mut len = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            Some((&raw mut elevation).cast()),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut len,
+        )
+        .is_ok();
+        let _ = CloseHandle(token);
+        ok && elevation.TokenIsElevated != 0
+    }
 }
 
 /// 动态更新 Windows 窗口的深/浅色沉浸式标题栏外观。

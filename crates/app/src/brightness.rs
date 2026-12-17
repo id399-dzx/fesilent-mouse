@@ -181,7 +181,13 @@ impl BrightnessService {
     ) -> Self {
         let (tx, rx) = std::sync::mpsc::channel::<Command>();
         let (battery_tx, battery_rx) = std::sync::mpsc::channel::<()>();
-        let state = std::sync::Arc::new(std::sync::Mutex::new(PanelState::default()));
+        let mut initial = PanelState::default();
+        if let Some(cached) = load_battery_cache() {
+            crate::battery::update_local_peripherals(&cached);
+            initial.peripherals = cached;
+            initial.batteries_read = true;
+        }
+        let state = std::sync::Arc::new(std::sync::Mutex::new(initial));
         let changed = std::sync::Arc::new(changed);
         let shared = std::sync::Arc::clone(&state);
         let notify = std::sync::Arc::clone(&changed);
@@ -371,6 +377,7 @@ fn battery_worker(
         );
         if let Ok(mut s) = state.lock() {
             crate::battery::update_local_peripherals(&peripherals);
+            save_battery_cache(&peripherals);
             s.peripherals = peripherals;
             s.batteries_loading = false;
             s.batteries_read = true;
@@ -379,6 +386,69 @@ fn battery_worker(
             }
         }
         changed();
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CachedPeripheral {
+    id: String,
+    name: String,
+    percent: Option<u8>,
+    estimated: bool,
+    wired: bool,
+}
+
+fn battery_cache_path() -> Option<std::path::PathBuf> {
+    crate::logging::default_log_dir().and_then(|d| d.parent().map(|p| p.join("battery_cache.json")))
+}
+
+fn load_battery_cache() -> Option<Vec<ms_platform::battery::Peripheral>> {
+    if cfg!(test) {
+        return None;
+    }
+    let path = battery_cache_path()?;
+    let text = std::fs::read_to_string(path).ok()?;
+    let items: Vec<CachedPeripheral> = serde_json::from_str(&text).ok()?;
+    if items.is_empty() {
+        return None;
+    }
+    Some(
+        items
+            .into_iter()
+            .map(|c| ms_platform::battery::Peripheral {
+                id: c.id,
+                name: c.name,
+                percent: c.percent,
+                estimated: c.estimated,
+                wired: c.wired,
+                stale: true,
+            })
+            .collect(),
+    )
+}
+
+fn save_battery_cache(peripherals: &[ms_platform::battery::Peripheral]) {
+    if cfg!(test) || peripherals.is_empty() {
+        return;
+    }
+    let Some(path) = battery_cache_path() else {
+        return;
+    };
+    let items: Vec<CachedPeripheral> = peripherals
+        .iter()
+        .map(|p| CachedPeripheral {
+            id: p.id.clone(),
+            name: p.name.clone(),
+            percent: p.percent,
+            estimated: p.estimated,
+            wired: p.wired,
+        })
+        .collect();
+    if let Ok(text) = serde_json::to_string(&items) {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(path, text);
     }
 }
 

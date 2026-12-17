@@ -8,9 +8,6 @@
 //! GL 上下文创建（glutin）必须 unsafe，集中在 `GlutinWindowContext`，每处有 SAFETY。
 //! 启动注入系统 CJK 字体（mac PingFang / Windows 雅黑），否则中文显示为豆腐块。
 
-use std::num::NonZeroU32;
-
-use glutin::config::GlConfig as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -18,15 +15,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use glutin::context::NotCurrentGlContext as _;
-use glutin::display::{GetGlDisplay as _, GlDisplay as _};
-use glutin::prelude::GlSurface as _;
-use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
-use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+use tray_icon::menu::MenuEvent;
+use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconEvent};
 use winit::application::ApplicationHandler;
 use winit::event::{StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
-use winit::raw_window_handle::HasWindowHandle as _;
 use winit::window::{Window, WindowId};
 
 use crate::cli::Args;
@@ -44,10 +37,28 @@ mod drag_badge;
 #[cfg(target_os = "macos")]
 mod drop_catcher;
 mod fonts;
+mod gl_context;
 mod status_capsule;
+mod tray;
 mod views;
 mod windows_ui;
 use fonts::install_cjk_font;
+use gl_context::{GlutinWindowContext, apply_main_window_dark_native, effective_dark_mode};
+pub(crate) use tray::AUTOSTART_BLOCKED;
+use tray::{
+    TrayActivity, autostart_enabled, build_tray, build_tray_menu, platform_autostart,
+    platform_batteries, platform_brightness, platform_display_modes, tray_icon_for,
+};
+#[cfg(target_os = "windows")]
+use tray::{check_windows_autostart, refresh_taskbar_theme};
+
+/// Windows 上主设置窗口隐藏到托盘后，等待该时长即释放其 GL 上下文与 egui 缓存，
+/// 避免常驻后台白白占用显卡驱动内存与线程（再次打开时约 80ms 内按需重建）。
+#[cfg(target_os = "windows")]
+const MAIN_WINDOW_RELEASE_DELAY: Duration = Duration::from_secs(15);
+/// Windows 上穿越提示浮层空闲该时长后释放其 GL 上下文，下次穿越再按需创建。
+#[cfg(target_os = "windows")]
+const CROSSING_OVERLAY_RELEASE_DELAY: Duration = Duration::from_secs(60);
 
 /// 独立 UI 预览不读取用户设置、不发起连接，也不申请输入权限。
 fn preview_platform(value: Option<&str>) -> Option<bool> {
@@ -227,267 +238,6 @@ fn open_path(path: &Path) -> Result<(), String> {
 }
 
 // ===================== GL 窗口（glutin，参照 egui_glow pure_glow 示例） =====================
-
-struct GlutinWindowContext {
-    window: Window,
-    gl_context: glutin::context::PossiblyCurrentContext,
-    gl_display: glutin::display::Display,
-    gl_surface: glutin::surface::Surface<glutin::surface::WindowSurface>,
-    /// 窗口背后已铺系统原生材质：清屏为全透明。
-    native_material: bool,
-}
-
-/// 查询当前是否应使用深色液态玻璃主题（支持显式浅/深色与跟随系统）。
-fn effective_dark_mode(mode: config::ThemeMode) -> bool {
-    if ui_preview_enabled()
-        && let Ok(v) = std::env::var("FESILENT_UI_PREVIEW_THEME")
-    {
-        match v.trim() {
-            "dark" => return true,
-            "light" => return false,
-            _ => {}
-        }
-    }
-    match mode {
-        config::ThemeMode::Light => false,
-        config::ThemeMode::Dark => true,
-        config::ThemeMode::System => {
-            #[cfg(target_os = "macos")]
-            {
-                ms_platform_macos::window::system_prefers_dark()
-            }
-            #[cfg(target_os = "windows")]
-            {
-                ms_platform_windows::window::system_prefers_dark()
-            }
-            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-            {
-                false
-            }
-        }
-    }
-}
-
-/// 在 macOS 窗口内容之下铺系统原生毛玻璃；在 Windows 11 上启用原生 Mica 材质与沉浸标题栏。
-fn install_native_material(window: &Window) -> bool {
-    #[cfg(target_os = "macos")]
-    {
-        use winit::raw_window_handle::RawWindowHandle;
-        if let Ok(handle) = window.window_handle()
-            && let RawWindowHandle::AppKit(appkit) = handle.as_raw()
-        {
-            return ms_platform_macos::window::install_window_material(appkit.ns_view.as_ptr());
-        }
-        false
-    }
-    #[cfg(target_os = "windows")]
-    {
-        use winit::raw_window_handle::RawWindowHandle;
-        if let Ok(handle) = window.window_handle()
-            && let RawWindowHandle::Win32(win32) = handle.as_raw()
-        {
-            let dark = ms_platform_windows::window::system_prefers_dark();
-            return ms_platform_windows::window::install_window_material(win32.hwnd.get(), dark);
-        }
-        false
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    {
-        let _ = window;
-        false
-    }
-}
-
-fn apply_main_window_dark_native(window: &Window, dark: bool) {
-    #[cfg(target_os = "macos")]
-    {
-        use winit::raw_window_handle::RawWindowHandle;
-        if let Ok(handle) = window.window_handle()
-            && let RawWindowHandle::AppKit(appkit) = handle.as_raw()
-        {
-            ms_platform_macos::window::set_window_appearance_dark(appkit.ns_view.as_ptr(), dark);
-        }
-    }
-    #[cfg(target_os = "windows")]
-    {
-        use winit::raw_window_handle::RawWindowHandle;
-        if let Ok(handle) = window.window_handle()
-            && let RawWindowHandle::Win32(win32) = handle.as_raw()
-        {
-            ms_platform_windows::window::set_window_dark_mode(win32.hwnd.get(), dark);
-        }
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    {
-        let _ = (window, dark);
-    }
-}
-
-impl GlutinWindowContext {
-    /// 创建隐藏的 GL 窗口（之后按需 set_visible）。
-    ///
-    /// # Safety
-    /// 调用 glutin 的 GL 上下文/表面创建 FFI；入参均由本函数构造的合法句柄。
-    /// 任一步失败返回错误：调用方改为仅托盘运行，互控照常可用，不再直接崩溃。
-    unsafe fn new(event_loop: &ActiveEventLoop) -> Result<Self, String> {
-        let mut win_attrs = Window::default_attributes()
-            .with_resizable(true)
-            .with_inner_size(winit::dpi::LogicalSize::new(920.0, 700.0))
-            .with_min_inner_size(winit::dpi::LogicalSize::new(640.0, 540.0))
-            .with_title("Fesilent Mouse")
-            .with_window_icon(load_window_icon())
-            .with_visible(false);
-        // macOS：透明窗口 + 透明 GL 表面，内容之下再铺系统原生毛玻璃。
-        let want_material = cfg!(target_os = "macos");
-        if want_material {
-            win_attrs = win_attrs.with_transparent(true);
-        }
-        // 自测用：MS_UI_SIZE="w,h" 指定窗口初始尺寸（检查自适应布局）；发布无此 env 不生效
-        if let Some(p) = std::env::var_os("MS_UI_SIZE").and_then(|s| s.into_string().ok()) {
-            let mut it = p.split(',').filter_map(|x| x.trim().parse::<f64>().ok());
-            if let (Some(w), Some(h)) = (it.next(), it.next()) {
-                win_attrs = win_attrs.with_inner_size(winit::dpi::LogicalSize::new(w, h));
-            }
-        }
-        // 自测用：MS_UI_POS="x,y" 指定窗口位置（避开遮挡好截图）；发布无此 env 不生效
-        if let Some(p) = std::env::var_os("MS_UI_POS").and_then(|s| s.into_string().ok()) {
-            let mut it = p.split(',').filter_map(|x| x.trim().parse::<f64>().ok());
-            if let (Some(x), Some(y)) = (it.next(), it.next()) {
-                win_attrs = win_attrs.with_position(winit::dpi::LogicalPosition::new(x, y));
-            }
-        }
-
-        // SAFETY: 同本函数约定。
-        unsafe { Self::new_with(event_loop, win_attrs, want_material, want_material) }
-    }
-
-    /// 按给定窗口属性创建 GL 窗口（主窗口与托盘面板共用）。
-    ///
-    /// # Safety
-    /// 同 [`Self::new`]。
-    unsafe fn new_with(
-        event_loop: &ActiveEventLoop,
-        win_attrs: winit::window::WindowAttributes,
-        transparent: bool,
-        want_material: bool,
-    ) -> Result<Self, String> {
-        let template = glutin::config::ConfigTemplateBuilder::new()
-            .prefer_hardware_accelerated(None)
-            .with_depth_size(0)
-            .with_stencil_size(0)
-            .with_alpha_size(if transparent { 8 } else { 0 })
-            .with_transparency(transparent);
-
-        let (mut window, gl_config) = glutin_winit::DisplayBuilder::new()
-            .with_preference(glutin_winit::ApiPreference::FallbackEgl)
-            .with_window_attributes(Some(win_attrs.clone()))
-            .build(event_loop, template, |mut it| {
-                // glutin 保证候选迭代器非空；无候选时 build 本身已返回错误。
-                #[allow(clippy::expect_used)]
-                let first = it.next().expect("无可用 GL 配置");
-                // 需要原生材质时优先选支持透明的配置；没有则用第一个（保持不透明）。
-                if transparent && first.supports_transparency() != Some(true) {
-                    it.find(|config| config.supports_transparency() == Some(true))
-                        .unwrap_or(first)
-                } else {
-                    first
-                }
-            })
-            .map_err(|e| format!("创建 GL 配置失败：{e}"))?;
-
-        let gl_display = gl_config.display();
-        let raw = match window.as_ref() {
-            Some(w) => Some(
-                w.window_handle()
-                    .map_err(|e| format!("取窗口句柄失败：{e}"))?
-                    .as_raw(),
-            ),
-            None => None,
-        };
-        let ctx_attrs = glutin::context::ContextAttributesBuilder::new().build(raw);
-        let fallback_attrs = glutin::context::ContextAttributesBuilder::new()
-            .with_context_api(glutin::context::ContextApi::Gles(None))
-            .build(raw);
-        // SAFETY: gl_config/raw 句柄由上方合法构造；失败回退 GLES
-        let not_current = unsafe {
-            gl_display
-                .create_context(&gl_config, &ctx_attrs)
-                .or_else(|_| gl_display.create_context(&gl_config, &fallback_attrs))
-                .map_err(|e| format!("创建 GL 上下文失败：{e}"))?
-        };
-
-        let window = match window.take() {
-            Some(window) => window,
-            None => glutin_winit::finalize_window(event_loop, win_attrs.clone(), &gl_config)
-                .map_err(|e| format!("创建窗口失败：{e}"))?,
-        };
-
-        let (w, h): (u32, u32) = window.inner_size().into();
-        let surf_attrs =
-            glutin::surface::SurfaceAttributesBuilder::<glutin::surface::WindowSurface>::new()
-                .build(
-                    window
-                        .window_handle()
-                        .map_err(|e| format!("取窗口句柄失败：{e}"))?
-                        .as_raw(),
-                    NonZeroU32::new(w).unwrap_or(NonZeroU32::MIN),
-                    NonZeroU32::new(h).unwrap_or(NonZeroU32::MIN),
-                );
-        // SAFETY: surf_attrs 引用 window 的合法句柄，window 比 surface 活得久
-        let gl_surface = unsafe {
-            gl_display
-                .create_window_surface(&gl_config, &surf_attrs)
-                .map_err(|e| format!("创建 GL 表面失败：{e}"))?
-        };
-        let gl_context = not_current
-            .make_current(&gl_surface)
-            .map_err(|e| format!("激活 GL 上下文失败：{e}"))?;
-        let _ = gl_surface.set_swap_interval(
-            &gl_context,
-            glutin::surface::SwapInterval::Wait(NonZeroU32::MIN),
-        );
-
-        let native_material = want_material
-            && gl_config.supports_transparency() == Some(true)
-            && install_native_material(&window);
-        if want_material && !native_material {
-            tracing::info!(target: "mouseshare::ui", "原生材质不可用，使用不透明背景");
-        }
-        Ok(Self {
-            window,
-            gl_context,
-            gl_display,
-            gl_surface,
-            native_material,
-        })
-    }
-
-    fn window(&self) -> &Window {
-        &self.window
-    }
-
-    fn resize(&self, size: winit::dpi::PhysicalSize<u32>) {
-        self.gl_surface.resize(
-            &self.gl_context,
-            NonZeroU32::new(size.width).unwrap_or(NonZeroU32::MIN),
-            NonZeroU32::new(size.height).unwrap_or(NonZeroU32::MIN),
-        );
-    }
-
-    fn swap_buffers(&self) {
-        let _ = self.gl_surface.swap_buffers(&self.gl_context);
-    }
-
-    /// 穿越浮层有自己的 GL 上下文；主窗口每次绘制前切回自己的上下文。
-    fn make_current(&self) {
-        use glutin::context::PossiblyCurrentGlContext as _;
-        let _ = self.gl_context.make_current(&self.gl_surface);
-    }
-
-    fn get_proc_address(&self, addr: &std::ffi::CStr) -> *const std::ffi::c_void {
-        self.gl_display.get_proc_address(addr)
-    }
-}
 
 // ===================== daemon 句柄 =====================
 
@@ -713,248 +463,6 @@ impl DaemonHandle {
 
 // ===================== 辅助 =====================
 
-/// 主窗口与托盘共用 RGBA 解码，展开调色板和透明色，兼容不同 PNG 导出格式。
-fn load_icon_rgba(bytes: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
-    let mut decoder = png::Decoder::new(bytes);
-    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
-    let mut reader = decoder.read_info().ok()?;
-    let mut buf = vec![0u8; reader.output_buffer_size()];
-    let info = reader.next_frame(&mut buf).ok()?;
-    let rgba = match info.color_type {
-        png::ColorType::Rgba => buf[..info.buffer_size()].to_vec(),
-        png::ColorType::Rgb => buf[..info.buffer_size()]
-            .chunks(3)
-            .flat_map(|p| [p[0], p[1], p[2], 255])
-            .collect(),
-        png::ColorType::Grayscale => buf[..info.buffer_size()]
-            .iter()
-            .flat_map(|value| [*value, *value, *value, 255])
-            .collect(),
-        png::ColorType::GrayscaleAlpha => buf[..info.buffer_size()]
-            .chunks(2)
-            .flat_map(|p| [p[0], p[0], p[0], p[1]])
-            .collect(),
-        png::ColorType::Indexed => return None,
-    };
-    Some((rgba, info.width, info.height))
-}
-
-/// Windows 标题栏与运行中的任务栏使用主图标；macOS Dock 由应用包内 ICNS 提供。
-fn load_window_icon() -> Option<winit::window::Icon> {
-    let (rgba, width, height) = load_icon_rgba(include_bytes!("../icons/icon.png"))?;
-    winit::window::Icon::from_rgba(rgba, width, height).ok()
-}
-
-fn load_tray_icon() -> Option<Icon> {
-    tray_icon_for(TrayActivity::Idle)
-}
-
-/// 菜单栏/托盘图标所表达的连接与控制状态。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TrayActivity {
-    Idle,
-    Connected,
-    Controlling,
-    Controlled,
-}
-
-impl TrayActivity {
-    fn from_status(connected: bool, state: ms_core::control::ControlState) -> Self {
-        use ms_core::control::ControlState;
-        match (connected, state) {
-            (false, _) => Self::Idle,
-            (true, ControlState::Remote) => Self::Controlling,
-            (true, ControlState::Controlled) => Self::Controlled,
-            (true, ControlState::Local) => Self::Connected,
-        }
-    }
-
-    fn tooltip(self) -> &'static str {
-        match self {
-            Self::Idle => "Fesilent Mouse · 未连接",
-            Self::Connected => "Fesilent Mouse · 已连接，键鼠在本机",
-            Self::Controlling => "Fesilent Mouse · 正在控制对端电脑",
-            Self::Controlled => "Fesilent Mouse · 正被对端电脑控制",
-        }
-    }
-
-    /// 键鼠正在跨机使用时图标右下角亮一个小圆点，一眼可见当前输入落在哪台电脑。
-    fn shows_dot(self) -> bool {
-        matches!(self, Self::Controlling | Self::Controlled)
-    }
-}
-
-/// Windows 任务栏为浅色（F-1066）：白色托盘图形在浅色底上看不清，改画深色。
-/// mac 菜单栏用模板图标由系统反色，不受影响。
-static LIGHT_TASKBAR: AtomicBool = AtomicBool::new(false);
-/// 浅色任务栏上的图形颜色（接近 Windows 浅色模式图标的墨色）。
-const TRAY_INK_ON_LIGHT: [u8; 3] = [28, 28, 30];
-
-/// 只换图形颜色、保留透明度（原图为白色图形 + 透明背景）。
-fn tint_shape(rgba: &mut [u8], rgb: [u8; 3]) {
-    for pixel in rgba.as_chunks_mut::<4>().0 {
-        pixel[..3].copy_from_slice(&rgb);
-    }
-}
-
-/// Windows：读一次任务栏深浅色，变化时返回 true（托盘图标需重画）。
-#[cfg(target_os = "windows")]
-fn refresh_taskbar_theme() -> bool {
-    let light = ms_platform_windows::system_info::taskbar_is_light();
-    let changed = LIGHT_TASKBAR.swap(light, Ordering::Relaxed) != light;
-    if changed {
-        tracing::info!(target: "mouseshare::ui", light_taskbar = light, "托盘图标按任务栏深浅色切换");
-    }
-    changed
-}
-
-fn tray_icon_for(activity: TrayActivity) -> Option<Icon> {
-    let (mut rgba, width, height) = load_icon_rgba(include_bytes!("../icons/tray.png"))?;
-    if LIGHT_TASKBAR.load(Ordering::Relaxed) {
-        tint_shape(&mut rgba, TRAY_INK_ON_LIGHT);
-    }
-    if activity.shows_dot() {
-        draw_activity_dot(&mut rgba, width, height);
-    }
-    Icon::from_rgba(rgba, width, height).ok()
-}
-
-/// 在图标右下角画实心圆点，外圈留透明间隙与原图形分开（mac 模板图标只用 alpha）。
-fn draw_activity_dot(rgba: &mut [u8], width: u32, height: u32) {
-    let size = width.min(height) as f32;
-    let radius = size * 0.13;
-    let gap = size * 0.06;
-    let cx = width as f32 - radius - 1.0;
-    let cy = height as f32 - radius - 1.0;
-    for y in 0..height {
-        for x in 0..width {
-            let dx = x as f32 + 0.5 - cx;
-            let dy = y as f32 + 0.5 - cy;
-            let distance = (dx * dx + dy * dy).sqrt();
-            let index = ((y * width + x) * 4) as usize;
-            let Some(pixel) = rgba.get_mut(index..index + 4) else {
-                continue;
-            };
-            if distance <= radius {
-                // 抗锯齿边缘：最外 1px 按覆盖比例过渡。
-                let alpha = ((radius - distance + 0.5).clamp(0.0, 1.0) * 255.0) as u8;
-                pixel.copy_from_slice(&[52, 199, 89, alpha.max(pixel[3].min(alpha))]);
-            } else if distance <= radius + gap {
-                pixel[3] = 0;
-            }
-        }
-    }
-}
-
-/// 构建一份托盘菜单（toggle 文字随 running 变）。
-///
-/// 切换状态时整体重建并 `set_menu` 替换，而非 `MenuItem::set_text`——后者对已挂载到
-/// 系统托盘的菜单项更新在部分平台/版本不可靠（真机回报：点暂停后文字不变）。
-fn build_tray_menu(running: bool) -> Menu {
-    let toggle_label = if running {
-        "暂停连接"
-    } else {
-        "连接设备"
-    };
-    let toggle = MenuItem::with_id("toggle", toggle_label, true, None);
-    let settings = MenuItem::with_id("settings", "打开工作空间…", true, None);
-    let quit = MenuItem::with_id("quit", "退出 Fesilent Mouse", true, None);
-    let menu = Menu::new();
-    let _ = menu.append_items(&[&toggle, &settings, &PredefinedMenuItem::separator(), &quit]);
-    menu
-}
-
-fn platform_batteries() -> Option<Box<dyn ms_platform::battery::Batteries>> {
-    use ms_platform::Platform as _;
-    #[cfg(target_os = "macos")]
-    {
-        ms_platform_macos::MacPlatform::new().batteries()
-    }
-    #[cfg(target_os = "windows")]
-    {
-        ms_platform_windows::WinPlatform::new().batteries()
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    {
-        None
-    }
-}
-
-fn platform_display_modes() -> Option<Box<dyn ms_platform::display_modes::DisplayModes>> {
-    use ms_platform::Platform as _;
-    #[cfg(target_os = "macos")]
-    {
-        ms_platform_macos::MacPlatform::new().display_modes()
-    }
-    #[cfg(target_os = "windows")]
-    {
-        ms_platform_windows::WinPlatform::new().display_modes()
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    {
-        None
-    }
-}
-
-fn platform_brightness() -> Option<Box<dyn ms_platform::brightness::Brightness>> {
-    use ms_platform::Platform as _;
-    #[cfg(target_os = "macos")]
-    {
-        ms_platform_macos::MacPlatform::new().brightness()
-    }
-    #[cfg(target_os = "windows")]
-    {
-        ms_platform_windows::WinPlatform::new().brightness()
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    {
-        None
-    }
-}
-
-fn platform_autostart() -> Option<Box<dyn ms_platform::Autostart>> {
-    use ms_platform::Platform as _;
-    #[cfg(target_os = "macos")]
-    {
-        ms_platform_macos::MacPlatform::new().autostart().ok()
-    }
-    #[cfg(target_os = "windows")]
-    {
-        ms_platform_windows::WinPlatform::new().autostart().ok()
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    {
-        None
-    }
-}
-
-/// Windows：开机自启已写入，但被系统「启动应用」禁用（F-1065）。设置页据此提示。
-pub(crate) static AUTOSTART_BLOCKED: AtomicBool = AtomicBool::new(false);
-
-/// Windows：启动时核对开机自启——指向旧位置则改成当前程序，被「启动应用」禁用则记日志并提示。
-/// `launched_at_login`：本次是否由开机自启拉起（自启命令带 `--tray`）。
-#[cfg(target_os = "windows")]
-fn check_windows_autostart(launched_at_login: bool) {
-    let Ok(mut autostart) = ms_platform_windows::autostart::WinAutostart::new() else {
-        tracing::warn!(target: "mouseshare::ui", "开机自启检查失败：取不到程序路径");
-        return;
-    };
-    let check = autostart.check_and_repair();
-    tracing::info!(
-        target: "mouseshare::ui",
-        run = ?check.run, approved = check.approved, repaired = check.repaired,
-        effective = check.effective(), launched_at_login,
-        "开机自启检查"
-    );
-    AUTOSTART_BLOCKED.store(check.run.is_some() && !check.approved, Ordering::Relaxed);
-}
-
-fn autostart_enabled() -> bool {
-    platform_autostart()
-        .and_then(|mut a| a.is_enabled().ok())
-        .unwrap_or(false)
-}
-
 // ===================== 事件 + App =====================
 
 /// winit 自定义事件。
@@ -1009,11 +517,16 @@ struct App {
     proxy: EventLoopProxy<UserEvent>,
     args: Args,
     first_run: bool,
-    // GUI（resumed 时创建）
+    // GUI（resumed 或按需创建）
     gl_window: Option<GlutinWindowContext>,
+    main_window_failed: bool,
+    /// Windows：主设置窗口进入隐藏态的时刻，超时后释放 GL 上下文降常驻内存。
+    main_hidden_at: Option<std::time::Instant>,
     /// 穿越提示浮层（首次穿越时创建）；创建失败后不再重试。
     crossing_overlay: Option<crossing_overlay::CrossingOverlay>,
     crossing_overlay_failed: bool,
+    /// Windows：穿越提示浮层进入空闲态的时刻，超时后释放 GL 上下文。
+    crossing_idle_since: Option<std::time::Instant>,
     /// 当前绑定的是浮层的 GL 上下文：只在两个窗口之间切换时才 make_current
     /// （Windows WGL 上重复 make_current 也会触发驱动同步）。
     /// 当前 GL 上下文属于哪个浮层（None = 主窗口）。各窗口绘制前据此决定是否切换上下文。
@@ -1055,6 +568,8 @@ struct App {
     hide_requested: bool,
     /// 最近一次诊断导出的结果提示（T-810），显示在按钮下方。
     diag_result: Option<String>,
+    /// 应用内检查更新与 SHA-256 校验安装状态。
+    updater: crate::updater::Updater,
     /// 最近一次剪贴板历史回填的结果提示（T-808）。
     clip_result: Option<String>,
     /// 主工作台共享记录页：搜索关键词、筛选标签、短语表单、备注编辑与缩略图缓存。
@@ -1282,8 +797,11 @@ impl App {
             args,
             first_run,
             gl_window: None,
+            main_window_failed: false,
+            main_hidden_at: None,
             crossing_overlay: None,
             crossing_overlay_failed: false,
+            crossing_idle_since: None,
             current_overlay: None,
             drag_badge: None,
             drag_badge_failed: false,
@@ -1316,6 +834,7 @@ impl App {
             toggle_label: "启用互控",
             hide_requested: false,
             diag_result: None,
+            updater: crate::updater::Updater::new(),
             clip_result: None,
             clip_search: String::new(),
             clip_filter: 0,
@@ -1372,8 +891,10 @@ impl App {
     /// 想在面板内输入时点击面板即可正常获焦。其余平台保持 set_visible+focus。
     fn show_window(&mut self) {
         if self.gl_window.is_none() {
+            let _ = self.proxy.send_event(UserEvent::ShowWindow);
             return;
         }
+        self.main_hidden_at = None;
         self.window_visible = true;
         self.window_occluded = false;
         let Some(w) = &self.gl_window else { return };
@@ -1404,9 +925,11 @@ impl App {
         }
         if self.gl_window.is_none() {
             self.activation_pending = true;
+            let _ = self.proxy.send_event(UserEvent::ActivateWindow);
             return;
         }
         self.activation_pending = false;
+        self.main_hidden_at = None;
         self.window_visible = true;
         self.window_occluded = false;
         let Some(window) = &self.gl_window else {
@@ -1562,37 +1085,97 @@ impl App {
             tracing::info!(target: "mouseshare::ui", "设置窗口隐藏（快捷键）");
             gl_window.window().set_visible(false);
             self.window_visible = false;
+            self.main_hidden_at = Some(std::time::Instant::now());
         }
         self.egui_glow = Some(egui_glow);
         self.gl_window = Some(gl_window);
     }
 }
 
-/// 托盘菜单（初始「启用互控」；切换时整体重建，见 set_toggle_text）。
-fn build_tray() -> Option<TrayIcon> {
-    let mut tb = TrayIconBuilder::new()
-        .with_menu(Box::new(build_tray_menu(false)))
-        // 左键弹快捷面板，右键仍是菜单（F-1068）。
-        .with_menu_on_left_click(false)
-        .with_tooltip("Fesilent Mouse");
-    if let Some(ic) = load_tray_icon() {
-        tb = tb.with_icon(ic);
-    }
-    match tb.build() {
-        Ok(t) => {
-            // mac 菜单栏：模板图标，系统按深/浅色模式自动反色（只用 alpha 形状）
-            #[cfg(target_os = "macos")]
-            t.set_icon_as_template(true);
-            Some(t)
-        }
-        Err(e) => {
-            tracing::error!(target: "mouseshare::ui", error = %e, "托盘创建失败");
-            None
-        }
-    }
-}
-
 impl App {
+    /// 按需创建主设置窗口与其 GL/egui 上下文（Windows 托盘常驻时不预先分配）。
+    fn ensure_main_window(&mut self, event_loop: &ActiveEventLoop) -> bool {
+        if self.gl_window.is_some() {
+            return true;
+        }
+        if self.main_window_failed {
+            return false;
+        }
+        let dark = effective_dark_mode(
+            self.config
+                .lock()
+                .map(|c| c.theme_mode)
+                .unwrap_or(config::ThemeMode::System),
+        );
+        // SAFETY: 在活跃事件循环回调（主线程）中创建主窗口 GL 上下文。
+        match unsafe { GlutinWindowContext::new(event_loop, dark) } {
+            Ok(gl_window) => {
+                let _ = self.init_gui(event_loop, gl_window);
+                self.current_overlay = None;
+                true
+            }
+            Err(error) => {
+                tracing::error!(target: "mouseshare::ui", %error, "设置窗口无法创建，继续以托盘运行");
+                self.main_window_failed = true;
+                false
+            }
+        }
+    }
+
+    /// Windows 经济性优化：释放已隐藏或长期空闲的 GL 上下文并裁剪工作集，压低托盘常驻内存。
+    #[cfg(target_os = "windows")]
+    fn release_idle_gl_windows(&mut self, now: std::time::Instant) {
+        if self.ui_preview {
+            return;
+        }
+        let mut released = false;
+        if !self.window_visible
+            && self.gl_window.is_some()
+            && self
+                .main_hidden_at
+                .is_some_and(|at| now.saturating_duration_since(at) >= MAIN_WINDOW_RELEASE_DELAY)
+        {
+            self.clip_thumbs.clear();
+            self.egui_glow = None;
+            self.gl = None;
+            self.gl_window = None;
+            self.main_hidden_at = None;
+            if self.current_overlay.is_none() {
+                self.current_overlay = None;
+            }
+            released = true;
+            tracing::info!(target: "mouseshare::ui", "设置窗口已空闲隐藏，释放 GL 上下文与缓存");
+        }
+        if let Some(overlay) = &self.crossing_overlay {
+            if overlay.next_wake().is_none() {
+                let idle_since = *self.crossing_idle_since.get_or_insert(now);
+                if now.saturating_duration_since(idle_since) >= CROSSING_OVERLAY_RELEASE_DELAY {
+                    self.crossing_overlay = None;
+                    self.crossing_idle_since = None;
+                    if self.current_overlay == Some(OverlayKind::Crossing) {
+                        self.current_overlay = None;
+                    }
+                    released = true;
+                    tracing::info!(target: "mouseshare::ui", "穿越提示浮层空闲超时，释放 GL 上下文");
+                }
+            } else {
+                self.crossing_idle_since = None;
+            }
+        }
+        if let Some(badge) = &self.drag_badge
+            && badge.next_wake().is_none()
+        {
+            self.drag_badge = None;
+            if self.current_overlay == Some(OverlayKind::Badge) {
+                self.current_overlay = None;
+            }
+            released = true;
+        }
+        if released {
+            ms_platform_windows::window::trim_working_set();
+        }
+    }
+
     /// 用已创建的 GL 窗口初始化 egui；返回是否需要立即显示设置窗口。
     fn init_gui(&mut self, event_loop: &ActiveEventLoop, gl_window: GlutinWindowContext) -> bool {
         // SAFETY: 用 glutin 的 proc 加载器构造 glow 上下文
@@ -1747,12 +1330,19 @@ impl App {
             capsule.sync_anchor(edge, anchor_x);
             capsule.sync_mode(mode);
         }
+        #[cfg(target_os = "windows")]
+        if mode == config::CapsuleMode::Off && !self.ui_preview && self.status_capsule.is_some() {
+            self.status_capsule = None;
+            if self.current_overlay == Some(OverlayKind::Capsule) {
+                self.current_overlay = None;
+            }
+            ms_platform_windows::window::trim_working_set();
+        }
     }
 
-    /// 预先创建拖放图标窗口：首次拖到本机时不必当场建 GL 上下文（会卡一下）。
+    /// 按需创建拖放图标窗口：仅在实际拖放文件时创建，结束后自动释放。
     fn ensure_drag_badge(&mut self, event_loop: &ActiveEventLoop) {
-        // 主窗口建好之前不建：各窗口 GL 上下文的切换以主窗口为基准。
-        if self.drag_badge.is_none() && !self.drag_badge_failed && self.gl_window.is_some() {
+        if self.drag_badge.is_none() && !self.drag_badge_failed {
             // SAFETY: 在事件循环回调（主线程、循环活跃）中创建图标窗口的 GL 上下文。
             match unsafe { drag_badge::DragBadge::new(event_loop) } {
                 Ok(badge) => {
@@ -1781,9 +1371,7 @@ impl App {
                 placement,
                 hold_until,
             } => {
-                // 与拖动图标相同：主窗口 GL 初始化前不建浮层（否则会抢先占用 GL 上下文，
-                // 预览冒烟实测偶发 GL_INVALID_OPERATION），请求留到下一轮。
-                if self.gl_window.is_none() {
+                if self.ui_preview && self.gl_window.is_none() {
                     self.pending_guide = Some(command);
                     return;
                 }
@@ -1911,22 +1499,38 @@ impl ApplicationHandler<UserEvent> for App {
         if self.egui_glow.is_some() || self.tray.is_some() {
             return;
         }
-        // SAFETY: 在 resumed（事件循环活跃）中创建 GL 上下文
-        let show_window = match unsafe { GlutinWindowContext::new(event_loop) } {
-            Ok(gl_window) => self.init_gui(event_loop, gl_window),
-            Err(error) => {
-                // 显卡驱动/远程桌面等环境下 GL 不可用：保留托盘与互控，不崩溃。
-                tracing::error!(target: "mouseshare::ui", %error, "设置窗口无法创建，继续以托盘运行");
-                false
-            }
+        #[cfg(target_os = "windows")]
+        if !self.ui_preview && ms_platform_windows::window::is_running_elevated() {
+            tracing::warn!(
+                target: "mouseshare::ui",
+                "当前进程以管理员权限运行；除非需向提权窗口转发输入，建议以普通用户权限运行以遵循最小权限原则"
+            );
+        }
+        let show_on_start = self.ui_preview
+            || self.first_run
+            || self.activation_pending
+            || std::env::var("FESILENT_SHOW_WINDOW").is_ok_and(|value| value == "1");
+        // Windows 托盘静默启动时不预先创建主窗口 GL 上下文，首次打开工作空间再按需创建，
+        // 显著压低常驻内存与显卡占用；macOS 与预览模式保持原有逻辑。
+        let show_window = if !cfg!(target_os = "windows") || show_on_start {
+            self.ensure_main_window(event_loop) && show_on_start
+        } else {
+            false
         };
         self.tray = build_tray();
-        if self.gl_window.is_some() {
-            self.ensure_drag_badge(event_loop);
+        let capsule_mode = self
+            .config
+            .lock()
+            .map(|c| c.capsule_mode)
+            .unwrap_or(config::CapsuleMode::AlwaysVisible);
+        if self.ui_preview || capsule_mode != config::CapsuleMode::Off {
             self.ensure_status_capsule(event_loop);
         }
         #[cfg(target_os = "macos")]
         {
+            if self.gl_window.is_some() {
+                self.ensure_drag_badge(event_loop);
+            }
             match drop_catcher::DropCatcher::new(event_loop) {
                 Ok(catcher) => self.drop_catcher = Some(catcher),
                 Err(error) => {
@@ -1934,7 +1538,7 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
         }
-        if self.activation_pending && self.gl_window.is_some() {
+        if self.activation_pending && self.ensure_main_window(event_loop) {
             self.activate_window();
         }
         // args 已用于首启 config，之后不再需要
@@ -2056,6 +1660,7 @@ impl ApplicationHandler<UserEvent> for App {
                     w.window().set_visible(false);
                 }
                 self.window_visible = false;
+                self.main_hidden_at = Some(std::time::Instant::now());
             }
             WindowEvent::Occluded(occluded) => {
                 self.window_occluded = occluded;
@@ -2105,7 +1710,12 @@ impl ApplicationHandler<UserEvent> for App {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
             UserEvent::QuitReady => event_loop.exit(),
-            UserEvent::Menu(id) => self.on_menu(&id),
+            UserEvent::Menu(id) => {
+                if id == "settings" {
+                    let _ = self.ensure_main_window(event_loop);
+                }
+                self.on_menu(&id);
+            }
             UserEvent::TrayClick(_icon) => {
                 self.ensure_status_capsule(event_loop);
                 let mode = self
@@ -2250,12 +1860,16 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::ShowWindow => {
                 // 直接显示（不依赖刷新循环，隐藏态也能弹出大文件确认）；mac 不抢键盘焦点
-                self.show_window();
-                self.redraw();
+                if self.ensure_main_window(event_loop) {
+                    self.show_window();
+                    self.redraw();
+                }
             }
             UserEvent::ActivateWindow => {
-                self.activate_window();
-                self.redraw();
+                if self.ensure_main_window(event_loop) {
+                    self.activate_window();
+                    self.redraw();
+                }
             }
             UserEvent::LocalAddressesChanged(addresses) => {
                 // 宣传片场景不露出真实局域网地址。
@@ -2272,8 +1886,10 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::PairingRequested => {
                 if self.handle.status.pending_pairing().is_some() {
                     self.section = views::Section::Connection;
-                    self.show_window();
-                    self.redraw();
+                    if self.ensure_main_window(event_loop) {
+                        self.show_window();
+                        self.redraw();
+                    }
                 }
             }
         }
@@ -2350,6 +1966,9 @@ impl ApplicationHandler<UserEvent> for App {
             #[cfg(not(target_os = "windows"))]
             wakes.extend(capsule.next_wake());
         }
+        // Windows 空闲释放隐藏的主窗口与浮层 GL 上下文，压低托盘常驻内存。
+        #[cfg(target_os = "windows")]
+        self.release_idle_gl_windows(now);
         // Windows 直接取各浮层最早期限，避免每轮消息处理都分配 Vec。
         #[cfg(target_os = "windows")]
         let wake = [
@@ -2357,6 +1976,9 @@ impl ApplicationHandler<UserEvent> for App {
             self.drag_badge.as_ref().and_then(|b| b.next_wake()),
             self.crossing_overlay.as_ref().and_then(|o| o.next_wake()),
             self.status_capsule.as_ref().and_then(|c| c.next_wake()),
+            self.main_hidden_at.map(|at| at + MAIN_WINDOW_RELEASE_DELAY),
+            self.crossing_idle_since
+                .map(|at| at + CROSSING_OVERLAY_RELEASE_DELAY),
         ]
         .into_iter()
         .flatten()
@@ -2486,7 +2108,7 @@ pub fn run(
     if !ui_preview_enabled() {
         check_windows_autostart(args.tray);
         let _ = refresh_taskbar_theme();
-        tracing::info!(target: "mouseshare::ui", light_taskbar = LIGHT_TASKBAR.load(Ordering::Relaxed), "托盘图标配色");
+        tracing::info!(target: "mouseshare::ui", light_taskbar = tray::LIGHT_TASKBAR.load(Ordering::Relaxed), "托盘图标配色");
     }
 
     #[cfg(target_os = "macos")]
@@ -2819,9 +2441,10 @@ mod tests {
         assert!(TrayActivity::Controlling.shows_dot() && TrayActivity::Controlled.shows_dot());
         assert!(!TrayActivity::Connected.shows_dot() && !TrayActivity::Idle.shows_dot());
 
-        let (plain, width, height) = load_icon_rgba(include_bytes!("../icons/tray.png")).unwrap();
+        let (plain, width, height) =
+            tray::load_icon_rgba(include_bytes!("../icons/tray.png")).unwrap();
         let mut inked = plain.clone();
-        tint_shape(&mut inked, TRAY_INK_ON_LIGHT);
+        tray::tint_shape(&mut inked, tray::TRAY_INK_ON_LIGHT);
         for (a, b) in plain
             .as_chunks::<4>()
             .0
@@ -2829,10 +2452,10 @@ mod tests {
             .zip(inked.as_chunks::<4>().0)
         {
             assert_eq!(a[3], b[3], "换色不改透明度");
-            assert_eq!(b[..3], TRAY_INK_ON_LIGHT, "图形换成深色");
+            assert_eq!(b[..3], tray::TRAY_INK_ON_LIGHT, "图形换成深色");
         }
         let mut dotted = plain.clone();
-        draw_activity_dot(&mut dotted, width, height);
+        tray::draw_activity_dot(&mut dotted, width, height);
         assert_eq!(dotted.len(), plain.len());
         let alpha = |rgba: &[u8], x: u32, y: u32| rgba[((y * width + x) * 4 + 3) as usize];
         let (cx, cy) = (width - 1 - width * 13 / 100, height - 1 - height * 13 / 100);

@@ -146,6 +146,12 @@
 - **问题**：CI 的 Windows 作业跑 `cargo test --workspace --target x86_64-pc-windows-msvc`，会编译 `ms-platform-macos` 和它的测试。只在 macOS 有实现的模块若没在 `lib.rs` 门控，Windows 上要么报「函数从未使用」（2026-12-14 电量去重），要么测试找不到函数（2026-12-16 文件映射）。本机 `verify.sh` 只对 `ms-platform-windows` 做 Windows 检查，查不出来。
 - **规则**：在 `platform-macos` 新增模块时，`lib.rs` 里写 `#[cfg(target_os = "macos")]`（纯逻辑想在别的平台跑测试的写 `#[cfg(any(target_os = "macos", test))]` 并保证测试本身不依赖 macOS 实现）；`platform-windows` 同理。
 
+### B-22 Windows 真机实测三项硬件与资源坑（2026-12-17）
+
+- **竖屏副屏 EDID 宽高未随旋转对调**：EDID 始终记录面板原生横屏毫米值，90°/270° 旋转副屏（如 `1600×2560` 对应 `354×199 mm`）会触发 `plausible=false`。修正：`edid::orient_edid_mm` 按当前像素朝向校正物理宽高并补单测。
+- **现代笔记本内建 OLED/eDP 屏误判为外接 DDC/CI**：独显直连 / MUX 笔记本（如 ROG Zephyrus G14 `ATNA40CU05-0`）的 `outputTechnology` 上报 `DISPLAYPORT_EMBEDDED (0xB)` 而非 `INTERNAL`。修正：`brightness.rs` 同时识别 `INTERNAL | DISPLAYPORT_EMBEDDED | LVDS | UDI_EMBEDDED`。
+- **多 GL 上下文常驻内存与最小权限**：Windows 托盘常驻时不预先创建主窗口/拖放角标 GL 上下文，主窗口隐藏 15 秒 / 穿越浮层空闲 60 秒后释放并 `SetProcessWorkingSetSize(-1, -1)` 裁剪工作集；主窗口按 WGL `alpha_size >= 8` + `DwmExtendFrameIntoClientArea(-1)` 开启 Windows 11 原生 Mica；同时启动时检查 `is_running_elevated()`，提权运行打警告日志（后续拿到正式 Authenticode 签名证书后可改用 `uiAccess="true"` 替代整进程管理员权限）。
+
 ---
 
 ## C. 低危问题与确认项
