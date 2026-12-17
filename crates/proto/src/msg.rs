@@ -145,6 +145,35 @@ pub struct AlignGuide {
     pub on: bool,
 }
 
+/// 本机与无线外设电量（ALPN v13 起，经键鼠可靠流）：握手后各发一次，之后读数变化时再发。
+/// 局域网组播被防火墙或路由器拦住时 mDNS 广播的电量到不了对端，已连接时以此为准。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeripheralBattery {
+    /// 本机电池（台式机等无电池为 None）。
+    pub own: Option<BatteryLevel>,
+    /// 无线外设，最多 [`MAX_PERIPHERALS`] 个，名字由发送端截断到 40 字符。
+    pub items: Vec<PeripheralLevel>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatteryLevel {
+    pub percent: u8,
+    pub charging: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeripheralLevel {
+    pub name: String,
+    /// 0–100；有线或读不到为 None。
+    pub percent: Option<u8>,
+    /// 读数是估算值（如只报告档位的设备）。
+    pub estimated: bool,
+    pub wired: bool,
+}
+
+/// `PeripheralBattery` 最多携带的外设数，多余由发送端截断。
+pub const MAX_PERIPHERALS: usize = 12;
+
 /// `DisplayPhysical` 最多携带的显示器数，多余由发送端截断。
 pub const MAX_PHYSICAL_MONITORS: usize = 16;
 
