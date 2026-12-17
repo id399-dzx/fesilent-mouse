@@ -291,6 +291,9 @@ pub struct Config {
     /// 胶囊沿停靠边的水平位置比例（0.0 靠左，0.5 居中，1.0 靠右）。
     #[serde(default = "default_capsule_anchor_x")]
     pub capsule_anchor_x: f32,
+    /// 胶囊停靠的本机显示器名称（None 表示默认主显示器；副屏断开时自动回退主屏）。
+    #[serde(default)]
+    pub capsule_monitor: Option<String>,
     /// 鼠标悬停顶部胶囊时自动展开快捷面板（默认开）。
     #[serde(default = "default_true")]
     pub capsule_hover_expand: bool,
@@ -386,6 +389,7 @@ impl Default for Config {
             capsule_mode: CapsuleMode::AlwaysVisible,
             capsule_edge: CapsuleEdge::Top,
             capsule_anchor_x: default_capsule_anchor_x(),
+            capsule_monitor: None,
             capsule_hover_expand: true,
             capsule_toasts: true,
             keep_awake: false,

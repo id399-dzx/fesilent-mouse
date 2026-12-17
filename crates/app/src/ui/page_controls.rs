@@ -467,11 +467,13 @@ impl App {
                         },
                     );
                     if cfg.capsule_mode != config::CapsuleMode::Off
-                        && (cfg.capsule_anchor_x - 0.5).abs() > 0.02
+                        && ((cfg.capsule_anchor_x - 0.5).abs() > 0.02
+                            || cfg.capsule_monitor.is_some())
                     {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if compact_button(ui, "胶囊回到居中").clicked() {
                                 cfg.capsule_anchor_x = 0.5;
+                                cfg.capsule_monitor = None;
                                 *dirty = true;
                             }
                         });

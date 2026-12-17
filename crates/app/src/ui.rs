@@ -1319,17 +1319,25 @@ impl App {
     }
 
     fn sync_capsule_mode_from_config(&mut self) {
-        let (mode, edge, anchor_x) = self
+        let (mode, edge, anchor_x, monitor) = self
             .config
             .lock()
-            .map(|c| (c.capsule_mode, c.capsule_edge, c.capsule_anchor_x))
+            .map(|c| {
+                (
+                    c.capsule_mode,
+                    c.capsule_edge,
+                    c.capsule_anchor_x,
+                    c.capsule_monitor.clone(),
+                )
+            })
             .unwrap_or((
                 config::CapsuleMode::AlwaysVisible,
                 config::CapsuleEdge::Top,
                 0.5,
+                None,
             ));
         if let Some(capsule) = self.status_capsule.as_mut() {
-            capsule.sync_anchor(edge, anchor_x);
+            capsule.sync_anchor(edge, anchor_x, monitor.as_deref());
             capsule.sync_mode(mode);
         }
         #[cfg(target_os = "windows")]

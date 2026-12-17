@@ -268,6 +268,7 @@ pub(super) struct CapsuleSnapshot {
     pub mode: CapsuleMode,
     pub edge: CapsuleEdge,
     pub anchor_x: f32,
+    pub monitor: Option<String>,
     pub click_action: ClipClickAction,
     pub shortcut_label: String,
     pub running: bool,
@@ -323,6 +324,7 @@ pub(super) enum CapsuleAction {
     MoveAnchor {
         edge: CapsuleEdge,
         anchor_x: f32,
+        monitor: Option<String>,
     },
     SetMode(CapsuleMode),
     RefreshDisplays,
@@ -470,6 +472,7 @@ pub(super) struct StatusCapsule {
     placed_pos: Option<(f64, f64)>,
     edge: CapsuleEdge,
     anchor_x: f32,
+    monitor_name: Option<String>,
     drag_origin: Option<(f64, f64, f64, f64)>,
     edge_peek_grace: Option<Instant>,
     edge_dwell_since: Option<Instant>,
@@ -543,6 +546,7 @@ impl StatusCapsule {
             placed_pos: None,
             edge: CapsuleEdge::Top,
             anchor_x: 0.5,
+            monitor_name: None,
             drag_origin: None,
             edge_peek_grace: None,
             edge_dwell_since: None,
@@ -625,19 +629,33 @@ impl StatusCapsule {
         }
     }
 
-    pub(super) fn sync_anchor(&mut self, edge: CapsuleEdge, anchor_x: f32) {
+    pub(super) fn sync_anchor(
+        &mut self,
+        edge: CapsuleEdge,
+        anchor_x: f32,
+        monitor_name: Option<&str>,
+    ) {
         let clamped = anchor_x.clamp(0.05, 0.95);
-        let changed = self.edge != edge || (self.anchor_x - clamped).abs() > 0.002;
+        let changed = self.edge != edge
+            || (self.anchor_x - clamped).abs() > 0.002
+            || self.monitor_name.as_deref() != monitor_name;
         self.edge = edge;
         self.anchor_x = clamped;
+        self.monitor_name = monitor_name.map(str::to_owned);
         if changed && self.visible && self.drag_origin.is_none() {
             let size = match self.stage {
                 Stage::Hidden => return,
-                Stage::Compact => COMPACT_WIN,
+                Stage::Compact => (self.compact_width, COMPACT_WIN.1),
                 Stage::Toast => TOAST_WIN,
                 Stage::Expanded => EXPANDED_WIN,
             };
-            self.place_anchored(size);
+            if let Some(px) = self.place_anchored(size) {
+                self.gl_surface.resize(
+                    &self.gl_context,
+                    NonZeroU32::new(px.width).unwrap_or(NonZeroU32::MIN),
+                    NonZeroU32::new(px.height).unwrap_or(NonZeroU32::MIN),
+                );
+            }
             self.request_frame();
         }
     }
@@ -804,15 +822,55 @@ impl StatusCapsule {
         self.request_frame();
     }
 
+    /// 列出当前全部显示器在胶囊坐标系（Windows 物理像素 / macOS 逻辑点）下的矩形。
+    fn all_monitor_bounds(&self) -> Vec<(winit::monitor::MonitorHandle, MonitorBounds)> {
+        self.window
+            .available_monitors()
+            .map(|m| {
+                let scale = m.scale_factor().max(0.5);
+                let pos = m.position();
+                let size = m.size();
+                let (x, y, w, h) = if PHYSICAL_COORDS {
+                    (
+                        f64::from(pos.x),
+                        f64::from(pos.y),
+                        f64::from(size.width),
+                        f64::from(size.height),
+                    )
+                } else {
+                    (
+                        f64::from(pos.x) / scale,
+                        f64::from(pos.y) / scale,
+                        f64::from(size.width) / scale,
+                        f64::from(size.height) / scale,
+                    )
+                };
+                let bounds = MonitorBounds { x, y, w, h, scale };
+                (m, bounds)
+            })
+            .collect()
+    }
+
+    /// 胶囊当前应停靠的显示器：优先匹配记住的显示器名，找不到（如副屏拔掉）回退主显示器。
+    fn dock_monitor(&self) -> Option<winit::monitor::MonitorHandle> {
+        if let Some(target) = self.monitor_name.as_deref()
+            && let Some(found) = self
+                .window
+                .available_monitors()
+                .find(|m| m.name().as_deref() == Some(target))
+        {
+            return Some(found);
+        }
+        self.window
+            .primary_monitor()
+            .or_else(|| self.window.current_monitor())
+            .or_else(|| self.window.available_monitors().next())
+    }
+
     /// 按锚点摆放并设尺寸；尺寸当场生效时返回新的物理尺寸（此时不会再收到 Resized，
     /// 调用方若正在绘制，要立即同步 GL 画布，见 TECH-REVIEW B-21）。
     fn place_anchored(&mut self, size: (f64, f64)) -> Option<winit::dpi::PhysicalSize<u32>> {
-        let monitor = self
-            .window
-            .primary_monitor()
-            .or_else(|| self.window.current_monitor())
-            .or_else(|| self.window.available_monitors().next());
-        let monitor = monitor?;
+        let monitor = self.dock_monitor()?;
         let scale = monitor.scale_factor();
         let mpos = monitor.position();
         let msize = monitor.size();
@@ -876,41 +934,11 @@ impl StatusCapsule {
         let Some((w, h)) = self.placed_size else {
             return;
         };
-        let monitor = self
-            .window
-            .primary_monitor()
-            .or_else(|| self.window.current_monitor())
-            .or_else(|| self.window.available_monitors().next());
-        let (nx, ny) = if let Some(monitor) = monitor {
-            let scale = monitor.scale_factor().max(0.5);
-            let mpos = monitor.position();
-            let msize = monitor.size();
-            let (mx, my, mw, mh) = if PHYSICAL_COORDS {
-                (
-                    f64::from(mpos.x),
-                    f64::from(mpos.y),
-                    f64::from(msize.width),
-                    f64::from(msize.height),
-                )
-            } else {
-                (
-                    f64::from(mpos.x) / scale,
-                    f64::from(mpos.y) / scale,
-                    f64::from(msize.width) / scale,
-                    f64::from(msize.height) / scale,
-                )
-            };
-            let min_x = mx + 6.0;
-            let max_x = (mx + mw - w - 6.0).max(min_x);
-            let min_y = my + 6.0;
-            let max_y = (my + mh - h - 6.0).max(min_y);
-            (
-                (wx + (cx - sx)).clamp(min_x, max_x),
-                (wy + (cy - sy)).clamp(min_y, max_y),
-            )
-        } else {
-            (wx + (cx - sx), wy + (cy - sy))
-        };
+        let raw_x = wx + (cx - sx);
+        let raw_y = wy + (cy - sy);
+        let all = self.all_monitor_bounds();
+        let bounds: Vec<MonitorBounds> = all.iter().map(|(_, b)| *b).collect();
+        let (nx, ny) = clamp_drag_across_monitors(&bounds, raw_x, raw_y, w, h, cx, cy);
         if PHYSICAL_COORDS {
             self.window
                 .set_outer_position(winit::dpi::PhysicalPosition::new(nx, ny));
@@ -921,62 +949,48 @@ impl StatusCapsule {
         self.placed_pos = Some((nx, ny));
     }
 
-    fn finish_drag(&mut self) -> Option<(CapsuleEdge, f32)> {
+    fn finish_drag(&mut self) -> Option<(CapsuleEdge, f32, Option<String>)> {
         self.drag_origin.take()?;
         let (wx, wy) = self.placed_pos?;
         let (w, h) = self.placed_size?;
-        let monitor = self
-            .window
-            .primary_monitor()
-            .or_else(|| self.window.current_monitor())
-            .or_else(|| self.window.available_monitors().next())?;
-        let scale = monitor.scale_factor().max(0.5);
-        let mpos = monitor.position();
-        let msize = monitor.size();
-        let (mx, my, mw, mh) = if PHYSICAL_COORDS {
-            (
-                f64::from(mpos.x),
-                f64::from(mpos.y),
-                f64::from(msize.width),
-                f64::from(msize.height),
-            )
-        } else {
-            (
-                f64::from(mpos.x) / scale,
-                f64::from(mpos.y) / scale,
-                f64::from(msize.width) / scale,
-                f64::from(msize.height) / scale,
-            )
-        };
-        let edge = if (wy + h * 0.5) > (my + mh * 0.5) {
+        let all = self.all_monitor_bounds();
+        let bounds: Vec<MonitorBounds> = all.iter().map(|(_, b)| *b).collect();
+        let (px, py) = platform_cursor().unwrap_or((wx + w * 0.5, wy + h * 0.5));
+        let idx = monitor_for_point(&bounds, px, py)
+            .or_else(|| monitor_for_point(&bounds, wx + w * 0.5, wy + h * 0.5))?;
+        let (monitor, mb) = &all[idx];
+        let edge = if (wy + h * 0.5) > (mb.y + mb.h * 0.5) {
             CapsuleEdge::Bottom
         } else {
             CapsuleEdge::Top
         };
-        let span = (mw - w).max(1.0);
-        let anchor_x = (((wx - mx) / span) as f32).clamp(0.05, 0.95);
+        let span = (mb.w - w).max(1.0);
+        let anchor_x = (((wx - mb.x) / span) as f32).clamp(0.05, 0.95);
+        let monitor_name = monitor.name();
         self.edge = edge;
         self.anchor_x = anchor_x;
+        self.monitor_name = monitor_name.clone();
         let logical = match self.stage {
             Stage::Compact => (self.compact_width, COMPACT_WIN.1),
             Stage::Toast => TOAST_WIN,
             Stage::Expanded => EXPANDED_WIN,
-            Stage::Hidden => return Some((edge, anchor_x)),
+            Stage::Hidden => return Some((edge, anchor_x, monitor_name)),
         };
-        self.place_anchored(logical);
-        Some((edge, anchor_x))
+        if let Some(new_size) = self.place_anchored(logical) {
+            self.gl_surface.resize(
+                &self.gl_context,
+                NonZeroU32::new(new_size.width).unwrap_or(NonZeroU32::MIN),
+                NonZeroU32::new(new_size.height).unwrap_or(NonZeroU32::MIN),
+            );
+        }
+        Some((edge, anchor_x, monitor_name))
     }
 
     fn cursor_touches_edge_peek(&self, same_edge_as_peer: bool) -> bool {
         let Some((cx, cy)) = platform_cursor() else {
             return false;
         };
-        let monitor = self
-            .window
-            .primary_monitor()
-            .or_else(|| self.window.current_monitor())
-            .or_else(|| self.window.available_monitors().next());
-        let Some(monitor) = monitor else {
+        let Some(monitor) = self.dock_monitor() else {
             return false;
         };
         let scale = monitor.scale_factor().max(0.5);
@@ -1233,7 +1247,7 @@ impl StatusCapsule {
         if make_current && self.gl_context.make_current(&self.gl_surface).is_err() {
             return CapsuleAction::None;
         }
-        self.sync_anchor(snap.edge, snap.anchor_x);
+        self.sync_anchor(snap.edge, snap.anchor_x, snap.monitor.as_deref());
         CAPSULE_DARK.store(snap.dark, std::sync::atomic::Ordering::Relaxed);
         if self.applied_dark != Some(snap.dark) {
             self.applied_dark = Some(snap.dark);
@@ -1467,10 +1481,14 @@ impl StatusCapsule {
             self.update_drag();
         }
         if drag_stopped
-            && let Some((edge, anchor_x)) = self.finish_drag()
+            && let Some((edge, anchor_x, monitor)) = self.finish_drag()
             && matches!(action, CapsuleAction::None)
         {
-            action = CapsuleAction::MoveAnchor { edge, anchor_x };
+            action = CapsuleAction::MoveAnchor {
+                edge,
+                anchor_x,
+                monitor,
+            };
         }
 
         if request_focus && !self.focused {
@@ -2085,7 +2103,85 @@ fn capture_capsule_png(gl: &glow::Context, window: &Window, path: PathBuf) {
     }
 }
 
-/// 纯函数：计算胶囊按指定停靠边与水平锚点比例在主显示器上的窗口位置与尺寸。
+/// 显示器在胶囊坐标系下的矩形，用于多屏拖动限位与落点判定。
+#[derive(Debug, Clone, Copy)]
+struct MonitorBounds {
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    #[allow(dead_code)]
+    scale: f64,
+}
+
+/// 找出包含 `(px, py)` 的显示器；若落在异形双屏缺口外，则取距离矩形最近的一块。
+fn monitor_for_point(monitors: &[MonitorBounds], px: f64, py: f64) -> Option<usize> {
+    if monitors.is_empty() {
+        return None;
+    }
+    if let Some(idx) = monitors
+        .iter()
+        .position(|m| px >= m.x && px < m.x + m.w && py >= m.y && py < m.y + m.h)
+    {
+        return Some(idx);
+    }
+    monitors
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| {
+            let dist_sq = |m: &MonitorBounds| {
+                let dx = (m.x - px).max(0.0).max(px - (m.x + m.w));
+                let dy = (m.y - py).max(0.0).max(py - (m.y + m.h));
+                dx * dx + dy * dy
+            };
+            dist_sq(a)
+                .partial_cmp(&dist_sq(b))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .map(|(i, _)| i)
+}
+
+/// 多屏拖动时的窗口限位：允许跨过显示器接缝自由滑向副屏，只限制在全部显示器的
+/// 水平外包范围内，纵向按光标当前所在显示器的高度限位，避免被主屏边界挡住或拖丢。
+fn clamp_drag_across_monitors(
+    monitors: &[MonitorBounds],
+    raw_x: f64,
+    raw_y: f64,
+    w: f64,
+    h: f64,
+    cursor_x: f64,
+    cursor_y: f64,
+) -> (f64, f64) {
+    if monitors.is_empty() {
+        return (raw_x, raw_y);
+    }
+    let all_min_x = monitors.iter().map(|m| m.x).fold(f64::INFINITY, f64::min);
+    let all_max_x = monitors
+        .iter()
+        .map(|m| m.x + m.w)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let min_x = all_min_x + 6.0;
+    let max_x = (all_max_x - w - 6.0).max(min_x);
+
+    let (min_y, max_y) = if let Some(idx) = monitor_for_point(monitors, cursor_x, cursor_y) {
+        let cur = monitors[idx];
+        let top = cur.y + 6.0;
+        let bottom = (cur.y + cur.h - h - 6.0).max(top);
+        (top, bottom)
+    } else {
+        let all_min_y = monitors.iter().map(|m| m.y).fold(f64::INFINITY, f64::min);
+        let all_max_y = monitors
+            .iter()
+            .map(|m| m.y + m.h)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let top = all_min_y + 6.0;
+        let bottom = (all_max_y - h - 6.0).max(top);
+        (top, bottom)
+    };
+    (raw_x.clamp(min_x, max_x), raw_y.clamp(min_y, max_y))
+}
+
+/// 纯函数：计算胶囊按指定停靠边与水平锚点比例在目标显示器上的窗口位置与尺寸。
 #[allow(clippy::too_many_arguments)]
 fn place_capsule_anchored(
     monitor_pos: (f64, f64),
@@ -2353,6 +2449,38 @@ mod tests {
         // 一个环 22 + 间距 6，加一次分隔线 13。
         assert_eq!(compact_extra_width(1), 41.0);
         assert_eq!(compact_extra_width(3), 97.0);
+    }
+
+    #[test]
+    fn 多屏拖动可自由跨入左侧负坐标竖屏副屏() {
+        let monitors = [
+            MonitorBounds {
+                x: 0.0,
+                y: 0.0,
+                w: 2880.0,
+                h: 1800.0,
+                scale: 2.0,
+            },
+            MonitorBounds {
+                x: -1600.0,
+                y: -965.0,
+                w: 1600.0,
+                h: 2560.0,
+                scale: 1.0,
+            },
+        ];
+        // 光标进入左侧竖屏副屏（负坐标）
+        assert_eq!(monitor_for_point(&monitors, -800.0, -200.0), Some(1));
+        assert_eq!(monitor_for_point(&monitors, 1200.0, 500.0), Some(0));
+        // 拖动窗口横坐标应允许进入 -1600..0，不再被钳在主屏 x>=6
+        let (nx, ny) =
+            clamp_drag_across_monitors(&monitors, -900.0, -500.0, 300.0, 52.0, -800.0, -500.0);
+        assert!((nx - (-900.0)).abs() < 1e-6);
+        assert!((ny - (-500.0)).abs() < 1e-6);
+        // 超出副屏左边界时才钳在副屏左内侧
+        let (clamped_x, _) =
+            clamp_drag_across_monitors(&monitors, -2000.0, 100.0, 300.0, 52.0, -1590.0, 100.0);
+        assert!((clamped_x - (-1594.0)).abs() < 1e-6);
     }
 
     #[test]
