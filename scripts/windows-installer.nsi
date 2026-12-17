@@ -122,6 +122,14 @@ Section "${APP_NAME}（必需）" SecMain
   WriteRegDWORD HKCU "${UNINST_KEY}" "NoModify" 1
   WriteRegDWORD HKCU "${UNINST_KEY}" "NoRepair" 1
 
+  ; 清理早期便携版遗留在无空格目录 %LOCALAPPDATA%\Programs\FesilentMouse 的旧主程序，
+  ; 避免同一用户电脑出现双份 exe（保留 backups\ 备份目录不删）。
+  ${If} "$INSTDIR" != "$LOCALAPPDATA\Programs\FesilentMouse"
+    IfFileExists "$LOCALAPPDATA\Programs\FesilentMouse\${APP_EXE}" 0 +3
+      Delete "$LOCALAPPDATA\Programs\FesilentMouse\${APP_EXE}"
+      Delete "$LOCALAPPDATA\Programs\FesilentMouse\SHA256SUMS"
+  ${EndIf}
+
   ; 之前用免安装版开过「开机自启」：把自启指向新安装的位置（没开过就不新建）。
   ReadRegStr $0 HKCU "${RUN_KEY}" "${RUN_VALUE}"
   ${If} $0 != ""

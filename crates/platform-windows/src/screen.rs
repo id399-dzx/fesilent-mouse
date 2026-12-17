@@ -77,7 +77,7 @@ mod physical {
     use windows::Win32::UI::WindowsAndMessaging::EDD_GET_DEVICE_INTERFACE_NAME;
     use windows::core::{GUID, PCWSTR, w};
 
-    use crate::edid::edid_size_mm;
+    use crate::edid::{edid_size_mm, orient_edid_mm};
 
     /// GUID_DEVINTERFACE_MONITOR {E6F07B5F-EE97-4A90-B076-33F57BF4EAA7}。
     const MONITOR_INTERFACE: GUID = GUID::from_u128(0xe6f0_7b5f_ee97_4a90_b076_33f5_7bf4_eaa7);
@@ -93,9 +93,14 @@ mod physical {
         found
             .into_iter()
             .map(|(rect, device)| {
+                let pixel_w = f64::from(rect.right - rect.left);
+                let pixel_h = f64::from(rect.bottom - rect.top);
                 let (width_mm, height_mm, source) = match edid_for(&device) {
                     Ok(edid) => match edid_size_mm(&edid) {
-                        Some((w, h, source)) => (w, h, source.to_string()),
+                        Some((w, h, source)) => {
+                            let (ow, oh) = orient_edid_mm(w, h, pixel_w, pixel_h);
+                            (ow, oh, source.to_string())
+                        }
                         None => (0.0, 0.0, "EDID 里没有尺寸".to_string()),
                     },
                     Err(reason) => (0.0, 0.0, reason),
@@ -104,8 +109,8 @@ mod physical {
                     rect: Rect {
                         x: f64::from(rect.left),
                         y: f64::from(rect.top),
-                        w: f64::from(rect.right - rect.left),
-                        h: f64::from(rect.bottom - rect.top),
+                        w: pixel_w,
+                        h: pixel_h,
                     },
                     width_mm,
                     height_mm,

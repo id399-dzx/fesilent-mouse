@@ -331,3 +331,4 @@
 | 2026-12-16 | CI 自动重跑误伤 | retry-macos 重跑了同分支旧构建 49819744651，同分支并发组把新构建 49821446298（Windows 已跑完 14 步）取消；修为只重跑该分支最新构建、等待前后各查一次（合入 main 后生效） | 已修，待合入 | 本次提交 |
 | 2026-12-16 | F-1075 胶囊环形徽章 | 按用户设计图把胶囊外设电量改为环形徽章（低电量橙色 + 数字角标），屏幕页电量改两列卡片；verify.sh 全绿 473 测试 | 完成，待真机 | 分支 ui/capsule-rings |
 | 2026-12-16 | F-1076 电量经连接同步 | Mac 收不到 Windows 的 mDNS 广播导致看不到对端外设；用户确认后新增 ALPN v13 PeripheralBattery（0x1C）；verify.sh 全绿 475 测试 | 完成，待两端真机 | 分支 ui/capsule-rings |
+| 2026-12-17 | 合并 main 上的环形徽章与 Windows 改动 | main 另有一版环形徽章（4dbbb4d）与 Windows 性能提交（0efc2c0），与 F-1075 冲突；按用户选择「合在一起」：保留 F-1075 布局，加入 main 版的来源小标、低电量浅橙卡片、有线蓝环闪电；修 main 在 Mac 上编译失败（缺 HasWindowHandle 导入）与仅 Windows 使用的更新器代码在 Mac 上的未使用警告；verify.sh 全绿 479 测试 | 完成，待真机 | 分支 ui/capsule-rings |

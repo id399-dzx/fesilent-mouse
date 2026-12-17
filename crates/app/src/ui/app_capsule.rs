@@ -58,8 +58,7 @@ impl App {
     /// 预先创建顶部液态玻璃状态胶囊窗口，并按用户设置同步常驻或隐藏形态。
     pub(super) fn ensure_status_capsule(&mut self, event_loop: &ActiveEventLoop) {
         self.ensure_brightness_service();
-        if self.status_capsule.is_none() && !self.status_capsule_failed && self.gl_window.is_some()
-        {
+        if self.status_capsule.is_none() && !self.status_capsule_failed {
             // SAFETY: 在事件循环回调（主线程、循环活跃）中创建胶囊 GL 上下文。
             match unsafe { status_capsule::StatusCapsule::new(event_loop) } {
                 Ok(mut capsule) => {

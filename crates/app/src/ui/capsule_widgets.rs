@@ -337,11 +337,14 @@ pub(super) fn paint_battery_ring(
     alpha: f32,
 ) {
     let grey = c_muted();
+    // 有线连接：一整圈淡蓝环 + 闪电图标（合入 main 版设计，2026-12-17）。
+    let wired_col = c_blue().gamma_multiply(0.75);
     let arc_col = match pct {
         Some(v) if !wired => battery_ring_color(v),
+        _ if wired => wired_col,
         _ => grey,
     };
-    let track_a = if wired { 0.55 } else { 0.22 };
+    let track_a = if wired { 1.0 } else { 0.22 };
     p.circle_stroke(
         c,
         radius,
@@ -365,9 +368,31 @@ pub(super) fn paint_battery_ring(
     let icon_col = match pct {
         Some(v) if !wired && v <= LOW_BATTERY => RING_ORANGE,
         Some(_) if !wired => c_secondary(),
+        _ if wired => wired_col,
         _ => grey,
     };
-    paint_kind_icon_scaled(p, c, kind, icon_col.gamma_multiply(alpha), icon_scale);
+    if wired {
+        paint_wired_bolt_icon(p, c, icon_col.gamma_multiply(alpha), icon_scale);
+    } else {
+        paint_kind_icon_scaled(p, c, kind, icon_col.gamma_multiply(alpha), icon_scale);
+    }
+}
+
+/// 有线设备的闪电图标（基准约 12 像素高）。
+fn paint_wired_bolt_icon(p: &egui::Painter, c: Pos2, col: Color32, s: f32) {
+    let pts: Vec<Pos2> = [
+        (1.2, -6.2),
+        (-3.4, 0.6),
+        (0.2, 0.6),
+        (-1.2, 6.2),
+        (3.4, -0.6),
+        (-0.2, -0.6),
+        (1.2, -6.2),
+    ]
+    .iter()
+    .map(|&(x, y)| c + Vec2::new(x, y) * (s * 0.9))
+    .collect();
+    p.add(egui::Shape::line(pts, Stroke::new(1.4_f32, col)));
 }
 
 /// 收起胶囊上的一个外设：22 像素环形徽章；只有低电量时在右下角挂一个橙色数字角标。
@@ -403,14 +428,42 @@ pub(super) const COMPACT_RING_SIZE: f32 = 22.0;
 pub(super) fn draw_peripheral_card(ui: &mut egui::Ui, size: Vec2, p: &CapsulePeripheral) {
     let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
     let painter = ui.painter();
+    // 低电量整张卡片浅橙底 + 橙色描边（合入 main 版设计）。
+    let low = !p.wired && p.percent.is_some_and(|v| v <= LOW_BATTERY);
+    let (fill, border) = if low {
+        (
+            RING_ORANGE.gamma_multiply(0.08),
+            RING_ORANGE.gamma_multiply(0.45),
+        )
+    } else {
+        (c_glass_chip(false), c_hairline())
+    };
     painter.rect(
         rect,
         12.0,
-        c_glass_chip(false),
-        Stroke::new(1.0_f32, c_hairline()),
+        fill,
+        Stroke::new(1.0_f32, border),
         egui::StrokeKind::Inside,
     );
     let alpha = if p.stale { 0.55 } else { 1.0 };
+    // 右上角来源小标：本机 / 对端（旧读数灰色）。
+    let tag = match (p.from_peer, p.stale) {
+        (false, false) => "本机",
+        (true, false) => "对端",
+        (false, true) => "旧值",
+        (true, true) => "对端·旧",
+    };
+    painter.text(
+        rect.right_top() + Vec2::new(-8.0, 8.0),
+        egui::Align2::RIGHT_TOP,
+        tag,
+        egui::FontId::proportional(9.2),
+        if p.stale {
+            c_muted()
+        } else {
+            c_blue().gamma_multiply(0.85)
+        },
+    );
     let kind = kind_of(&p.name);
     let ring_c = Pos2::new(rect.center().x, rect.top() + 28.0);
     paint_battery_ring(

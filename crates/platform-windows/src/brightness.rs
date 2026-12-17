@@ -11,12 +11,14 @@ use ms_platform::brightness::{
 use ms_platform::{PlatformError, Result};
 use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
-    DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL, DISPLAYCONFIG_PATH_INFO,
-    DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME, DestroyPhysicalMonitor,
-    DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes,
-    GetNumberOfPhysicalMonitorsFromHMONITOR, GetPhysicalMonitorsFromHMONITOR,
-    GetVCPFeatureAndVCPFeatureReply, PHYSICAL_MONITOR, QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
-    SetVCPFeature,
+    DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED,
+    DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_LVDS,
+    DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EMBEDDED, DISPLAYCONFIG_PATH_INFO,
+    DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME,
+    DISPLAYCONFIG_VIDEO_OUTPUT_TECHNOLOGY, DestroyPhysicalMonitor, DisplayConfigGetDeviceInfo,
+    GetDisplayConfigBufferSizes, GetNumberOfPhysicalMonitorsFromHMONITOR,
+    GetPhysicalMonitorsFromHMONITOR, GetVCPFeatureAndVCPFeatureReply, PHYSICAL_MONITOR,
+    QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig, SetVCPFeature,
 };
 use windows::Win32::Foundation::{BOOL, ERROR_SUCCESS, HLOCAL, LPARAM, LocalFree, RECT};
 use windows::Win32::Graphics::Gdi::{
@@ -60,6 +62,20 @@ impl Default for WinBrightness {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// 判断 `QueryDisplayConfig` 输出接口是否属于笔记本/一体机内建面板。
+///
+/// 现代独显直连 / MUX 笔记本的内建 OLED/LCD 面板多经 eDP（`DISPLAYPORT_EMBEDDED`，0xB）
+/// 或 LVDS / UDI_EMBEDDED 连接，而不仅限于旧式 `INTERNAL`（0x80000000）。
+fn is_internal_output_technology(tech: DISPLAYCONFIG_VIDEO_OUTPUT_TECHNOLOGY) -> bool {
+    matches!(
+        tech,
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL
+            | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED
+            | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_LVDS
+            | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EMBEDDED
+    )
 }
 
 fn wide_to_string(w: &[u16]) -> String {
@@ -108,8 +124,7 @@ fn active_outputs() -> std::result::Result<Vec<Output>, String> {
             } else {
                 String::new()
             };
-            let internal =
-                path.targetInfo.outputTechnology == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL;
+            let internal = is_internal_output_technology(path.targetInfo.outputTechnology);
             let name = if internal {
                 "笔记本屏幕".to_string()
             } else if friendly.is_empty() {
@@ -446,5 +461,35 @@ impl Brightness for WinBrightness {
                 ddc_write_vcp(monitor, VCP_INPUT_SOURCE, u32::from(code))
                     .map_err(PlatformError::Api)
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Devices::Display::{
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EXTERNAL, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI,
+    };
+
+    #[test]
+    fn 识别内建面板接口类型含edp与lvds() {
+        assert!(is_internal_output_technology(
+            DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL
+        ));
+        assert!(is_internal_output_technology(
+            DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED
+        ));
+        assert!(is_internal_output_technology(
+            DISPLAYCONFIG_OUTPUT_TECHNOLOGY_LVDS
+        ));
+        assert!(is_internal_output_technology(
+            DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EMBEDDED
+        ));
+        assert!(!is_internal_output_technology(
+            DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI
+        ));
+        assert!(!is_internal_output_technology(
+            DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EXTERNAL
+        ));
     }
 }

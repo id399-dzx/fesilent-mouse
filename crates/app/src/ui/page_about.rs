@@ -150,10 +150,92 @@ impl App {
                         purple_wash(),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let update_status = self.updater.status();
+                        let checking = matches!(
+                            update_status,
+                            crate::updater::UpdateStatus::Checking
+                                | crate::updater::UpdateStatus::Downloading { .. }
+                        );
+                        if compact_button(
+                            ui,
+                            if checking {
+                                "检查中…"
+                            } else {
+                                "检查更新"
+                            },
+                        )
+                        .clicked()
+                            && !checking
+                        {
+                            if self.ui_preview {
+                                self.diag_result = Some("预览模式：未联网检查更新。".into());
+                            } else {
+                                let proxy = self.proxy.clone();
+                                self.updater.check(
+                                    env!("CARGO_PKG_VERSION").to_string(),
+                                    move || {
+                                        let _ = proxy.send_event(UserEvent::PanelRepaint);
+                                    },
+                                );
+                            }
+                        }
                         tag_pill(ui, "Rust · egui 原生界面", muted(), track());
                     });
                 },
             );
+            let update_status = self.updater.status();
+            match update_status {
+                crate::updater::UpdateStatus::Idle | crate::updater::UpdateStatus::Checking => {}
+                crate::updater::UpdateStatus::UpToDate { latest } => {
+                    ui.add_space(8.0);
+                    notice(
+                        ui,
+                        &format!("当前已是最新版本（远端最新：{latest}）。"),
+                        GREEN,
+                    );
+                }
+                crate::updater::UpdateStatus::Available(info) => {
+                    ui.add_space(8.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.label(
+                            RichText::new(format!("发现新版本 {}（{}）", info.tag, info.name))
+                                .size(12.5)
+                                .color(PURPLE),
+                        );
+                        if primary_button(ui, "校验并安装更新").clicked() {
+                            let proxy_repaint = self.proxy.clone();
+                            let proxy_quit = self.proxy.clone();
+                            self.updater.download_and_install(
+                                info.clone(),
+                                move || {
+                                    let _ = proxy_quit.send_event(UserEvent::Menu("quit".into()));
+                                },
+                                move || {
+                                    let _ = proxy_repaint.send_event(UserEvent::PanelRepaint);
+                                },
+                            );
+                        }
+                        link_pill(ui, "查看发布页", &info.html_url);
+                    });
+                }
+                crate::updater::UpdateStatus::Downloading { tag } => {
+                    ui.add_space(8.0);
+                    notice(ui, &format!("正在下载 {tag} 并校验 SHA-256…"), PURPLE);
+                }
+                crate::updater::UpdateStatus::ReadyToRestart { tag, detail } => {
+                    ui.add_space(8.0);
+                    notice(ui, &format!("{tag}：{detail}"), GREEN);
+                }
+                crate::updater::UpdateStatus::Error(err) => {
+                    ui.add_space(8.0);
+                    notice(
+                        ui,
+                        &format!("更新检查失败：{err}"),
+                        Color32::from_rgb(217, 119, 6),
+                    );
+                }
+            }
             ui.add_space(10.0);
             surface_well(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {

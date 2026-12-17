@@ -21,6 +21,7 @@ tracing-appender.workspace = true
 thiserror.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 
 # 托盘 + 设置窗口：tray-icon 托盘 + egui（glow 后端）+ winit 自管事件循环（不用 eframe，
 # 以便托盘事件直接 set_visible，不依赖刷新循环）。winit/glutin 是 eframe 同款，可交叉编译。
