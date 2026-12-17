@@ -1789,9 +1789,13 @@ fn compact_peripherals(items: &[CapsulePeripheral]) -> Vec<(PeripheralKind, u8)>
     shown.into_iter().take(3).map(|(k, p, _)| (k, p)).collect()
 }
 
-/// 每个外设电量标记（图标 + 百分比）占的宽度。
+/// 外设环形徽章占的宽度：每个环 22 + 间距 6，有环时再加一条分隔线（约 13）。
 fn compact_extra_width(count: usize) -> f64 {
-    count as f64 * 46.0
+    if count == 0 {
+        0.0
+    } else {
+        count as f64 * (f64::from(COMPACT_RING_SIZE) + 6.0) + 13.0
+    }
 }
 
 fn compact_width_for(snap: &CapsuleSnapshot, has_transfer: bool) -> f64 {
@@ -1868,6 +1872,14 @@ fn draw_compact_pill(
                     // 外设电量：从左到右按电量由低到高（低电量最先看到）。
                     for (kind, pct) in peripherals.iter().rev() {
                         draw_compact_peripheral(ui, *kind, *pct, alpha);
+                    }
+                    if !peripherals.is_empty() {
+                        // 状态与外设之间的细分隔线（方案 A）。
+                        let (r, _) = ui.allocate_exact_size(Vec2::new(1.0, 16.0), Sense::hover());
+                        ui.painter().line_segment(
+                            [r.center_top(), r.center_bottom()],
+                            Stroke::new(1.0_f32, c_hairline().gamma_multiply(alpha)),
+                        );
                     }
                     if let Some((pct, charging)) = snap.active_device_battery {
                         draw_capsule_battery(ui, pct, charging, alpha);
@@ -2328,6 +2340,19 @@ mod tests {
         // 每个电量标记让胶囊变宽，宽度随数量增加。
         assert!(compact_extra_width(3) > compact_extra_width(1));
         assert_eq!(compact_extra_width(0), 0.0);
+    }
+
+    #[test]
+    fn 环形徽章_低电量橙色高亮_其余绿色() {
+        assert_eq!(battery_ring_color(LOW_BATTERY), battery_ring_color(0));
+        assert_ne!(
+            battery_ring_color(LOW_BATTERY),
+            battery_ring_color(LOW_BATTERY + 1)
+        );
+        assert_eq!(battery_ring_color(LOW_BATTERY + 1), battery_ring_color(100));
+        // 一个环 22 + 间距 6，加一次分隔线 13。
+        assert_eq!(compact_extra_width(1), 41.0);
+        assert_eq!(compact_extra_width(3), 97.0);
     }
 
     #[test]

@@ -308,95 +308,248 @@ pub(super) fn round_rgba_corners(src: &[u8], w: u32, h: u32, radius: f32) -> Vec
     out
 }
 
-/// 收起胶囊上的一个外设电量标记：设备小图标 + 百分比；≤20% 用橙色。
+/// 电量低于等于这个值时，环和数字改用橙色高亮（方案 A：去数字噪音、低电量高亮）。
+pub(super) const LOW_BATTERY: u8 = 20;
+const RING_GREEN: Color32 = Color32::from_rgb(52, 199, 89);
+const RING_ORANGE: Color32 = Color32::from_rgb(245, 148, 48);
+
+/// 电量对应的环颜色：低电量橙色，其余绿色。
+pub(super) fn battery_ring_color(pct: u8) -> Color32 {
+    if pct <= LOW_BATTERY {
+        RING_ORANGE
+    } else {
+        RING_GREEN
+    }
+}
+
+/// 环形电量徽章：浅色底环 + 从 12 点顺时针的电量弧 + 中间设备图标。
+/// `pct` 为 None 时只画底环；有线连接画一整圈灰环。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn paint_battery_ring(
+    p: &egui::Painter,
+    c: Pos2,
+    radius: f32,
+    width: f32,
+    pct: Option<u8>,
+    wired: bool,
+    kind: PeripheralKind,
+    icon_scale: f32,
+    alpha: f32,
+) {
+    let grey = c_muted();
+    let arc_col = match pct {
+        Some(v) if !wired => battery_ring_color(v),
+        _ => grey,
+    };
+    let track_a = if wired { 0.55 } else { 0.22 };
+    p.circle_stroke(
+        c,
+        radius,
+        Stroke::new(width, arc_col.gamma_multiply(track_a * alpha)),
+    );
+    if let Some(v) = pct.filter(|_| !wired) {
+        let frac = f32::from(v.min(100)) / 100.0;
+        let steps = ((48.0 * frac).ceil() as usize).max(2);
+        let pts: Vec<Pos2> = (0..=steps)
+            .map(|i| {
+                let ang = -std::f32::consts::FRAC_PI_2
+                    + frac * std::f32::consts::TAU * i as f32 / steps as f32;
+                c + Vec2::new(radius * ang.cos(), radius * ang.sin())
+            })
+            .collect();
+        p.add(egui::Shape::line(
+            pts,
+            Stroke::new(width, arc_col.gamma_multiply(alpha)),
+        ));
+    }
+    let icon_col = match pct {
+        Some(v) if !wired && v <= LOW_BATTERY => RING_ORANGE,
+        Some(_) if !wired => c_secondary(),
+        _ => grey,
+    };
+    paint_kind_icon_scaled(p, c, kind, icon_col.gamma_multiply(alpha), icon_scale);
+}
+
+/// 收起胶囊上的一个外设：22 像素环形徽章；只有低电量时在右下角挂一个橙色数字角标。
 pub(super) fn draw_compact_peripheral(
     ui: &mut egui::Ui,
     kind: PeripheralKind,
     pct: u8,
     alpha: f32,
 ) {
-    let color = if pct <= 20 {
-        Color32::from_rgb(0xe6, 0x6c, 0x49)
-    } else {
-        c_secondary()
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(COMPACT_RING_SIZE), Sense::hover());
+    let c = rect.center();
+    let p = ui.painter();
+    paint_battery_ring(p, c, 9.0, 2.2, Some(pct), false, kind, 0.95, alpha);
+    if pct <= LOW_BATTERY {
+        let text = pct.to_string();
+        let w = if text.len() >= 2 { 13.0 } else { 9.0 };
+        let badge = Rect::from_center_size(c + Vec2::new(7.5, 7.0), Vec2::new(w, 9.0));
+        p.rect_filled(badge, 3.0, RING_ORANGE.gamma_multiply(alpha));
+        p.text(
+            badge.center(),
+            egui::Align2::CENTER_CENTER,
+            text,
+            egui::FontId::proportional(7.5),
+            Color32::WHITE.gamma_multiply(alpha),
+        );
     }
-    .gamma_multiply(alpha);
-    ui.label(
-        RichText::new(format!("{pct}%"))
-            .monospace()
-            .size(10.5)
-            .color(color),
-    );
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(13.0, 13.0), Sense::hover());
-    paint_kind_icon(ui.painter(), rect.center(), kind, color);
 }
 
-/// 设备类别小图标（约 12 像素）：鼠标、键盘、耳机、手柄、其他（电池）。
-pub(super) fn paint_kind_icon(p: &egui::Painter, c: Pos2, kind: PeripheralKind, col: Color32) {
-    let stroke = Stroke::new(1.2_f32, col);
+/// 收起胶囊上每个环形徽章占的边长。
+pub(super) const COMPACT_RING_SIZE: f32 = 22.0;
+
+/// 「外设电量」面板里的一张设备卡：环 + 百分比（或「有线」）+ 设备名。
+pub(super) fn draw_peripheral_card(ui: &mut egui::Ui, size: Vec2, p: &CapsulePeripheral) {
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
+    let painter = ui.painter();
+    painter.rect(
+        rect,
+        12.0,
+        c_glass_chip(false),
+        Stroke::new(1.0_f32, c_hairline()),
+        egui::StrokeKind::Inside,
+    );
+    let alpha = if p.stale { 0.55 } else { 1.0 };
+    let kind = kind_of(&p.name);
+    let ring_c = Pos2::new(rect.center().x, rect.top() + 28.0);
+    paint_battery_ring(
+        painter, ring_c, 17.0, 3.0, p.percent, p.wired, kind, 1.45, alpha,
+    );
+    let (value, col) = match p.percent {
+        _ if p.wired => ("有线".to_string(), c_primary()),
+        Some(v) => (
+            format!("{}{v}%", if p.estimated { "约" } else { "" }),
+            if v <= LOW_BATTERY {
+                RING_ORANGE
+            } else {
+                c_primary()
+            },
+        ),
+        None => ("—".to_string(), c_muted()),
+    };
+    painter.text(
+        Pos2::new(rect.center().x, rect.top() + 59.0),
+        egui::Align2::CENTER_CENTER,
+        value,
+        medium_font(13.0),
+        col.gamma_multiply(alpha),
+    );
+    painter.text(
+        Pos2::new(rect.center().x, rect.top() + 75.0),
+        egui::Align2::CENTER_CENTER,
+        truncate_chars(&p.name, 14),
+        egui::FontId::proportional(10.5),
+        c_muted().gamma_multiply(alpha),
+    );
+    let source = match (p.from_peer, p.stale) {
+        (false, false) => "本机",
+        (true, false) => "对端",
+        (false, true) => "本机 · 上次读数",
+        (true, true) => "对端 · 上次读数",
+    };
+    resp.on_hover_text(format!("{} · {source}", p.name));
+}
+
+/// 设备类别图标（基准约 12 像素，`s` 为放大倍数；卡片里用 1.45 倍）：鼠标、键盘、耳机、手柄、其他（电池）。
+pub(super) fn paint_kind_icon_scaled(
+    p: &egui::Painter,
+    c: Pos2,
+    kind: PeripheralKind,
+    col: Color32,
+    s: f32,
+) {
+    let stroke = Stroke::new(1.2_f32 * s.max(1.0), col);
     match kind {
         PeripheralKind::Mouse => {
             p.rect_stroke(
-                Rect::from_center_size(c, Vec2::new(7.0, 11.0)),
-                3.5,
+                Rect::from_center_size(c, Vec2::new(7.0 * s, 11.0 * s)),
+                3.5 * s,
                 stroke,
                 egui::StrokeKind::Middle,
             );
-            p.line_segment([c + Vec2::new(0.0, -4.0), c + Vec2::new(0.0, -1.5)], stroke);
+            p.line_segment(
+                [c + Vec2::new(0.0, -4.0 * s), c + Vec2::new(0.0, -1.5 * s)],
+                stroke,
+            );
         }
         PeripheralKind::Keyboard => {
             p.rect_stroke(
-                Rect::from_center_size(c, Vec2::new(12.0, 8.0)),
-                1.5,
+                Rect::from_center_size(c, Vec2::new(12.0 * s, 8.0 * s)),
+                1.5 * s,
                 stroke,
                 egui::StrokeKind::Middle,
             );
             for dx in [-3.0_f32, 0.0, 3.0] {
-                p.circle_filled(c + Vec2::new(dx, -1.2), 0.6, col);
+                p.circle_filled(c + Vec2::new(dx * s, -1.2 * s), 0.6 * s, col);
             }
-            p.line_segment([c + Vec2::new(-3.0, 1.8), c + Vec2::new(3.0, 1.8)], stroke);
+            p.line_segment(
+                [
+                    c + Vec2::new(-3.0 * s, 1.8 * s),
+                    c + Vec2::new(3.0 * s, 1.8 * s),
+                ],
+                stroke,
+            );
         }
         PeripheralKind::Headphones => {
             let points: Vec<Pos2> = (0..=10)
                 .map(|i| {
                     let a = std::f32::consts::PI * (1.0 + i as f32 / 10.0);
-                    c + Vec2::new(5.0 * a.cos(), 5.0 * a.sin() + 1.0)
+                    c + Vec2::new(5.0 * a.cos(), 5.0 * a.sin() + 1.0) * s
                 })
                 .collect();
             p.add(egui::Shape::line(points, stroke));
             p.rect_filled(
-                Rect::from_center_size(c + Vec2::new(-5.0, 3.0), Vec2::new(2.5, 4.0)),
-                1.0,
+                Rect::from_center_size(
+                    c + Vec2::new(-5.0 * s, 3.0 * s),
+                    Vec2::new(2.5 * s, 4.0 * s),
+                ),
+                1.0 * s,
                 col,
             );
             p.rect_filled(
-                Rect::from_center_size(c + Vec2::new(5.0, 3.0), Vec2::new(2.5, 4.0)),
-                1.0,
+                Rect::from_center_size(
+                    c + Vec2::new(5.0 * s, 3.0 * s),
+                    Vec2::new(2.5 * s, 4.0 * s),
+                ),
+                1.0 * s,
                 col,
             );
         }
         PeripheralKind::Gamepad => {
             p.rect_stroke(
-                Rect::from_center_size(c, Vec2::new(12.0, 7.0)),
-                3.5,
+                Rect::from_center_size(c, Vec2::new(12.0 * s, 7.0 * s)),
+                3.5 * s,
                 stroke,
                 egui::StrokeKind::Middle,
             );
-            p.line_segment([c + Vec2::new(-4.5, 0.0), c + Vec2::new(-1.5, 0.0)], stroke);
             p.line_segment(
-                [c + Vec2::new(-3.0, -1.5), c + Vec2::new(-3.0, 1.5)],
+                [c + Vec2::new(-4.5 * s, 0.0), c + Vec2::new(-1.5 * s, 0.0)],
                 stroke,
             );
-            p.circle_filled(c + Vec2::new(3.0, 0.0), 0.8, col);
+            p.line_segment(
+                [
+                    c + Vec2::new(-3.0 * s, -1.5 * s),
+                    c + Vec2::new(-3.0 * s, 1.5 * s),
+                ],
+                stroke,
+            );
+            p.circle_filled(c + Vec2::new(3.0 * s, 0.0), 0.8 * s, col);
         }
         PeripheralKind::Other => {
             p.rect_stroke(
-                Rect::from_center_size(c - Vec2::new(0.8, 0.0), Vec2::new(10.0, 6.0)),
-                1.2,
+                Rect::from_center_size(c - Vec2::new(0.8 * s, 0.0), Vec2::new(10.0, 6.0 * s)),
+                1.2 * s,
                 stroke,
                 egui::StrokeKind::Middle,
             );
-            p.line_segment([c + Vec2::new(5.2, -1.2), c + Vec2::new(5.2, 1.2)], stroke);
+            p.line_segment(
+                [
+                    c + Vec2::new(5.2 * s, -1.2 * s),
+                    c + Vec2::new(5.2 * s, 1.2 * s),
+                ],
+                stroke,
+            );
         }
     }
 }
