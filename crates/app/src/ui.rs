@@ -526,6 +526,8 @@ struct App {
     crossing_overlay: Option<crossing_overlay::CrossingOverlay>,
     crossing_overlay_failed: bool,
     /// Windows：穿越提示浮层进入空闲态的时刻，超时后释放 GL 上下文。
+    // 只在 Windows 的空闲释放 GL 流程里读取。
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     crossing_idle_since: Option<std::time::Instant>,
     /// 当前绑定的是浮层的 GL 上下文：只在两个窗口之间切换时才 make_current
     /// （Windows WGL 上重复 make_current 也会触发驱动同步）。
@@ -902,7 +904,7 @@ impl App {
         tracing::info!(target: "mouseshare::ui", "设置窗口显示");
         #[cfg(target_os = "macos")]
         {
-            use winit::raw_window_handle::RawWindowHandle;
+            use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
             if let Ok(h) = w.window().window_handle()
                 && let RawWindowHandle::AppKit(ah) = h.as_raw()
             {

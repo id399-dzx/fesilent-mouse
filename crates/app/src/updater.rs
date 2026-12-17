@@ -5,7 +5,9 @@
 //!   `FesilentMouse-Setup-*.exe` 安装包；若 Release 附带 `SHA256SUMS` 则强制逐字节校验哈希。
 
 use std::io::Read as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(target_os = "windows")]
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 
@@ -242,6 +244,8 @@ pub fn parse_github_releases(json: &str) -> Result<ReleaseInfo, String> {
     })
 }
 
+// 下载与校验只在 Windows 安装流程里用到；其它平台保留给单元测试。
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 /// 从 `SHA256SUMS` 文本中按文件名查出对应的 64 位小写十六进制哈希。
 pub fn parse_sha256_for(sums_text: &str, filename: &str) -> Option<String> {
     let target = filename.trim();
@@ -263,6 +267,8 @@ pub fn parse_sha256_for(sums_text: &str, filename: &str) -> Option<String> {
     None
 }
 
+// 下载与校验只在 Windows 安装流程里用到；其它平台保留给单元测试。
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 /// 流式计算文件 SHA-256 并与期望哈希比对。
 pub fn verify_sha256(path: &Path, expected_hex: &str) -> Result<String, String> {
     let mut file = std::fs::File::open(path).map_err(|e| format!("无法打开下载文件：{e}"))?;
@@ -332,6 +338,8 @@ fn fetch_text(url: &str) -> Result<String, String> {
     String::from_utf8(out.stdout).map_err(|e| format!("响应编码错误：{e}"))
 }
 
+// 下载与校验只在 Windows 安装流程里用到；其它平台保留给单元测试。
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn download_file(url: &str, dest: &Path) -> Result<(), String> {
     let ua = format!("FesilentMouse/{}", env!("CARGO_PKG_VERSION"));
     if let Some(parent) = dest.parent() {

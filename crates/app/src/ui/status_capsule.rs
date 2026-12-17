@@ -1775,15 +1775,8 @@ fn pop(t: f32, expanding: bool) -> (f32, f32) {
     }
 }
 
-/// 收起胶囊上直接显示的外设电量（方案 A 极简环形微章）：只取有读数的，低电量在前，最多 3 个。
+/// 收起胶囊上直接显示的外设电量（用户要求，2026-12-16）：只取有读数的，低电量在前，最多 3 个。
 fn compact_peripherals(items: &[CapsulePeripheral]) -> Vec<(PeripheralKind, u8)> {
-    compact_peripherals_named(items)
-        .into_iter()
-        .map(|(k, p, _)| (k, p))
-        .collect()
-}
-
-fn compact_peripherals_named(items: &[CapsulePeripheral]) -> Vec<(PeripheralKind, u8, String)> {
     let mut shown: Vec<(PeripheralKind, u8, &str)> = items
         .iter()
         .filter(|p| !p.wired)
@@ -1793,29 +1786,16 @@ fn compact_peripherals_named(items: &[CapsulePeripheral]) -> Vec<(PeripheralKind
         })
         .collect();
     shown.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.cmp(b.2)));
-    shown
-        .into_iter()
-        .take(3)
-        .map(|(k, p, n)| (k, p, n.to_string()))
-        .collect()
+    shown.into_iter().take(3).map(|(k, p, _)| (k, p)).collect()
 }
 
-/// 方案 A：每个健康环形微章仅占 24pt，比原先图标+百分比（46pt）紧凑约一半；
-/// 有外设时额外留 10pt 竖向细分隔线，低电量项（≤20%）附带精简数字角标多占 22pt。
+/// 外设环形徽章占的宽度：每个环 22 + 间距 6，有环时再加一条分隔线（约 13）。
 fn compact_extra_width(count: usize) -> f64 {
     if count == 0 {
         0.0
     } else {
-        10.0 + count as f64 * 24.0
+        count as f64 * (f64::from(COMPACT_RING_SIZE) + 6.0) + 13.0
     }
-}
-
-fn compact_peripherals_width(items: &[(PeripheralKind, u8)]) -> f64 {
-    if items.is_empty() {
-        return 0.0;
-    }
-    let low_extra = items.iter().filter(|(_, pct)| *pct <= 20).count() as f64 * 24.0;
-    compact_extra_width(items.len()) + low_extra
 }
 
 fn compact_width_for(snap: &CapsuleSnapshot, has_transfer: bool) -> f64 {
@@ -1832,8 +1812,7 @@ fn compact_width_for(snap: &CapsuleSnapshot, has_transfer: bool) -> f64 {
     } else {
         186.0
     };
-    let shown = compact_peripherals(&snap.peripherals);
-    let base = base + compact_peripherals_width(&shown);
+    let base = base + compact_extra_width(compact_peripherals(&snap.peripherals).len());
     if NATIVE_BLUR { base } else { base + 20.0 }
 }
 
@@ -1886,25 +1865,19 @@ fn draw_compact_pill(
                 )
                 .truncate(),
             );
-            let peripherals = compact_peripherals_named(&snap.peripherals);
+            let peripherals = compact_peripherals(&snap.peripherals);
             if rtt.is_some() || snap.active_device_battery.is_some() || !peripherals.is_empty() {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 5.0;
-                    // 方案 A 外设环形微章：从左到右按电量由低到高（低电量最先看到并亮起数字角标）。
-                    for (kind, pct, name) in peripherals.iter().rev() {
-                        draw_compact_peripheral(ui, *kind, *pct, name, alpha);
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    // 外设电量：从左到右按电量由低到高（低电量最先看到）。
+                    for (kind, pct) in peripherals.iter().rev() {
+                        draw_compact_peripheral(ui, *kind, *pct, alpha);
                     }
-                    if !peripherals.is_empty()
-                        && (rtt.is_some() || snap.active_device_battery.is_some())
-                    {
-                        let (div_rect, _) =
-                            ui.allocate_exact_size(Vec2::new(5.0, 14.0), Sense::hover());
-                        let x = div_rect.center().x;
+                    if !peripherals.is_empty() {
+                        // 状态与外设之间的细分隔线（方案 A）。
+                        let (r, _) = ui.allocate_exact_size(Vec2::new(1.0, 16.0), Sense::hover());
                         ui.painter().line_segment(
-                            [
-                                Pos2::new(x, div_rect.top() + 1.0),
-                                Pos2::new(x, div_rect.bottom() - 1.0),
-                            ],
+                            [r.center_top(), r.center_bottom()],
                             Stroke::new(1.0_f32, c_hairline().gamma_multiply(alpha)),
                         );
                     }
@@ -2367,6 +2340,19 @@ mod tests {
         // 每个电量标记让胶囊变宽，宽度随数量增加。
         assert!(compact_extra_width(3) > compact_extra_width(1));
         assert_eq!(compact_extra_width(0), 0.0);
+    }
+
+    #[test]
+    fn 环形徽章_低电量橙色高亮_其余绿色() {
+        assert_eq!(battery_ring_color(LOW_BATTERY), battery_ring_color(0));
+        assert_ne!(
+            battery_ring_color(LOW_BATTERY),
+            battery_ring_color(LOW_BATTERY + 1)
+        );
+        assert_eq!(battery_ring_color(LOW_BATTERY + 1), battery_ring_color(100));
+        // 一个环 22 + 间距 6，加一次分隔线 13。
+        assert_eq!(compact_extra_width(1), 41.0);
+        assert_eq!(compact_extra_width(3), 97.0);
     }
 
     #[test]

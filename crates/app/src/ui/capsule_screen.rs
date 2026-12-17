@@ -393,17 +393,17 @@ pub(super) fn draw_screen_deck(
                 .id_salt("capsule_periph_scroll")
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    let gap = 8.0_f32;
-                    let avail = ui.available_width().max(180.0);
-                    let tile_w = ((avail - gap) * 0.5).floor();
-                    ui.spacing_mut().item_spacing.y = gap;
-                    for pair in snap.peripherals.chunks(2) {
-                        ui.horizontal_top(|ui| {
+                    // 方案 A：两列环形卡片，鼠标停上去看设备全名与来源。
+                    let gap = 8.0;
+                    let w = ((ui.available_width() - gap) / 2.0).floor().max(80.0);
+                    for row in snap.peripherals.chunks(2) {
+                        ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = gap;
-                            for p in pair {
-                                draw_peripheral_ring_tile(ui, p, tile_w);
+                            for p in row {
+                                draw_peripheral_card(ui, Vec2::new(w, 88.0), p);
                             }
                         });
+                        ui.add_space(gap - ui.spacing().item_spacing.y);
                     }
                 });
         }
