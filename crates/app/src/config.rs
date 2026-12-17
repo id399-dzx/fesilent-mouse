@@ -114,13 +114,30 @@ pub enum CapsuleEdge {
     #[default]
     Top,
     Bottom,
+    Left,
+    Right,
 }
 
 impl CapsuleEdge {
+    pub fn is_vertical(self) -> bool {
+        matches!(self, Self::Left | Self::Right)
+    }
+
+    pub fn opposite(self) -> Self {
+        match self {
+            Self::Top => Self::Bottom,
+            Self::Bottom => Self::Top,
+            Self::Left => Self::Right,
+            Self::Right => Self::Left,
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Top => "屏幕顶部",
             Self::Bottom => "屏幕底部",
+            Self::Left => "屏幕左侧",
+            Self::Right => "屏幕右侧",
         }
     }
 }

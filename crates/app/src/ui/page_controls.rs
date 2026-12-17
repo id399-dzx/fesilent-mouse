@@ -443,7 +443,10 @@ impl App {
         let peer_side = Side::from_config(&cfg.side);
         let same_edge = matches!(
             (cfg.capsule_edge, peer_side),
-            (config::CapsuleEdge::Top, Side::Top) | (config::CapsuleEdge::Bottom, Side::Bottom)
+            (config::CapsuleEdge::Top, Side::Top)
+                | (config::CapsuleEdge::Bottom, Side::Bottom)
+                | (config::CapsuleEdge::Left, Side::Left)
+                | (config::CapsuleEdge::Right, Side::Right)
         );
         card(ui, "", "", |ui| {
             ui.allocate_ui_with_layout(
@@ -482,9 +485,11 @@ impl App {
             );
             ui.add_space(2.0);
             ui.label(
-                RichText::new("直接拖动胶囊即可换到屏幕顶部或底部；左键点托盘图标打开快控。")
-                    .size(12.0)
-                    .color(muted()),
+                RichText::new(
+                    "直接拖动胶囊可吸附到屏幕四边（吸附左右侧时自动竖排）；左键点托盘图标打开快控。",
+                )
+                .size(12.0)
+                .color(muted()),
             );
             ui.add_space(10.0);
             ui.horizontal(|ui| {
@@ -551,10 +556,7 @@ impl App {
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if compact_button(ui, "换到对侧").clicked() {
-                                cfg.capsule_edge = match cfg.capsule_edge {
-                                    config::CapsuleEdge::Top => config::CapsuleEdge::Bottom,
-                                    config::CapsuleEdge::Bottom => config::CapsuleEdge::Top,
-                                };
+                                cfg.capsule_edge = cfg.capsule_edge.opposite();
                                 *dirty = true;
                             }
                         });

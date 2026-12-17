@@ -395,16 +395,14 @@ fn paint_wired_bolt_icon(p: &egui::Painter, c: Pos2, col: Color32, s: f32) {
     p.add(egui::Shape::line(pts, Stroke::new(1.4_f32, col)));
 }
 
-/// 收起胶囊上的一个外设：22 像素环形徽章；只有低电量时在右下角挂一个橙色数字角标。
-pub(super) fn draw_compact_peripheral(
-    ui: &mut egui::Ui,
+/// 在指定中心点绘制一个收起胶囊外设环形徽章（横排与竖排胶囊共用）。
+pub(super) fn paint_compact_peripheral_at(
+    p: &egui::Painter,
+    c: Pos2,
     kind: PeripheralKind,
     pct: u8,
     alpha: f32,
 ) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::splat(COMPACT_RING_SIZE), Sense::hover());
-    let c = rect.center();
-    let p = ui.painter();
     paint_battery_ring(p, c, 9.0, 2.2, Some(pct), false, kind, 0.95, alpha);
     if pct <= LOW_BATTERY {
         let text = pct.to_string();
@@ -419,6 +417,17 @@ pub(super) fn draw_compact_peripheral(
             Color32::WHITE.gamma_multiply(alpha),
         );
     }
+}
+
+/// 收起胶囊上的一个外设：22 像素环形徽章；只有低电量时在右下角挂一个橙色数字角标。
+pub(super) fn draw_compact_peripheral(
+    ui: &mut egui::Ui,
+    kind: PeripheralKind,
+    pct: u8,
+    alpha: f32,
+) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(COMPACT_RING_SIZE), Sense::hover());
+    paint_compact_peripheral_at(ui.painter(), rect.center(), kind, pct, alpha);
 }
 
 /// 收起胶囊上每个环形徽章占的边长。

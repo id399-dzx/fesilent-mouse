@@ -1966,7 +1966,10 @@ impl ApplicationHandler<UserEvent> for App {
                 let same = self.handle.is_running()
                     && matches!(
                         (c.capsule_edge, c.side.as_str()),
-                        (config::CapsuleEdge::Top, "top") | (config::CapsuleEdge::Bottom, "bottom")
+                        (config::CapsuleEdge::Top, "top")
+                            | (config::CapsuleEdge::Bottom, "bottom")
+                            | (config::CapsuleEdge::Left, "left")
+                            | (config::CapsuleEdge::Right, "right")
                     );
                 (c.capsule_mode, c.capsule_hover_expand, same)
             })

@@ -54,13 +54,14 @@ use super::install_cjk_font;
 /// Windows 上 `set_outer_position` / `request_inner_size` 使用物理像素；macOS 使用逻辑点。
 const PHYSICAL_COORDS: bool = cfg!(target_os = "windows");
 
-/// 窗口顶部/底部安全边距（逻辑点）：macOS 避开菜单栏/程序坞，Windows 避开任务栏。
+/// 窗口顶部/底部/侧边安全边距（逻辑点）：macOS 避开菜单栏/程序坞，Windows 避开任务栏。
 const TOP_MARGIN: f64 = if cfg!(target_os = "macos") { 28.0 } else { 8.0 };
 const BOTTOM_MARGIN: f64 = if cfg!(target_os = "macos") {
     14.0
 } else {
     52.0
 };
+const SIDE_MARGIN: f64 = 8.0;
 /// 触碰边界唤出轮询间隔（轻量，仅检查光标位置，零 GL 开销）。
 const EDGE_PEEK_POLL: Duration = Duration::from_millis(120);
 /// 触碰边界刚浮现后的宽限停留时间，给用户移入胶囊的余裕。
@@ -80,6 +81,9 @@ const COMPACT_WIN: (f64, f64) = if NATIVE_BLUR {
 } else {
     (272.0, 52.0)
 };
+/// 停靠左右侧边时的竖排胶囊宽度与最小高度（逻辑点）。
+const COMPACT_VERT_WIN_W: f64 = if NATIVE_BLUR { 38.0 } else { 58.0 };
+const COMPACT_VERT_MIN_WIN_H: f64 = if NATIVE_BLUR { 52.0 } else { 72.0 };
 const TOAST_WIN: (f64, f64) = if NATIVE_BLUR {
     (364.0, 44.0)
 } else {
@@ -476,7 +480,7 @@ pub(super) struct StatusCapsule {
     drag_origin: Option<(f64, f64, f64, f64)>,
     edge_peek_grace: Option<Instant>,
     edge_dwell_since: Option<Instant>,
-    compact_width: f64,
+    compact_size: (f64, f64),
     deck_tab: DeckTab,
     expanded_display_id: Option<String>,
     pending_input_confirm: Option<(String, u16, Instant)>,
@@ -550,7 +554,7 @@ impl StatusCapsule {
             drag_origin: None,
             edge_peek_grace: None,
             edge_dwell_since: None,
-            compact_width: COMPACT_WIN.0,
+            compact_size: COMPACT_WIN,
             deck_tab: DeckTab::Clipboard,
             expanded_display_id: None,
             pending_input_confirm: None,
@@ -629,6 +633,10 @@ impl StatusCapsule {
         }
     }
 
+    fn compact_corner_radius(&self) -> f64 {
+        if self.edge.is_vertical() { 19.0 } else { 16.0 }
+    }
+
     pub(super) fn sync_anchor(
         &mut self,
         edge: CapsuleEdge,
@@ -636,16 +644,24 @@ impl StatusCapsule {
         monitor_name: Option<&str>,
     ) {
         let clamped = anchor_x.clamp(0.05, 0.95);
+        let orientation_changed = self.edge.is_vertical() != edge.is_vertical();
         let changed = self.edge != edge
             || (self.anchor_x - clamped).abs() > 0.002
             || self.monitor_name.as_deref() != monitor_name;
         self.edge = edge;
         self.anchor_x = clamped;
         self.monitor_name = monitor_name.map(str::to_owned);
+        if orientation_changed {
+            self.compact_size = if edge.is_vertical() {
+                (COMPACT_VERT_WIN_W, COMPACT_VERT_MIN_WIN_H)
+            } else {
+                COMPACT_WIN
+            };
+        }
         if changed && self.visible && self.drag_origin.is_none() {
             let size = match self.stage {
                 Stage::Hidden => return,
-                Stage::Compact => (self.compact_width, COMPACT_WIN.1),
+                Stage::Compact => self.compact_size,
                 Stage::Toast => TOAST_WIN,
                 Stage::Expanded => EXPANDED_WIN,
             };
@@ -655,6 +671,9 @@ impl StatusCapsule {
                     NonZeroU32::new(px.width).unwrap_or(NonZeroU32::MIN),
                     NonZeroU32::new(px.height).unwrap_or(NonZeroU32::MIN),
                 );
+            }
+            if self.stage == Stage::Compact {
+                set_capsule_corner_radius_native(&self.window, self.compact_corner_radius());
             }
             self.request_frame();
         }
@@ -796,7 +815,7 @@ impl StatusCapsule {
         self.stage = stage;
         let (target_size, corner_radius) = match stage {
             Stage::Hidden => return,
-            Stage::Compact => ((self.compact_width, COMPACT_WIN.1), 16.0),
+            Stage::Compact => (self.compact_size, self.compact_corner_radius()),
             Stage::Toast => (TOAST_WIN, 22.0),
             Stage::Expanded => (EXPANDED_WIN, 22.0),
         };
@@ -949,7 +968,11 @@ impl StatusCapsule {
         self.placed_pos = Some((nx, ny));
     }
 
-    fn finish_drag(&mut self) -> Option<(CapsuleEdge, f32, Option<String>)> {
+    fn finish_drag(
+        &mut self,
+        snap: &CapsuleSnapshot,
+        has_transfer: bool,
+    ) -> Option<(CapsuleEdge, f32, Option<String>)> {
         self.drag_origin.take()?;
         let (wx, wy) = self.placed_pos?;
         let (w, h) = self.placed_size?;
@@ -959,19 +982,28 @@ impl StatusCapsule {
         let idx = monitor_for_point(&bounds, px, py)
             .or_else(|| monitor_for_point(&bounds, wx + w * 0.5, wy + h * 0.5))?;
         let (monitor, mb) = &all[idx];
-        let edge = if (wy + h * 0.5) > (mb.y + mb.h * 0.5) {
-            CapsuleEdge::Bottom
+        let was_vertical = self.edge.is_vertical();
+        let edge = snap_edge_for_drop(*mb, px, py);
+        let anchor_x = if edge.is_vertical() {
+            if was_vertical {
+                let span = (mb.h - h).max(1.0);
+                (((wy - mb.y) / span) as f32).clamp(0.05, 0.95)
+            } else {
+                (((py - mb.y) / mb.h.max(1.0)) as f32).clamp(0.05, 0.95)
+            }
+        } else if !was_vertical {
+            let span = (mb.w - w).max(1.0);
+            (((wx - mb.x) / span) as f32).clamp(0.05, 0.95)
         } else {
-            CapsuleEdge::Top
+            (((px - mb.x) / mb.w.max(1.0)) as f32).clamp(0.05, 0.95)
         };
-        let span = (mb.w - w).max(1.0);
-        let anchor_x = (((wx - mb.x) / span) as f32).clamp(0.05, 0.95);
         let monitor_name = monitor.name();
         self.edge = edge;
         self.anchor_x = anchor_x;
         self.monitor_name = monitor_name.clone();
+        self.compact_size = compact_size_for(edge, snap, has_transfer);
         let logical = match self.stage {
-            Stage::Compact => (self.compact_width, COMPACT_WIN.1),
+            Stage::Compact => self.compact_size,
             Stage::Toast => TOAST_WIN,
             Stage::Expanded => EXPANDED_WIN,
             Stage::Hidden => return Some((edge, anchor_x, monitor_name)),
@@ -983,6 +1015,10 @@ impl StatusCapsule {
                 NonZeroU32::new(new_size.height).unwrap_or(NonZeroU32::MIN),
             );
         }
+        if self.stage == Stage::Compact {
+            set_capsule_corner_radius_native(&self.window, self.compact_corner_radius());
+        }
+        self.request_frame();
         Some((edge, anchor_x, monitor_name))
     }
 
@@ -1012,21 +1048,31 @@ impl StatusCapsule {
             )
         };
         let edge_tol = if PHYSICAL_COORDS { 5.0 * scale } else { 4.0 };
-        let on_edge = match self.edge {
-            CapsuleEdge::Top => cy >= my - 1.0 && cy <= my + edge_tol,
-            CapsuleEdge::Bottom => cy <= my + mh + 1.0 && cy >= my + mh - edge_tol,
-        };
-        if !on_edge {
-            return false;
-        }
-        let target_cx = mx + mw * f64::from(self.anchor_x.clamp(0.05, 0.95));
         let half_logical = if same_edge_as_peer { 90.0 } else { 200.0 };
         let half_band = if PHYSICAL_COORDS {
             half_logical * scale
         } else {
             half_logical
         };
-        (cx - target_cx).abs() <= half_band
+        let ratio = f64::from(self.anchor_x.clamp(0.05, 0.95));
+        match self.edge {
+            CapsuleEdge::Top => {
+                cy >= my - 1.0 && cy <= my + edge_tol && (cx - (mx + mw * ratio)).abs() <= half_band
+            }
+            CapsuleEdge::Bottom => {
+                cy <= my + mh + 1.0
+                    && cy >= my + mh - edge_tol
+                    && (cx - (mx + mw * ratio)).abs() <= half_band
+            }
+            CapsuleEdge::Left => {
+                cx >= mx - 1.0 && cx <= mx + edge_tol && (cy - (my + mh * ratio)).abs() <= half_band
+            }
+            CapsuleEdge::Right => {
+                cx <= mx + mw + 1.0
+                    && cx >= mx + mw - edge_tol
+                    && (cy - (my + mh * ratio)).abs() <= half_band
+            }
+        }
     }
 
     pub(super) fn resized(&self, size: winit::dpi::PhysicalSize<u32>, make_current: bool) {
@@ -1305,7 +1351,7 @@ impl StatusCapsule {
         };
         // macOS 用窗口透明度淡入淡出（连原生毛玻璃一起）；Windows 外壳是自己画的，用绘制透明度。
         let draw_alpha = if NATIVE_BLUR { 1.0 } else { pop_alpha };
-        let pivot_top = self.edge == CapsuleEdge::Top;
+        let edge = self.edge;
         let toast_clone = self.toast.clone();
 
         let mut action = CapsuleAction::None;
@@ -1322,11 +1368,20 @@ impl StatusCapsule {
             Vec::new()
         };
         let active_transfer = active_transfer_summary();
-        let desired_compact_w = compact_width_for(snap, active_transfer.is_some());
-        if (self.compact_width - desired_compact_w).abs() > 1.0 {
-            self.compact_width = desired_compact_w;
+        let desired_compact = compact_size_for(self.edge, snap, active_transfer.is_some());
+        if (self.compact_size.0 - desired_compact.0).abs() > 1.0
+            || (self.compact_size.1 - desired_compact.1).abs() > 1.0
+        {
+            self.compact_size = desired_compact;
             if self.stage == Stage::Compact && self.drag_origin.is_none() {
-                self.place_anchored((self.compact_width, COMPACT_WIN.1));
+                if let Some(new_size) = self.place_anchored(self.compact_size) {
+                    self.gl_surface.resize(
+                        &self.gl_context,
+                        NonZeroU32::new(new_size.width).unwrap_or(NonZeroU32::MIN),
+                        NonZeroU32::new(new_size.height).unwrap_or(NonZeroU32::MIN),
+                    );
+                }
+                set_capsule_corner_radius_native(&self.window, self.compact_corner_radius());
             }
         }
         let recent_transfers = if stage == Stage::Expanded {
@@ -1370,10 +1425,11 @@ impl StatusCapsule {
                 .show(ctx, |ui| {
                     // 以胶囊贴着的那条边的中点为支点缩放，像从胶囊里弹出来。
                     if popping {
-                        let pivot = if pivot_top {
-                            screen.center_top()
-                        } else {
-                            screen.center_bottom()
+                        let pivot = match edge {
+                            CapsuleEdge::Top => screen.center_top(),
+                            CapsuleEdge::Bottom => screen.center_bottom(),
+                            CapsuleEdge::Left => screen.left_center(),
+                            CapsuleEdge::Right => screen.right_center(),
                         };
                         let transform = egui::emath::TSTransform::from_translation(pivot.to_vec2())
                             * egui::emath::TSTransform::from_scaling(pop_scale)
@@ -1386,13 +1442,23 @@ impl StatusCapsule {
                     ui.multiply_opacity(draw_alpha);
                     match stage {
                         Stage::Compact => {
-                            let ev = draw_compact_pill(
-                                ui,
-                                screen,
-                                snap,
-                                active_transfer.as_ref(),
-                                appear,
-                            );
+                            let ev = if edge.is_vertical() {
+                                draw_compact_pill_vertical(
+                                    ui,
+                                    screen,
+                                    snap,
+                                    active_transfer.as_ref(),
+                                    appear,
+                                )
+                            } else {
+                                draw_compact_pill(
+                                    ui,
+                                    screen,
+                                    snap,
+                                    active_transfer.as_ref(),
+                                    appear,
+                                )
+                            };
                             if ev.clicked {
                                 request_expand = true;
                             }
@@ -1403,6 +1469,15 @@ impl StatusCapsule {
                         Stage::Toast => {
                             let clicked = if let Some(toast) = &toast_clone {
                                 draw_toast_pill(ui, screen, toast, now, appear)
+                            } else if edge.is_vertical() {
+                                draw_compact_pill_vertical(
+                                    ui,
+                                    screen,
+                                    snap,
+                                    active_transfer.as_ref(),
+                                    appear,
+                                )
+                                .clicked
                             } else {
                                 draw_compact_pill(
                                     ui,
@@ -1481,7 +1556,8 @@ impl StatusCapsule {
             self.update_drag();
         }
         if drag_stopped
-            && let Some((edge, anchor_x, monitor)) = self.finish_drag()
+            && let Some((edge, anchor_x, monitor)) =
+                self.finish_drag(snap, active_transfer.is_some())
             && matches!(action, CapsuleAction::None)
         {
             action = CapsuleAction::MoveAnchor {
@@ -1639,8 +1715,11 @@ fn paint_frosted_shell(
     painter.rect_filled(rect, CornerRadius::same(r), base_col);
 
     // 2. 顶部弧面玻璃折射高光渐层 + 底部微暖焦散（赋予真实光学透镜厚度感）
+    let vertical_pill = compact && rect.height() > rect.width();
     let inset_x = (radius * 0.45).min(12.0);
-    let top_h = if compact {
+    let top_h = if vertical_pill {
+        34.0_f32.min(rect.height() * 0.34)
+    } else if compact {
         rect.height() * 0.48
     } else {
         56.0_f32.min(rect.height() * 0.22)
@@ -1668,7 +1747,9 @@ fn paint_frosted_shell(
         rgba(230, 240, 255, 0),
     );
 
-    let bot_h = if compact {
+    let bot_h = if vertical_pill {
+        26.0_f32.min(rect.height() * 0.26)
+    } else if compact {
         rect.height() * 0.34
     } else {
         34.0_f32.min(rect.height() * 0.14)
@@ -1696,9 +1777,48 @@ fn paint_frosted_shell(
         },
     );
 
-    // 3. 顶部纯白高光镜面线 + 极细冷青色散线
+    // 3. 镜面高光线与冷青色散线（横排画在上下沿，竖排画在左右沿）
     let glint_inset = (radius * 0.65).max(12.0);
-    if rect.width() > glint_inset * 2.0 + 8.0 {
+    if vertical_pill {
+        if rect.height() > (glint_inset + 6.0) * 2.0 {
+            painter.line_segment(
+                [
+                    Pos2::new(rect.left() + 1.1, rect.top() + glint_inset),
+                    Pos2::new(rect.left() + 1.1, rect.bottom() - glint_inset),
+                ],
+                Stroke::new(
+                    1.2_f32,
+                    rgba(
+                        255,
+                        255,
+                        255,
+                        ((if dark { 100.0 } else { 240.0 }) * alpha) as u8,
+                    ),
+                ),
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(rect.left() + 2.3, rect.top() + glint_inset + 5.0),
+                    Pos2::new(rect.left() + 2.3, rect.bottom() - glint_inset - 5.0),
+                ],
+                Stroke::new(0.8_f32, rgba(168, 204, 255, (105.0 * alpha) as u8)),
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(rect.right() - 1.4, rect.top() + glint_inset + 6.0),
+                    Pos2::new(rect.right() - 1.4, rect.bottom() - glint_inset - 6.0),
+                ],
+                Stroke::new(
+                    0.9_f32,
+                    if dark {
+                        rgba(148, 176, 255, (68.0 * alpha) as u8)
+                    } else {
+                        rgba(255, 226, 208, (110.0 * alpha) as u8)
+                    },
+                ),
+            );
+        }
+    } else if rect.width() > (glint_inset + 8.0) * 2.0 {
         painter.line_segment(
             [
                 Pos2::new(rect.left() + glint_inset, rect.top() + 1.1),
@@ -1834,6 +1954,207 @@ fn compact_width_for(snap: &CapsuleSnapshot, has_transfer: bool) -> f64 {
     if NATIVE_BLUR { base } else { base + 20.0 }
 }
 
+/// 竖排胶囊内容总高度（不含 Windows 20pt 外投影边距）。
+fn compact_vertical_content_height(snap: &CapsuleSnapshot, has_transfer: bool) -> f64 {
+    let (_, _, rtt) = status_accent(snap);
+    let show_rtt = !snap.locked && snap.phase == ConnectionPhase::Connected && rtt.is_some();
+    let mut h = 16.0; // 顶部状态环
+    if snap.locked {
+        h += 6.0 + 13.0;
+    } else if show_rtt {
+        h += 5.0 + 13.0;
+    }
+    if snap.active_device_battery.is_some() {
+        h += 7.0 + 22.0;
+    }
+    let p_count = compact_peripherals(&snap.peripherals).len();
+    if p_count > 0 {
+        h += 11.0 + p_count as f64 * (f64::from(COMPACT_RING_SIZE) + 6.0) - 6.0;
+    }
+    if has_transfer {
+        h += 11.0 + 16.0;
+    }
+    h
+}
+
+fn compact_height_for(snap: &CapsuleSnapshot, has_transfer: bool) -> f64 {
+    let pill_h = (22.0 + compact_vertical_content_height(snap, has_transfer)).max(52.0);
+    if NATIVE_BLUR { pill_h } else { pill_h + 20.0 }
+}
+
+fn compact_size_for(edge: CapsuleEdge, snap: &CapsuleSnapshot, has_transfer: bool) -> (f64, f64) {
+    if edge.is_vertical() {
+        (COMPACT_VERT_WIN_W, compact_height_for(snap, has_transfer))
+    } else {
+        (compact_width_for(snap, has_transfer), COMPACT_WIN.1)
+    }
+}
+
+/// 停靠屏幕左右侧时的竖排收起胶囊：状态环 + 锁/延迟 + 当前设备电量 + 外设环形徽章 + 传输环纵向排列。
+fn draw_compact_pill_vertical(
+    ui: &mut egui::Ui,
+    screen: Rect,
+    snap: &CapsuleSnapshot,
+    transfer: Option<&ActiveTransferBrief>,
+    alpha: f32,
+) -> CompactEvent {
+    let pill = if NATIVE_BLUR {
+        screen
+    } else {
+        screen.shrink(10.0)
+    };
+    paint_frosted_shell(ui.painter(), pill, 19.0, alpha, true);
+
+    let (accent, label, rtt) = status_accent(snap);
+    let painter = ui.painter();
+    let cx = pill.center().x;
+    let raw_h = 22.0 + compact_vertical_content_height(snap, transfer.is_some()) as f32;
+    let extra_top = ((pill.height() - raw_h) * 0.5).max(0.0);
+    let mut y = pill.top() + 11.0 + extra_top;
+
+    // 1. 顶部彩色环形状态指示器
+    let ring_progress = if snap.phase == ConnectionPhase::Connected {
+        0.78
+    } else if snap.running {
+        0.42
+    } else {
+        0.22
+    };
+    paint_status_ring(
+        painter,
+        Pos2::new(cx, y + 8.0),
+        6.8,
+        ring_progress,
+        accent.gamma_multiply(alpha),
+    );
+    y += 16.0;
+
+    // 2. 锁定图标或连接延迟
+    if snap.locked {
+        y += 6.0;
+        draw_lock_icon(
+            painter,
+            Pos2::new(cx, y + 6.0),
+            ACCENT_AMBER.gamma_multiply(alpha),
+            true,
+        );
+        y += 13.0;
+    } else if snap.phase == ConnectionPhase::Connected
+        && let Some(rtt_str) = &rtt
+    {
+        y += 5.0;
+        painter.text(
+            Pos2::new(cx, y + 6.5),
+            egui::Align2::CENTER_CENTER,
+            truncate_chars(rtt_str, 5),
+            FontId::monospace(9.5),
+            c_secondary().gamma_multiply(alpha),
+        );
+        y += 13.0;
+    }
+
+    // 3. 当前控制设备的电池图标 + 百分比
+    if let Some((pct, charging)) = snap.active_device_battery {
+        y += 7.0;
+        let pct = pct.min(100);
+        let col = if charging {
+            if c_dark() {
+                Color32::from_rgb(74, 222, 128)
+            } else {
+                ACCENT_GREEN
+            }
+        } else if pct <= 15 {
+            ACCENT_RED
+        } else if pct <= 25 {
+            ACCENT_AMBER
+        } else {
+            c_secondary()
+        };
+        super::views::paint_battery_icon(
+            painter,
+            Rect::from_center_size(Pos2::new(cx, y + 4.6), Vec2::new(17.5, 9.2)),
+            pct,
+            charging,
+            c_secondary(),
+            alpha,
+        );
+        painter.text(
+            Pos2::new(cx, y + 16.5),
+            egui::Align2::CENTER_CENTER,
+            format!("{pct}%"),
+            FontId::monospace(9.2),
+            col.gamma_multiply(alpha),
+        );
+        y += 22.0;
+    }
+
+    // 4. 外设环形微章（低电量在最上方）
+    let peripherals = compact_peripherals(&snap.peripherals);
+    if !peripherals.is_empty() {
+        y += 5.0;
+        painter.line_segment(
+            [Pos2::new(cx - 9.0, y + 0.5), Pos2::new(cx + 9.0, y + 0.5)],
+            Stroke::new(1.0_f32, c_hairline().gamma_multiply(alpha)),
+        );
+        y += 6.0;
+        for (i, (kind, pct)) in peripherals.iter().enumerate() {
+            paint_compact_peripheral_at(
+                painter,
+                Pos2::new(cx, y + COMPACT_RING_SIZE * 0.5),
+                *kind,
+                *pct,
+                alpha,
+            );
+            y += COMPACT_RING_SIZE;
+            if i + 1 < peripherals.len() {
+                y += 6.0;
+            }
+        }
+    }
+
+    // 5. 文件传输进度环
+    if let Some(tr) = transfer {
+        y += 5.0;
+        painter.line_segment(
+            [Pos2::new(cx - 9.0, y + 0.5), Pos2::new(cx + 9.0, y + 0.5)],
+            Stroke::new(1.0_f32, c_hairline().gamma_multiply(alpha)),
+        );
+        y += 6.0;
+        paint_status_ring(
+            painter,
+            Pos2::new(cx, y + 8.0),
+            6.5,
+            tr.progress.max(0.1),
+            ACCENT_PURPLE.gamma_multiply(alpha),
+        );
+    }
+
+    let tip = match &rtt {
+        Some(extra) => format!(
+            "{label} · {extra}\n点击展开（{}）· 按住拖动可吸附四边或跨屏",
+            snap.shortcut_label
+        ),
+        None => format!(
+            "{label}\n点击展开（{}）· 按住拖动可吸附四边或跨屏",
+            snap.shortcut_label
+        ),
+    };
+    let resp = ui
+        .interact(
+            pill,
+            ui.id().with("compact_capsule_hit_v"),
+            Sense::click_and_drag(),
+        )
+        .on_hover_text(tip)
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    CompactEvent {
+        clicked: resp.clicked(),
+        drag_started: resp.drag_started(),
+        dragged: resp.dragged(),
+        drag_stopped: resp.drag_stopped(),
+    }
+}
+
 fn draw_compact_pill(
     ui: &mut egui::Ui,
     screen: Rect,
@@ -1933,7 +2254,7 @@ fn draw_compact_pill(
             Sense::click_and_drag(),
         )
         .on_hover_text(format!(
-            "点击展开（{}）· 按住拖动可自由移动胶囊位置",
+            "点击展开（{}）· 按住拖动可吸附四边或跨屏",
             snap.shortcut_label
         ))
         .on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -2181,7 +2502,29 @@ fn clamp_drag_across_monitors(
     (raw_x.clamp(min_x, max_x), raw_y.clamp(min_y, max_y))
 }
 
-/// 纯函数：计算胶囊按指定停靠边与水平锚点比例在目标显示器上的窗口位置与尺寸。
+/// 纯函数：根据释放点在目标显示器内的位置，吸附到最近的屏幕四边（顶/底/左/右）。
+fn snap_edge_for_drop(mb: MonitorBounds, drop_x: f64, drop_y: f64) -> CapsuleEdge {
+    let d_top = (drop_y - mb.y).max(0.0);
+    let d_bottom = (mb.y + mb.h - drop_y).max(0.0);
+    let d_left = (drop_x - mb.x).max(0.0);
+    let d_right = (mb.x + mb.w - drop_x).max(0.0);
+    let min_v = d_top.min(d_bottom);
+    let min_h = d_left.min(d_right);
+    if min_h < min_v {
+        if d_left <= d_right {
+            CapsuleEdge::Left
+        } else {
+            CapsuleEdge::Right
+        }
+    } else if d_top <= d_bottom {
+        CapsuleEdge::Top
+    } else {
+        CapsuleEdge::Bottom
+    }
+}
+
+/// 纯函数：计算胶囊按指定停靠边与锚点比例在目标显示器上的窗口位置与尺寸。
+/// 顶/底停靠时 `anchor_x` 为水平比例；左/右停靠时为垂直比例。
 #[allow(clippy::too_many_arguments)]
 fn place_capsule_anchored(
     monitor_pos: (f64, f64),
@@ -2199,16 +2542,31 @@ fn place_capsule_anchored(
     if physical_coords {
         let w = (logical_size.0 * scale).round();
         let h = (logical_size.1 * scale).round();
-        let pad = (8.0 * scale).round();
-        let span = (monitor_size.0 - w - pad * 2.0).max(0.0);
-        let x = monitor_pos.0 + pad + (span * ratio).round();
-        let y = match edge {
-            CapsuleEdge::Top => monitor_pos.1 + (top_margin * scale).round(),
-            CapsuleEdge::Bottom => {
-                monitor_pos.1 + monitor_size.1 - h - (bottom_margin * scale).round()
+        let pad = (SIDE_MARGIN * scale).round();
+        let top = (top_margin * scale).round();
+        let bottom = (bottom_margin * scale).round();
+        match edge {
+            CapsuleEdge::Top | CapsuleEdge::Bottom => {
+                let span = (monitor_size.0 - w - pad * 2.0).max(0.0);
+                let x = monitor_pos.0 + pad + (span * ratio).round();
+                let y = if edge == CapsuleEdge::Top {
+                    monitor_pos.1 + top
+                } else {
+                    monitor_pos.1 + monitor_size.1 - h - bottom
+                };
+                (x, y, w, h)
             }
-        };
-        (x, y, w, h)
+            CapsuleEdge::Left | CapsuleEdge::Right => {
+                let x = if edge == CapsuleEdge::Left {
+                    monitor_pos.0 + pad
+                } else {
+                    monitor_pos.0 + monitor_size.0 - w - pad
+                };
+                let span = (monitor_size.1 - h - top - bottom).max(0.0);
+                let y = monitor_pos.1 + top + (span * ratio).round();
+                (x, y, w, h)
+            }
+        }
     } else {
         let mw = monitor_size.0 / scale;
         let mh = monitor_size.1 / scale;
@@ -2216,14 +2574,29 @@ fn place_capsule_anchored(
         let my = monitor_pos.1 / scale;
         let w = logical_size.0;
         let h = logical_size.1;
-        let pad = 8.0;
-        let span = (mw - w - pad * 2.0).max(0.0);
-        let x = mx + pad + (span * ratio).round();
-        let y = match edge {
-            CapsuleEdge::Top => my + top_margin,
-            CapsuleEdge::Bottom => my + mh - h - bottom_margin,
-        };
-        (x, y, w, h)
+        let pad = SIDE_MARGIN;
+        match edge {
+            CapsuleEdge::Top | CapsuleEdge::Bottom => {
+                let span = (mw - w - pad * 2.0).max(0.0);
+                let x = mx + pad + (span * ratio).round();
+                let y = if edge == CapsuleEdge::Top {
+                    my + top_margin
+                } else {
+                    my + mh - h - bottom_margin
+                };
+                (x, y, w, h)
+            }
+            CapsuleEdge::Left | CapsuleEdge::Right => {
+                let x = if edge == CapsuleEdge::Left {
+                    mx + pad
+                } else {
+                    mx + mw - w - pad
+                };
+                let span = (mh - h - top_margin - bottom_margin).max(0.0);
+                let y = my + top_margin + (span * ratio).round();
+                (x, y, w, h)
+            }
+        }
     }
 }
 
@@ -2481,6 +2854,58 @@ mod tests {
         let (clamped_x, _) =
             clamp_drag_across_monitors(&monitors, -2000.0, 100.0, 300.0, 52.0, -1590.0, 100.0);
         assert!((clamped_x - (-1594.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn 拖拽释放吸附四边与左右侧竖排定位正确() {
+        let primary = MonitorBounds {
+            x: 0.0,
+            y: 0.0,
+            w: 2880.0,
+            h: 1800.0,
+            scale: 2.0,
+        };
+        assert_eq!(snap_edge_for_drop(primary, 1440.0, 80.0), CapsuleEdge::Top);
+        assert_eq!(
+            snap_edge_for_drop(primary, 1440.0, 1720.0),
+            CapsuleEdge::Bottom
+        );
+        assert_eq!(snap_edge_for_drop(primary, 100.0, 900.0), CapsuleEdge::Left);
+        assert_eq!(
+            snap_edge_for_drop(primary, 2780.0, 900.0),
+            CapsuleEdge::Right
+        );
+
+        // 左侧停靠（物理像素 2.0x）：贴近左侧 8pt=16px，纵向按 0.5 居中
+        let (lx, ly, lw, lh) = place_capsule_anchored(
+            (0.0, 0.0),
+            (2880.0, 1800.0),
+            2.0,
+            (58.0, 140.0),
+            CapsuleEdge::Left,
+            0.5,
+            8.0,
+            52.0,
+            true,
+        );
+        assert_eq!((lx, lw, lh), (16.0, 116.0, 280.0));
+        // top=16, bottom=104, span=1800-280-16-104=1400, y=16+700=716
+        assert_eq!(ly, 716.0);
+
+        // 右侧停靠（逻辑点 1.0x，负坐标左侧副屏）
+        let (rx, ry, rw, rh) = place_capsule_anchored(
+            (-1600.0, -965.0),
+            (1600.0, 2560.0),
+            1.0,
+            (38.0, 120.0),
+            CapsuleEdge::Right,
+            0.5,
+            8.0,
+            52.0,
+            false,
+        );
+        assert_eq!((rx, rw, rh), (-1600.0 + 1600.0 - 38.0 - 8.0, 38.0, 120.0));
+        assert_eq!(ry, -965.0 + 8.0 + ((2560.0 - 120.0 - 60.0) * 0.5));
     }
 
     #[test]
