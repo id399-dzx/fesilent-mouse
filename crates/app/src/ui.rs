@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tray_icon::menu::MenuEvent;
 use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconEvent};
@@ -2318,15 +2318,24 @@ pub fn run(
         });
     }
     if !app.ui_preview {
-        spawn_transfer_watcher(proxy, Arc::clone(&app.handle.status));
+        spawn_transfer_watcher(
+            proxy,
+            Arc::clone(&app.handle.status),
+            Arc::clone(&app.config),
+        );
     }
     event_loop.run_app(&mut app).is_ok()
 }
 
 /// 后台轮询传输中心：有大文件待确认时请求弹出设置窗口（隐藏态也能弹），
 /// 并在有进行中传输时驱动窗口重绘以刷新进度。
-fn spawn_transfer_watcher(proxy: EventLoopProxy<UserEvent>, status: Arc<ConnStatus>) {
+fn spawn_transfer_watcher(
+    proxy: EventLoopProxy<UserEvent>,
+    status: Arc<ConnStatus>,
+    config: Arc<Mutex<Config>>,
+) {
     std::thread::spawn(move || {
+        let mut blocked_shown: Option<(ms_core::engine::BlockedCrossing, Instant)> = None;
         let mut pairing_shown = None;
         let mut activity_shown = TrayActivity::Idle;
         let mut locked_shown = status.local_locked();
@@ -2349,6 +2358,33 @@ fn spawn_transfer_watcher(proxy: EventLoopProxy<UserEvent>, status: Arc<ConnStat
                     return;
                 }
                 activity_shown = activity;
+            }
+            // F-1080：推够了却穿不过去时，在胶囊上说明原因（同一原因 6 秒内只提示一次）。
+            if let Some(reason) = status.take_blocked_crossing() {
+                let now = Instant::now();
+                let fresh = blocked_shown.is_none_or(|(last, at)| {
+                    last != reason || now.saturating_duration_since(at) >= BLOCKED_NOTICE_GAP
+                });
+                if fresh {
+                    blocked_shown = Some((reason, now));
+                    let lock_label = config
+                        .lock()
+                        .map(|c| c.lock_shortcut.label())
+                        .unwrap_or_default();
+                    let (badge, title, detail, accent_kind) =
+                        blocked_crossing_notice(reason, status.auto_lock_reason(), &lock_label);
+                    if proxy
+                        .send_event(UserEvent::CapsuleNotice {
+                            badge,
+                            title,
+                            detail,
+                            accent_kind,
+                        })
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
             }
             let locked_now = status.local_locked();
             if locked_now != locked_shown {
@@ -2435,9 +2471,60 @@ fn spawn_transfer_watcher(proxy: EventLoopProxy<UserEvent>, status: Arc<ConnStat
     });
 }
 
+/// F-1080：同一个「被拦下」原因的提示间隔，避免用户反复推边时刷屏。
+const BLOCKED_NOTICE_GAP: Duration = Duration::from_secs(6);
+
+/// F-1080：「推够了却穿不过去」的胶囊提示文案：(徽标, 标题, 说明, 颜色类型)。
+fn blocked_crossing_notice(
+    reason: ms_core::engine::BlockedCrossing,
+    auto_reason: Option<String>,
+    lock_label: &str,
+) -> (String, String, String, u8) {
+    use ms_core::engine::BlockedCrossing;
+    match reason {
+        BlockedCrossing::Locked => match auto_reason {
+            Some(why) => (
+                "已锁定".into(),
+                "穿不过去：已自动锁在本机".into(),
+                format!("{why}；离开该应用后自动恢复，或按 {lock_label} 解锁"),
+                2,
+            ),
+            None => (
+                "已锁定".into(),
+                "穿不过去：已锁在本机".into(),
+                format!("按 {lock_label} 解锁"),
+                2,
+            ),
+        },
+        BlockedCrossing::ReceiveOnly => (
+            "仅接收".into(),
+            "这台电脑只接收控制".into(),
+            "到「使用偏好 → 控制方式」改为双向互控".into(),
+            2,
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 穿屏被拦下提示_说明原因与解法() {
+        use ms_core::engine::BlockedCrossing;
+        let (_, title, detail, _) =
+            blocked_crossing_notice(BlockedCrossing::Locked, None, "Ctrl + Alt + L");
+        assert!(title.contains("锁"));
+        assert!(detail.contains("Ctrl + Alt + L"), "要告诉用户怎么解锁");
+        let (_, _, detail, _) = blocked_crossing_notice(
+            BlockedCrossing::Locked,
+            Some("前台应用「游戏」触发自动锁定".into()),
+            "Ctrl + Alt + L",
+        );
+        assert!(detail.contains("游戏") && detail.contains("自动恢复"));
+        let (_, _, detail, _) = blocked_crossing_notice(BlockedCrossing::ReceiveOnly, None, "");
+        assert!(detail.contains("控制方式"), "要告诉用户去哪里改");
+    }
 
     #[test]
     #[allow(clippy::unwrap_used)]

@@ -82,6 +82,8 @@ pub struct ConnStatus {
     tension_listener: Mutex<Option<TensionListener>>,
     /// 全屏/按应用自动锁定时记录原因文案（None = 非自动锁定）。
     auto_lock_reason: Mutex<Option<String>>,
+    /// F-1080：最近一次「推够了却被拦下」的原因与时刻，界面取走后清空。
+    blocked_crossing: Mutex<Option<ms_core::engine::BlockedCrossing>>,
     /// 文件中转架直传队列：界面 → 守护进程（经既有 QUIC 文件流发送）。
     shelf_send_outbox: Mutex<Vec<std::path::PathBuf>>,
     /// 当前会话对端的操作系统（ms_proto::OS_*；未知/旧版对端为 None）。
@@ -164,6 +166,7 @@ impl ConnStatus {
             capsule_listener: Mutex::new(None),
             tension_listener: Mutex::new(None),
             auto_lock_reason: Mutex::new(None),
+            blocked_crossing: Mutex::new(None),
             shelf_send_outbox: Mutex::new(Vec::new()),
             peer_os: Mutex::new(None),
             crossing_mode: Mutex::new(None),
@@ -416,6 +419,22 @@ impl ConnStatus {
         {
             listener(x, y, tension);
         }
+    }
+
+    /// F-1080：守护进程报告一次「推够了却被拦下」。
+    pub fn set_blocked_crossing(&self, reason: ms_core::engine::BlockedCrossing) {
+        *self
+            .blocked_crossing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(reason);
+    }
+
+    /// F-1080：界面取走待显示的「被拦下」原因。
+    pub fn take_blocked_crossing(&self) -> Option<ms_core::engine::BlockedCrossing> {
+        self.blocked_crossing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
     }
 
     pub fn set_auto_lock_reason(&self, reason: Option<String>) {

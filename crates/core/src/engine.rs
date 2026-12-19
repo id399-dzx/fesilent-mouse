@@ -23,6 +23,15 @@ pub enum Inject {
     ReleaseAll,
 }
 
+/// 用户朝对端方向推够了距离、却没有穿屏的原因（F-1080）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockedCrossing {
+    /// 本机已锁定（手动或自动）。
+    Locked,
+    /// 本机设为「仅接收」，不能主动控制对端。
+    ReceiveOnly,
+}
+
 /// 引擎一次处理的输出。
 #[derive(Debug, Default)]
 pub struct EngineOut {
@@ -41,6 +50,8 @@ const RETURN_INSET: f64 = 20.0;
 const AWAY_RESET_PX: f64 = 2.0;
 /// F-1077：被控时本机鼠标净位移超过这么多像素即收回控制权。
 const CONTROLLED_TAKEBACK_PX: f64 = 120.0;
+/// F-1080：关闭推挤阈值时，被拦下的推挤要累计这么多像素才报原因。
+const BLOCKED_PUSH_PX: f64 = 40.0;
 
 /// 边缘触发参数。
 pub struct EdgeConfig {
@@ -105,6 +116,10 @@ pub struct Engine {
     return_push_accum: f64,
     /// F-1077：被控时本机物理鼠标的净位移（来回抖动相互抵消），超过阈值即收回控制权。
     controlled_local_net: (f64, f64),
+    /// F-1080：穿屏被拦下时的推挤蓄力，与正常蓄力同样规则（背离清零、离开边缘清零）。
+    blocked_push_accum: f64,
+    /// F-1080：最近一次「推够了却被拦下」的原因，界面取走后清空。
+    blocked: Option<BlockedCrossing>,
     local_locked: bool,
     shortcuts: Option<(Shortcut, Shortcut)>,
     switch_tracker: ShortcutTracker,
@@ -150,6 +165,8 @@ impl Engine {
             return_push_dist: 0.0,
             return_push_accum: 0.0,
             controlled_local_net: (0.0, 0.0),
+            blocked_push_accum: 0.0,
+            blocked: None,
             local_locked: false,
             shortcuts: None,
             switch_tracker: ShortcutTracker::default(),
@@ -485,8 +502,17 @@ impl Engine {
         if let InputEvent::MouseMove { dx, dy, ax, ay } = ev {
             // LOCAL 用绝对光标位置判边缘（比累积位移可靠）
             self.local_pos = clamp_to_rect(&self.own_rect, Point { x: ax, y: ay });
-            // 从属端：不主动发起控制对端（单向主从）
-            if !self.can_initiate || self.local_locked {
+            // 从属端：不主动发起控制对端（单向主从）；锁定时同样不穿屏。
+            // F-1080：此时用户仍朝边缘推够距离，记下原因，让界面说明为什么穿不过去。
+            let blocked = if self.local_locked {
+                Some(BlockedCrossing::Locked)
+            } else if !self.can_initiate {
+                Some(BlockedCrossing::ReceiveOnly)
+            } else {
+                None
+            };
+            if let Some(reason) = blocked {
+                self.track_blocked_push(reason, dx, dy);
                 return;
             }
             let Some(mut info) = detect_exit(
@@ -659,6 +685,37 @@ impl Engine {
                     precise,
                 }));
             }
+        }
+    }
+
+    /// F-1080：取走最近一次「推够了却被拦下」的原因（每次推够只报一次）。
+    pub fn take_blocked_crossing(&mut self) -> Option<BlockedCrossing> {
+        self.blocked.take()
+    }
+
+    fn track_blocked_push(&mut self, reason: BlockedCrossing, dx: f64, dy: f64) {
+        if detect_exit(
+            &self.own_rect,
+            self.local_pos,
+            self.layout,
+            self.cfg.threshold,
+            self.cfg.corner_dead,
+        )
+        .is_none()
+            || push_toward(self.layout.peer_position, -dx, -dy) > AWAY_RESET_PX
+        {
+            self.blocked_push_accum = 0.0;
+            return;
+        }
+        self.blocked_push_accum += push_toward(self.layout.peer_position, dx, dy);
+        let need = if self.edge_push_dist > 0.0 {
+            self.edge_push_dist
+        } else {
+            BLOCKED_PUSH_PX
+        };
+        if self.blocked_push_accum >= need {
+            self.blocked_push_accum = 0.0;
+            self.blocked = Some(reason);
         }
     }
 
@@ -1395,6 +1452,33 @@ mod tests {
         );
         assert!(sent.iter().any(|m| matches!(m, Msg::ReleaseAll(_))));
         assert!(sent.iter().any(|m| matches!(m, Msg::LeaveScreen(_))));
+    }
+
+    /// F-1080：锁定或「仅接收」时用户仍朝边缘推够距离，引擎要报出「被拦下」及原因，
+    /// 界面据此在胶囊上说明为什么穿不过去；没推够、只是贴边或抖动不报。
+    #[test]
+    fn 穿屏被拦下_推够才报原因且只报一次() {
+        let mut a = push_engine();
+        a.set_local_lock(true);
+        at_edge(&mut a, 20.0);
+        assert_eq!(a.take_blocked_crossing(), None, "没推够不报");
+        at_edge(&mut a, 25.0);
+        assert_eq!(a.state(), ControlState::Local);
+        assert_eq!(a.take_blocked_crossing(), Some(BlockedCrossing::Locked));
+        assert_eq!(a.take_blocked_crossing(), None, "取走后不重复报");
+        for _ in 0..10 {
+            at_edge(&mut a, 3.0);
+            at_edge(&mut a, -3.0);
+        }
+        assert_eq!(a.take_blocked_crossing(), None, "抖动不报");
+
+        let mut b = push_engine();
+        b.set_can_initiate(false);
+        at_edge(&mut b, 50.0);
+        assert_eq!(
+            b.take_blocked_crossing(),
+            Some(BlockedCrossing::ReceiveOnly)
+        );
     }
 
     /// 交还推挤（T-515）：控制端开启 60px 交还推挤后，影子回到返回边但累计推进不够

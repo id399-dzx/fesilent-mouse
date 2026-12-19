@@ -1819,6 +1819,11 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
                     status.set_auto_lock_reason(None);
                 }
                 status.set_local_locked(engine.local_locked());
+                // F-1080：推够了却被拦下（锁定 / 仅接收）时告诉界面原因。
+                if let Some(reason) = engine.take_blocked_crossing() {
+                    tracing::info!(target: "mouseshare::engine", ?reason, "穿屏被拦下：已推够距离但未穿越");
+                    status.set_blocked_crossing(reason);
+                }
                 // Phase 3：边缘推挤蓄力光弧（节流：进度变化 >= 3% 或归零时通知 UI）。
                 if let Some((_, pos, tension)) = engine.edge_tension() {
                     if (tension - last_tension).abs() >= 0.03 {
