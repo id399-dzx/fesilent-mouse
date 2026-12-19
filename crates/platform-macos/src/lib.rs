@@ -42,6 +42,9 @@ pub mod input_source;
 pub mod permission;
 
 #[cfg(target_os = "macos")]
+pub mod pool;
+
+#[cfg(target_os = "macos")]
 pub mod power_monitor;
 
 #[cfg(target_os = "macos")]

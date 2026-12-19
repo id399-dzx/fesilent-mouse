@@ -1636,6 +1636,12 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
                 }
                 // Phase 1：全屏独占 / 按前台应用自动防误触锁定（约每 700ms 轮询一次，不覆盖用户手动锁定）。
                 auto_lock_ticks = auto_lock_ticks.wrapping_add(1);
+                // F-1078：本线程没有事件循环，系统返回的自动释放对象（前台应用、剪贴板等）
+                // 需每秒手动回收一次，否则一直堆到互控线程退出。
+                #[cfg(target_os = "macos")]
+                if auto_lock_ticks.is_multiple_of(20) {
+                    ms_platform_macos::pool::drain_thread_pool();
+                }
                 if auto_lock_ticks.is_multiple_of(14) && !manual_locked {
                     let (check_fs, check_apps) = config
                         .lock()
