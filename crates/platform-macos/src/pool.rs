@@ -43,7 +43,7 @@ mod tests {
 
     #[test]
     fn 后台线程排空后_自动释放对象被回收() {
-        std::thread::spawn(|| {
+        let worker = std::thread::spawn(|| {
             drain_thread_pool();
             let obj = NSObject::new();
             let weak = Weak::from_retained(&obj);
@@ -51,8 +51,7 @@ mod tests {
             assert!(weak.load().is_some(), "排空前对象应仍由自动释放池持有");
             drain_thread_pool();
             assert!(weak.load().is_none(), "排空后自动释放对象应已释放");
-        })
-        .join()
-        .expect("线程不应崩溃");
+        });
+        assert!(worker.join().is_ok(), "线程不应崩溃");
     }
 }
