@@ -4,40 +4,22 @@ use super::*;
 
 impl App {
     pub(super) fn draw_controls(&mut self, ui: &mut egui::Ui, cfg: &mut Config, dirty: &mut bool) {
-        // 1. 顶部双列 Bento：左「控制方式」，右「启动与后台」
-        bento_row(ui, "controls_top", &[1.0, 1.0], 360.0, |ui, col| {
-            if col == 0 {
-                self.draw_control_mode_card(ui, cfg, dirty);
-            } else {
-                self.draw_startup(ui, cfg, dirty);
-            }
-        });
-
-        // 2. 中部双列 Bento（允许主控时显示）：左「屏幕切换手感」，右「对端滚轮」
+        // F-1083：单列分组（原双列卡片高低不齐、留白多），按使用频率从上到下排。
+        self.draw_control_mode_card(ui, cfg, dirty);
         if !self.is_mac_ui() || cfg.mac_control {
             ui.add_space(CARD_GAP);
-            bento_row(ui, "controls_feel", &[1., 1.], 340.0, |ui, col| {
-                if col == 0 {
-                    self.draw_edge_feel_card(ui, cfg, dirty);
-                } else {
-                    self.draw_scroll_card(ui, cfg, dirty);
-                }
-            });
+            self.draw_edge_feel_card(ui, cfg, dirty);
+            ui.add_space(CARD_GAP);
+            self.draw_scroll_card(ui, cfg, dirty);
         }
-
-        // 3. 体验双列 Bento：左「胶囊与外观」，右「屏幕与防误触」
-        ui.add_space(CARD_GAP);
-        bento_row(ui, "controls_experience", &[1.0, 1.0], 360.0, |ui, col| {
-            if col == 0 {
-                self.draw_capsule_and_theme_card(ui, cfg, dirty);
-            } else {
-                self.draw_screen_and_guard_card(ui, cfg, dirty);
-            }
-        });
-
-        // 4. 底部整宽：纯粹的「快捷键与修饰键」
         ui.add_space(CARD_GAP);
         self.draw_shortcuts(ui, cfg, dirty);
+        ui.add_space(CARD_GAP);
+        self.draw_capsule_and_theme_card(ui, cfg, dirty);
+        ui.add_space(CARD_GAP);
+        self.draw_screen_and_guard_card(ui, cfg, dirty);
+        ui.add_space(CARD_GAP);
+        self.draw_startup(ui);
     }
 
     pub(super) fn draw_control_mode_card(
@@ -600,21 +582,15 @@ impl App {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     ui.label(medium_text("屏幕与外设", 16.0));
                     tag_pill(ui, &summary_tag, purple(), purple_wash());
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if compact_button(ui, "打开面板").clicked() {
-                            let _ = self.proxy.send_event(UserEvent::OpenCapsuleScreen);
-                        }
-                        if compact_button(ui, "立即息屏").clicked() && !self.ui_preview {
-                            crate::brightness::sleep_display();
-                        }
-                    });
                 },
             );
             ui.add_space(2.0);
             ui.label(
-                RichText::new("亮度、对比度、音量、信号源与外设电量在胶囊面板里调。")
-                    .size(12.0)
-                    .color(muted()),
+                RichText::new(
+                    "亮度、对比度、音量和外设电量：左键点托盘图标，在「屏幕与外设」里调。",
+                )
+                .size(12.0)
+                .color(muted()),
             );
             ui.add_space(8.0);
             if setting_toggle_row(
@@ -640,8 +616,8 @@ impl App {
     ) {
         if setting_toggle_row(
             ui,
-            "穿越落点提示",
-            "鼠标穿过屏幕边界时，在落点播放液态突破动画并短暂圈出光标。",
+            "穿屏后圈出光标位置",
+            "鼠标到另一台屏幕上时，短暂圈出它出现的位置。",
             &mut cfg.crossing_effect,
         ) {
             *dirty = true;
@@ -649,8 +625,8 @@ impl App {
         ui.add_space(8.0);
         if setting_toggle_row(
             ui,
-            "边缘推挤蓄力光弧",
-            "贴边继续推挤期间，在屏幕边缘显示随推力拱起的液态玻璃光弧。",
+            "推到边缘时显示提示光弧",
+            "鼠标抵住边缘继续推时，光弧随推力变亮，推满即穿屏。",
             &mut cfg.edge_tension_effect,
         ) {
             *dirty = true;
@@ -692,7 +668,7 @@ impl App {
         }
     }
 
-    pub(super) fn draw_startup(&mut self, ui: &mut egui::Ui, cfg: &mut Config, dirty: &mut bool) {
+    pub(super) fn draw_startup(&mut self, ui: &mut egui::Ui) {
         card(ui, "", "", |ui| {
             ui.allocate_ui_with_layout(
                 Vec2::new(ui.available_width(), 28.0),
@@ -718,20 +694,11 @@ impl App {
             );
             ui.add_space(2.0);
             ui.label(
-                RichText::new("关闭窗口后继续驻留托盘运行，可随时从菜单栏暂停或退出。")
+                RichText::new("打开后会自动连接已保存的电脑；关闭窗口后继续在托盘运行。")
                     .size(12.5)
                     .color(muted()),
             );
             ui.add_space(10.0);
-            if setting_toggle_row(
-                ui,
-                "打开软件时自动连接设备",
-                "启动后主动检索同局域网已配对设备并恢复连接。",
-                &mut cfg.auto_start,
-            ) {
-                *dirty = true;
-            }
-            ui.add_space(8.0);
             if setting_toggle_row(
                 ui,
                 "登录电脑后自动启动 Fesilent Mouse",

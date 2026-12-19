@@ -490,8 +490,6 @@ enum UserEvent {
     DragBadge(crate::status::DragBadgeState),
     /// 快捷键或托盘切换顶部液态玻璃快捷胶囊。
     ToggleCapsule,
-    /// 打开或切换胶囊直达「屏幕与外设」页签（托盘左键与主设置页共用，统一唯一浮层）。
-    OpenCapsuleScreen,
     /// 跨机剪贴板收到新内容：在顶部胶囊播放轻提示。
     ClipSynced(cliphist::ClipNotice),
     /// 传输完成/锁定变化等轻量胶囊微提示。
@@ -1556,7 +1554,12 @@ impl ApplicationHandler<UserEvent> for App {
 
         // 任务2：非首启且用户曾启用过 → 打开软件即自动开始互控，免手动点「启用」
         if !self.first_run && !self.ui_preview {
-            let auto = self.config.lock().map(|c| c.auto_start).unwrap_or(false);
+            // F-1083：已保存过设备就自动连接（不再需要单独的开关）；旧配置里打开的开关继续有效。
+            let auto = self
+                .config
+                .lock()
+                .map(|c| c.auto_start || !c.devices.records.is_empty())
+                .unwrap_or(false);
             if auto {
                 tracing::info!(target: "mouseshare::ui", "auto_start 已开，自动启动互控");
                 self.handle.start();
@@ -1738,22 +1741,6 @@ impl ApplicationHandler<UserEvent> for App {
                     if capsule.screen_open()
                         && let Some(service) = &self.brightness
                     {
-                        service.refresh_batteries(false);
-                    }
-                }
-            }
-            UserEvent::OpenCapsuleScreen => {
-                self.ensure_status_capsule(event_loop);
-                let mode = self
-                    .config
-                    .lock()
-                    .map(|c| c.capsule_mode)
-                    .unwrap_or(config::CapsuleMode::AlwaysVisible);
-                if let Some(capsule) = self.status_capsule.as_mut() {
-                    if !capsule.screen_open() {
-                        capsule.toggle_screen_tab(mode);
-                    }
-                    if let Some(service) = &self.brightness {
                         service.refresh_batteries(false);
                     }
                 }
