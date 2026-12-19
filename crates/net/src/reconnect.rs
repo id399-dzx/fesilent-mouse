@@ -102,14 +102,26 @@ impl HeartbeatTracker {
         }
     }
 
-    /// 发出一个 Ping 的时刻调用：未确认计数 +1；超过阈值判死。
+    /// 发出一个 Ping 的时刻调用。若此前已有 `max_missed` 个 Ping 没等到任何回应，返回 true 判死；
+    /// 否则未确认计数 +1。
+    ///
+    /// F-1079：旧实现先 +1 再比较，第 3 个 Ping 刚要发出就被算作「未响应」，实际只容忍 2 秒，
+    /// 比 FR-601 的「连续 3 次未响应」更严；Wi-Fi 上 2 秒的停顿就会断开重连。
     pub fn tick(&mut self) -> bool {
+        if self.outstanding >= self.max_missed {
+            return true;
+        }
         self.outstanding += 1;
-        self.outstanding >= self.max_missed
+        false
     }
 
     /// 收到任意 Pong：清零未确认计数。
     pub fn on_pong(&mut self) {
+        self.outstanding = 0;
+    }
+
+    /// 收到对端的任何消息都说明连接活着（F-1079）：清零未确认计数。
+    pub fn on_alive(&mut self) {
         self.outstanding = 0;
     }
 
@@ -156,9 +168,21 @@ mod tests {
     #[test]
     fn 心跳连续三次无pong判死() {
         let mut h = HeartbeatTracker::new();
-        assert!(!h.tick()); // 1 次未确认
-        assert!(!h.tick()); // 2 次
-        assert!(h.tick()); // 3 次 → 判死
+        assert!(!h.tick()); // 第 1 个 Ping 发出
+        assert!(!h.tick()); // 第 2 个
+        assert!(!h.tick()); // 第 3 个刚发出，还没到该回应的时候，不能算未响应
+        assert!(h.tick()); // 3 个都没回应 → 判死
+    }
+
+    #[test]
+    fn 心跳收到任意消息也算活着() {
+        let mut h = HeartbeatTracker::new();
+        h.tick();
+        h.tick();
+        h.tick();
+        h.on_alive();
+        assert_eq!(h.outstanding(), 0);
+        assert!(!h.tick());
     }
 
     #[test]
@@ -169,6 +193,7 @@ mod tests {
         h.on_pong(); // 收到 Pong
         assert_eq!(h.outstanding(), 0);
         // 重新开始计数，单次丢包不误判
+        assert!(!h.tick());
         assert!(!h.tick());
         assert!(!h.tick());
         assert!(h.tick());

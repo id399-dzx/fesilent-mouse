@@ -115,4 +115,6 @@ app/网络层的**真机功能验证**仍归 H-2 批次（T-501/T-701）；但"�
 - 修改前先 `cargo fmt`，再按文件当前文本编辑；批量补丁脚本须先校验全部替换点、再统一写入，不能部分写入（事件 15）。
 - 固定流程用脚本，不再手抄：更新本机 `bash scripts/install-local-mac.sh 标签`；取 Windows 包 `bash scripts/fetch-ci-windows.sh 标签`（事件 17）。
 - 改安装 / 打包脚本（NSIS、DMG）前，先在本机装好对应工具编一次，不用 CI 当编译器（事件 20）。
+- main 已开分支保护（2026-12-18）：不能直接推送，所有改动走 PR，且「Windows x64」检查通过后才能合并（对管理员同样生效）。其他工具（如 Codex）也须先推分支再开 PR。
+- Mac 端改动后台线程上的 AppKit / CoreFoundation 调用后，装机运行一段时间跑 `bash scripts/mem-check.sh 600`（F-1078：后台线程没有自动释放池，临时对象会一直堆积）。
 - 改动 `.github/workflows` 前先 `gh auth status` 确认含 `workflow` 权限；需授权时后台运行 `echo | gh auth refresh -h github.com -s workflow`，验证码交用户在浏览器输入（事件 16，TECH-REVIEW B-18）。

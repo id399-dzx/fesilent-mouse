@@ -333,3 +333,7 @@
 | 2026-12-16 | F-1076 电量经连接同步 | Mac 收不到 Windows 的 mDNS 广播导致看不到对端外设；用户确认后新增 ALPN v13 PeripheralBattery（0x1C）；verify.sh 全绿 475 测试 | 完成，待两端真机 | 分支 ui/capsule-rings |
 | 2026-12-17 | 合并 main 上的环形徽章与 Windows 改动 | main 另有一版环形徽章（4dbbb4d）与 Windows 性能提交（0efc2c0），与 F-1075 冲突；按用户选择「合在一起」：保留 F-1075 布局，加入 main 版的来源小标、低电量浅橙卡片、有线蓝环闪电；修 main 在 Mac 上编译失败（缺 HasWindowHandle 导入）与仅 Windows 使用的更新器代码在 Mac 上的未使用警告；verify.sh 全绿 479 测试 | 完成，待真机 | 分支 ui/capsule-rings |
 | 2026-12-17 | F-1077 误穿修复 | 两端日志确认 Mac 在 Windows 交还后自己穿过去导致 Windows 被控；推挤蓄力加背离清零、被控进出清零、被控时本机鼠标收回控制权；新增 3 个测试，verify.sh 全绿 482 | 待人工 | 见 git |
+| 2026-12-18 | F-1078 Mac 内存泄漏 | 评价取数发现运行 42 小时 393 MB；leaks 定位到互控线程自动释放对象不回收；主循环每秒排空 + mem-check.sh；PR #7 合并 | 待人工 | 4ddff07 |
+| 2026-12-18 | main 分支保护 | 用户同意后开启：必须走 PR、必须通过 Windows x64 检查、对管理员同样生效、禁止强推 | 完成 | - |
+| 2026-12-18 | F-1079 心跳容忍 | Mac 日志显示断线多为空闲时 Wi-Fi 停顿；心跳判死按 FR-601 修正为 3 次未响应（原实际 2 秒），任何入站消息算存活 | 待人工 | 见 git |
+| 2026-12-18 | 待验证清单 | 37 项待人工归并为 docs/VERIFY-CHECKLIST.md 五组 | 完成 | 见 git |
