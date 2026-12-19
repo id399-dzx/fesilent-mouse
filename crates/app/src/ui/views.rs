@@ -616,9 +616,11 @@ if self.section!=Section::Connection && (self.section!=Section::Sharing){
 
     fn draw_header_status_pill(&mut self, ui: &mut egui::Ui) {
         let running = self.handle.is_running();
-        let connected = self.handle.status.connected() && running;
+        let phase = self.handle.status.displayed_phase();
+        // F-1085：3 秒内恢复的重连不打扰用户，仍显示已连接。
+        let connected =
+            (self.handle.status.connected() || phase == ConnectionPhase::Connected) && running;
         let locked = connected && self.handle.status.local_locked();
-        let phase = self.handle.status.phase();
         let (dot_color, text) = if locked {
             (PURPLE, "已锁定".to_owned())
         } else if connected {

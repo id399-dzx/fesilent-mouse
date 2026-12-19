@@ -234,7 +234,7 @@ impl App {
             click_action: cfg.clip_click_action,
             shortcut_label: cfg.capsule_shortcut.label(),
             running: self.handle.is_running(),
-            phase: self.handle.status.phase(),
+            phase: self.handle.status.displayed_phase(),
             control_state: self.handle.status.control_state(),
             locked: self.handle.status.local_locked(),
             auto_lock_reason: self.handle.status.auto_lock_reason(),

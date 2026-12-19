@@ -2323,6 +2323,7 @@ fn spawn_transfer_watcher(
 ) {
     std::thread::spawn(move || {
         let mut blocked_shown: Option<(ms_core::engine::BlockedCrossing, Instant)> = None;
+        let mut side_hint_shown: Option<ms_proto::Edge> = None;
         let mut pairing_shown = None;
         let mut activity_shown = TrayActivity::Idle;
         let mut locked_shown = status.local_locked();
@@ -2345,6 +2346,26 @@ fn spawn_transfer_watcher(
                     return;
                 }
                 activity_shown = activity;
+            }
+            // F-1085：首次使用时朝别的边持续推，提示「另一台好像在那边」（同一条边只提示一次）。
+            if let Some(edge) = status.take_side_hint()
+                && side_hint_shown != Some(edge)
+            {
+                let current = config.lock().map(|c| c.side.clone()).unwrap_or_default();
+                if let Some((title, detail)) = side_hint_notice(edge, &current) {
+                    side_hint_shown = Some(edge);
+                    if proxy
+                        .send_event(UserEvent::CapsuleNotice {
+                            badge: "方位".into(),
+                            title,
+                            detail,
+                            accent_kind: 0,
+                        })
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
             }
             // F-1080：推够了却穿不过去时，在胶囊上说明原因（同一原因 6 秒内只提示一次）。
             if let Some(reason) = status.take_blocked_crossing() {
@@ -2461,6 +2482,22 @@ fn spawn_transfer_watcher(
 /// F-1080：同一个「被拦下」原因的提示间隔，避免用户反复推边时刷屏。
 const BLOCKED_NOTICE_GAP: Duration = Duration::from_secs(6);
 
+/// F-1085：方位建议的胶囊文案：(标题, 说明)；建议的边就是当前方位时不提示。
+fn side_hint_notice(edge: ms_proto::Edge, current_side: &str) -> Option<(String, String)> {
+    let (key, word) = match edge {
+        ms_proto::Edge::Left => ("left", "左"),
+        ms_proto::Edge::Right => ("right", "右"),
+        ms_proto::Edge::Top => ("top", "上"),
+        ms_proto::Edge::Bottom => ("bottom", "下"),
+    };
+    (key != current_side).then(|| {
+        (
+            format!("另一台好像在{word}边？"),
+            format!("打开「工作空间 → 空间排列」，点「{word}」把它放到{word}侧"),
+        )
+    })
+}
+
 /// F-1080：「推够了却穿不过去」的胶囊提示文案：(徽标, 标题, 说明, 颜色类型)。
 fn blocked_crossing_notice(
     reason: ms_core::engine::BlockedCrossing,
@@ -2495,6 +2532,13 @@ fn blocked_crossing_notice(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 方位建议提示_当前方位相同则不提示() {
+        assert!(side_hint_notice(ms_proto::Edge::Left, "left").is_none());
+        let (title, detail) = side_hint_notice(ms_proto::Edge::Left, "right").unwrap_or_default();
+        assert!(title.contains('左') && detail.contains("空间排列"));
+    }
 
     #[test]
     fn 穿屏被拦下提示_说明原因与解法() {

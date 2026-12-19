@@ -52,6 +52,8 @@ const AWAY_RESET_PX: f64 = 2.0;
 const CONTROLLED_TAKEBACK_PX: f64 = 120.0;
 /// F-1080：关闭推挤阈值时，被拦下的推挤要累计这么多像素才报原因。
 const BLOCKED_PUSH_PX: f64 = 40.0;
+/// F-1085：朝非对端方位的边累计推这么多像素，才给出方位建议（刻意推，而不是碰到）。
+const SIDE_HINT_PX: f64 = 120.0;
 
 /// 边缘触发参数。
 pub struct EdgeConfig {
@@ -120,6 +122,10 @@ pub struct Engine {
     blocked_push_accum: f64,
     /// F-1080：最近一次「推够了却被拦下」的原因，界面取走后清空。
     blocked: Option<BlockedCrossing>,
+    /// F-1085：首次使用时学习方位——朝非对端方位的边持续推挤，报出那条边作为建议。
+    side_learning: bool,
+    side_probe: Option<(proto::Edge, f64)>,
+    side_hint: Option<proto::Edge>,
     local_locked: bool,
     shortcuts: Option<(Shortcut, Shortcut)>,
     switch_tracker: ShortcutTracker,
@@ -167,6 +173,9 @@ impl Engine {
             controlled_local_net: (0.0, 0.0),
             blocked_push_accum: 0.0,
             blocked: None,
+            side_learning: false,
+            side_probe: None,
+            side_hint: None,
             local_locked: false,
             shortcuts: None,
             switch_tracker: ShortcutTracker::default(),
@@ -524,6 +533,7 @@ impl Engine {
             ) else {
                 // 离开边缘带：清零蓄力，下次须重新推挤（T-511）
                 self.edge_push_accum = 0.0;
+                self.track_side_probe(dx, dy);
                 return;
             };
             // F-1077：贴边时背离边缘的移动（抖动、漂移）清零蓄力，只有连续朝边推才算刻意穿越。
@@ -685,6 +695,59 @@ impl Engine {
                     precise,
                 }));
             }
+        }
+    }
+
+    /// F-1085：打开 / 关闭方位学习（只在首次使用、用户还没点过「知道了」时打开）。
+    pub fn set_side_learning(&mut self, on: bool) {
+        self.side_learning = on;
+        self.side_probe = None;
+    }
+
+    /// F-1085：取走方位建议（用户朝哪条非对端方位的边持续推了）。
+    pub fn take_side_hint(&mut self) -> Option<proto::Edge> {
+        self.side_hint.take()
+    }
+
+    fn track_side_probe(&mut self, dx: f64, dy: f64) {
+        if !self.side_learning {
+            return;
+        }
+        let at = [
+            proto::Edge::Left,
+            proto::Edge::Right,
+            proto::Edge::Top,
+            proto::Edge::Bottom,
+        ]
+        .into_iter()
+        .filter(|&e| e != self.layout.peer_position)
+        .find(|&e| {
+            detect_exit(
+                &self.own_rect,
+                self.local_pos,
+                Layout { peer_position: e },
+                self.cfg.threshold,
+                self.cfg.corner_dead,
+            )
+            .is_some()
+        });
+        let Some(edge) = at else {
+            self.side_probe = None;
+            return;
+        };
+        let mut accum = match self.side_probe {
+            Some((e, a)) if e == edge => a,
+            _ => 0.0,
+        };
+        if push_toward(edge, -dx, -dy) > AWAY_RESET_PX {
+            accum = 0.0;
+        }
+        accum += push_toward(edge, dx, dy);
+        if accum >= SIDE_HINT_PX {
+            self.side_hint = Some(edge);
+            self.side_probe = None;
+        } else {
+            self.side_probe = Some((edge, accum));
         }
     }
 
@@ -1479,6 +1542,44 @@ mod tests {
             b.take_blocked_crossing(),
             Some(BlockedCrossing::ReceiveOnly)
         );
+    }
+
+    /// F-1085：首次使用时用户反复朝另一条边推（方位设错了），引擎报出那条边作为方位建议；
+    /// 关闭学习、推得不够或来回抖动都不报。
+    #[test]
+    fn 方位建议_朝别的边持续推才报() {
+        let mut a = push_engine();
+        a.set_side_learning(true);
+        let left = |a: &mut Engine, dx: f64| {
+            a.feed_local(InputEvent::MouseMove {
+                dx,
+                dy: 0.0,
+                ax: 0.0,
+                ay: 500.0,
+            })
+        };
+        for _ in 0..5 {
+            left(&mut a, -3.0);
+            left(&mut a, 3.0);
+        }
+        assert_eq!(a.take_side_hint(), None, "抖动不报");
+        for _ in 0..10 {
+            left(&mut a, -15.0);
+        }
+        assert_eq!(a.take_side_hint(), Some(Edge::Left));
+        assert_eq!(a.take_side_hint(), None);
+        assert_eq!(a.state(), ControlState::Local, "朝别的边推不会穿屏");
+
+        let mut b = push_engine();
+        for _ in 0..20 {
+            b.feed_local(InputEvent::MouseMove {
+                dx: -15.0,
+                dy: 0.0,
+                ax: 0.0,
+                ay: 500.0,
+            });
+        }
+        assert_eq!(b.take_side_hint(), None, "没开学习不报");
     }
 
     /// 交还推挤（T-515）：控制端开启 60px 交还推挤后，影子回到返回边但累计推进不够
