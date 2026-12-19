@@ -587,7 +587,7 @@ impl App {
             return;
         }
         if !self.handle.status.connected() {
-            self.form_error = Some("请先连接对端设备，再发送待发文件。".into());
+            self.form_error = Some("请先连接另一台电脑，再发送待发文件。".into());
             return;
         }
         let count = paths.len();
@@ -605,7 +605,7 @@ impl App {
                 status_capsule::CapsuleToast::info(
                     "发送中",
                     "开始发送待发文件",
-                    format!("正在发往对端（{count} 个文件）"),
+                    format!("正在发往另一台（{count} 个文件）"),
                     egui::Color32::from_rgb(79, 70, 229),
                 ),
                 mode,

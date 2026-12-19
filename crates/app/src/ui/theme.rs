@@ -326,7 +326,7 @@ pub(super) fn primary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     )
 }
 
-/// 翠绿液态玻璃主操作按钮（用于连接设备、重新连接、等待对端接入）。
+/// 翠绿液态玻璃主操作按钮（用于连接设备、重新连接、等待另一台电脑连接）。
 pub(super) fn success_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     let id = ui.make_persistent_id(("glass_success_btn", label));
     let glass = context_glass(ui.ctx());
@@ -377,6 +377,28 @@ pub(super) fn compact_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
         medium_font(12.5),
         ink(),
     )
+}
+
+/// 无底色文字按钮（F-1084）：用于「知道了」「管理」「收起」「设置」这类次要操作，
+/// 让每个区域里只有真正要点的按钮是实体按钮。悬停时出现浅色底。
+pub(super) fn text_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    let font = medium_font(12.5);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font.clone(), purple());
+    let size = Vec2::new(galley.size().x + 16.0, 28.0);
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    if resp.hovered() {
+        ui.painter().rect_filled(rect, 8.0, purple_wash());
+    }
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        label,
+        font,
+        purple(),
+    );
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// 绯红液态玻璃危险操作胶囊按钮（用于移除配对、忘记全部设备、取消传输）。

@@ -54,7 +54,7 @@ impl App {
                                 .color(muted()),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if compact_button(ui, "管理")
+                            if text_button(ui, "管理")
                                 .on_hover_text("改名、调整方位与对齐、重新连接或添加设备")
                                 .clicked()
                             {
@@ -92,7 +92,7 @@ impl App {
                         if add_resp.clicked() {
                             self.add_saved_device(cfg, dirty);
                         }
-                        if simple && compact_button(ui, "收起").clicked() {
+                        if simple && text_button(ui, "收起").clicked() {
                             ui.ctx().data_mut(|d| d.insert_temp(expanded_id, false));
                         }
                     });
@@ -592,7 +592,7 @@ impl App {
             } else if let Some(name) = owners.iter().flatten().next() {
                 format!("淡色方向已有设备（如「{name}」），点它可与本设备互换位置。")
             } else {
-                "对端屏幕在本机的哪一侧，鼠标就从哪条边穿过去。".to_owned()
+                "另一台的屏幕在本机哪一侧，鼠标就从哪条边穿过去。".to_owned()
             };
             ui.add_space(2.0);
             ui.label(RichText::new(hint).size(11.5).color(muted()));
@@ -669,7 +669,8 @@ impl App {
                 }
                 let estimate = screens.is_none() || !selected;
                 let text = if !custom {
-                    "整条边按比例对应：从本机边缘任意位置穿过，都落在对端同一相对位置。".to_owned()
+                    "整条边按比例对应：从本机边缘任意位置穿过，都落在另一台的同一相对位置。"
+                        .to_owned()
                 } else {
                     let dir = match placement.side {
                         Edge::Left | Edge::Right => ("下移", "上移"),
@@ -680,7 +681,7 @@ impl App {
                         Edge::Top | Edge::Bottom => "左端",
                     };
                     if shown.abs() <= 1.0 {
-                        format!("拖动预览里的对端屏幕调整位置 · 两屏{edge}对齐")
+                        format!("拖动预览里另一台的屏幕调整位置 · 两屏{edge}对齐")
                     } else {
                         let (word, value) = if shown > 0.0 {
                             (dir.0, shown)
@@ -688,7 +689,7 @@ impl App {
                             (dir.1, -shown)
                         };
                         format!(
-                            "拖动预览里的对端屏幕调整位置 · 对端比本机{edge}{word} {value:.0} 像素"
+                            "拖动预览里另一台的屏幕调整位置 · 另一台比本机{edge}{word} {value:.0} 像素"
                         )
                     }
                 };

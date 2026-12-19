@@ -15,7 +15,7 @@ impl App {
             match config::normalize_peer_address(&self.peer_ip) {
                 Ok(Some(address)) => Some(address),
                 Ok(None) => {
-                    self.form_error = Some("请输入对端的 IP，或选择自动发现。".into());
+                    self.form_error = Some("请输入另一台电脑的 IP，或选择自动发现。".into());
                     return false;
                 }
                 Err(error) => {
@@ -83,8 +83,8 @@ impl App {
                 "已临时锁在本机"
             } else {
                 match self.handle.status.control_state() {
-                    ControlState::Remote => "当前控制对端设备",
-                    ControlState::Controlled => "正在接收对端的键鼠输入",
+                    ControlState::Remote => "正在控制另一台电脑",
+                    ControlState::Controlled => "另一台电脑正在控制这台",
                     ControlState::Local => "当前使用本机键鼠",
                 }
             };
@@ -108,11 +108,13 @@ impl App {
                     PURPLE,
                 ),
                 ConnectionPhase::Listening => (
-                    "等待对端接入",
+                    "等待另一台电脑连接",
                     "在另一台电脑上打开 Fesilent Mouse 并启用互控，会自动连接这台电脑。",
                     PURPLE,
                 ),
-                ConnectionPhase::Connecting => ("正在连接设备", "正在与对端建立加密连接。", PURPLE),
+                ConnectionPhase::Connecting => {
+                    ("正在连接设备", "正在与另一台电脑建立加密连接。", PURPLE)
+                }
                 ConnectionPhase::Pairing => (
                     "请确认配对码",
                     "核对两台电脑上的六位配对码，确认是你要连接的设备。",
@@ -120,7 +122,7 @@ impl App {
                 ),
                 ConnectionPhase::Reconnecting => (
                     "连接中断，正在重连",
-                    "确认对端仍在运行，或展开连接管理检查地址。",
+                    "确认另一台电脑上的 Fesilent Mouse 仍在运行，或展开连接管理检查地址。",
                     AMBER,
                 ),
                 ConnectionPhase::PermissionRequired => (
@@ -243,7 +245,7 @@ impl App {
                         } else if ready_to_retry || self.handle.status.last_error().is_some() {
                             "重新连接"
                         } else if self.is_mac_ui() {
-                            "等待对端接入"
+                            "等待另一台电脑连接"
                         } else {
                             "连接设备"
                         };
@@ -338,7 +340,7 @@ impl App {
         // 方案 A：将本机连接地址整合进连接控制卡，消除冗余大卡片
         if let Some(peer) = self.handle.status.peer_address() {
             ui.label(
-                RichText::new(format!("对端地址  {peer}"))
+                RichText::new(format!("另一台的地址  {peer}"))
                     .monospace()
                     .color(muted()),
             );
@@ -430,7 +432,7 @@ impl App {
                                     "仅接收控制".to_owned()
                                 } else {
                                     format!(
-                                        "向{}缘推入对端 · 向{}侧返回",
+                                        "向{}缘推到另一台 · 向{}侧返回",
                                         side.label(),
                                         side.opposite().label()
                                     )
@@ -480,13 +482,13 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(
-                            "已连接：朝对端所在边缘继续推鼠标即可跨屏；复制文件后到另一台直接粘贴。",
+                            "已连接：朝另一台所在的边缘继续推鼠标即可跨屏；复制文件后到另一台直接粘贴。",
                         )
                         .size(12.5)
                         .color(ink()),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if compact_button(ui, "知道了").clicked() {
+                        if text_button(ui, "知道了").clicked() {
                             cfg.onboarding_done = true;
                             *dirty = true;
                         }
@@ -992,7 +994,7 @@ impl App {
         }
     }
 
-    /// 对齐调整卡片（F-1067 二期）：按真实尺寸画两块屏，主控端沿边拖动对端屏幕调整对齐，
+    /// 对齐调整卡片（F-1067 二期）：按真实尺寸画两块屏，主控端沿边拖动另一台的屏幕调整对齐，
     /// 两块真实屏幕边缘同步显示参考线；被控端只读并提示到主控设备上调整。
     pub(super) fn draw_align_card(
         &mut self,
@@ -1108,9 +1110,9 @@ impl App {
                                         RichText::new(if !editable {
                                             "对齐只能在主控设备上调整，这里显示的是两块屏幕的真实大小。"
                                         } else if p.guide_supported {
-                                            "沿边拖动对端屏幕；两块真实屏幕边缘的紫线连成一条直线即对准。"
+                                            "沿边拖动另一台的屏幕；两块真实屏幕边缘的紫线连成一条直线即对准。"
                                         } else {
-                                            "沿边拖动对端屏幕（对端版本较旧，只在本机显示参考线）。"
+                                            "沿边拖动另一台的屏幕（另一台的版本较旧，只在本机显示参考线）。"
                                         })
                                         .size(12.5)
                                         .color(muted()),
@@ -1215,7 +1217,7 @@ impl App {
         }
     }
 
-    /// 卡片里的真实比例画布：主控端可沿边拖动对端屏幕，拖动中显示参考线，松手保存。
+    /// 卡片里的真实比例画布：主控端可沿边拖动另一台的屏幕，拖动中显示参考线，松手保存。
     pub(super) fn draw_align_canvas(
         &mut self,
         ui: &mut egui::Ui,

@@ -172,7 +172,7 @@ impl App {
                             Vec2::new(ui.available_width(), 22.0),
                             Layout::left_to_right(Align::Center),
                             |ui| {
-                                ui.label(medium_text("进入对端", 13.0));
+                                ui.label(medium_text("进入另一台", 13.0));
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     tag_pill(
                                         ui,
@@ -223,7 +223,7 @@ impl App {
             notice(
                 ui,
                 &format!(
-                    "试一试：向{}边缘继续推鼠标进入对端，再向{}侧推回本机。",
+                    "试一试：向{}边缘继续推鼠标进入另一台，再向{}侧推回本机。",
                     side.label(),
                     side.opposite().label()
                 ),
@@ -244,7 +244,7 @@ impl App {
                 Vec2::new(ui.available_width(), 28.0),
                 Layout::left_to_right(Align::Center),
                 |ui| {
-                    ui.label(medium_text("对端滚轮", 16.0));
+                    ui.label(medium_text("另一台的滚轮", 16.0));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if compact_button(ui, "恢复默认")
                             .on_hover_text("将滚轮速度、滚轮方向与边缘推挤恢复为默认值")
@@ -344,7 +344,7 @@ impl App {
             ui.add_space(2.0);
             ui.label(
                 RichText::new(
-                    "连接期间随时可用；临时锁定会释放对端按键并阻止自动跨屏，适合全屏场景。",
+                    "连接期间随时可用；临时锁定会释放另一台上按住的键并阻止自动跨屏，适合全屏场景。",
                 )
                 .size(12.5)
                 .color(muted()),

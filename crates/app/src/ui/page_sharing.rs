@@ -363,6 +363,20 @@ impl App {
         let peer_count = clips.iter().filter(|e| e.from_peer).count();
 
         let mut pending_clip_action: Option<(u64, bool, bool)> = None;
+        // F-1084：用设备名代替「对端」。
+        let peer_name = cfg
+            .devices
+            .active_target
+            .as_deref()
+            .and_then(|fp| cfg.devices.records.iter().find(|r| r.fingerprint == fp))
+            .map(|r| super::status_capsule::truncate_chars(&r.name, 6))
+            .unwrap_or_else(|| "另一台".into());
+        // F-1084：同步开关、保留天数等设置默认收起，剪贴板内容顶到最上面。
+        let settings_id = egui::Id::new("clip_settings_open");
+        let settings_open = ui
+            .ctx()
+            .data(|d| d.get_temp::<bool>(settings_id))
+            .unwrap_or(false);
 
         card(ui, "", "", |ui| {
             // 顶部单行标题栏：左「剪贴板工作台」+数量胶囊，右「+ 常用短语」与「清空历史」
@@ -382,8 +396,21 @@ impl App {
                         );
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if unpinned_count > 0 && compact_button(ui, "清空普通历史").clicked()
+                        if text_button(
+                            ui,
+                            if settings_open {
+                                "收起设置"
+                            } else {
+                                "设置"
+                            },
+                        )
+                        .on_hover_text("剪贴板同步开关与历史保留时间")
+                        .clicked()
                         {
+                            ui.ctx()
+                                .data_mut(|d| d.insert_temp(settings_id, !settings_open));
+                        }
+                        if unpinned_count > 0 && text_button(ui, "清空普通历史").clicked() {
                             windows_ui::request_clear(ui.ctx(), &clips);
                         }
                         if compact_button(
@@ -401,66 +428,76 @@ impl App {
                     });
                 },
             );
-            ui.add_space(2.0);
-            ui.label(
+            if !cfg.clipboard {
+                ui.add_space(6.0);
+                notice(
+                    ui,
+                    "剪贴板同步已关闭：两台之间不会互相同步复制的内容。",
+                    AMBER,
+                );
+            }
+            if settings_open {
+                ui.add_space(2.0);
+                ui.label(
                 RichText::new(
                     "普通历史默认退出清空（可改保留 1/7/30 天）；收藏与常用短语本地持久保存，不受清空影响。",
                 )
                 .size(12.5)
                 .color(muted()),
             );
-            ui.add_space(10.0);
+                ui.add_space(10.0);
 
-            // 同步开关行
-            let toggled = ui
-                .add_enabled_ui(!active_transfer, |ui| {
-                    setting_toggle_row(
-                        ui,
-                        "同步两台电脑的剪贴板",
-                        "关闭后也会暂停复制粘贴式文件传输；更改后会自动重新连接。",
-                        &mut cfg.clipboard,
-                    )
-                })
-                .inner;
-            if toggled {
-                *dirty = true;
-            }
-            if active_transfer {
-                ui.add_space(6.0);
-                notice(ui, "文件传输期间暂不能更改剪贴板同步开关。", AMBER);
-            }
-
-            // 保留周期与点击行为栏
-            ui.add_space(8.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
-                ui.label(
-                    RichText::new("普通历史保留")
-                        .font(medium_font(12.5))
-                        .color(muted()),
-                );
-                let ret_labels: Vec<&str> = cliphist::ClipRetention::ALL
-                    .iter()
-                    .map(|r| r.label())
-                    .collect();
-                let ret_idx = cliphist::ClipRetention::ALL
-                    .iter()
-                    .position(|r| *r == cfg.clip_retention);
-                if let Some(chosen) = draw_segmented_pill(
-                    ui,
-                    &mut self.motion.clip_retention_pill,
-                    &ret_labels,
-                    ret_idx,
-                    Vec2::new(66.0, 26.0),
-                    now,
-                    reduced_motion,
-                ) && let Some(&next_ret) = cliphist::ClipRetention::ALL.get(chosen)
-                    && next_ret != cfg.clip_retention
-                {
-                    cfg.clip_retention = next_ret;
+                // 同步开关行
+                let toggled = ui
+                    .add_enabled_ui(!active_transfer, |ui| {
+                        setting_toggle_row(
+                            ui,
+                            "同步两台电脑的剪贴板",
+                            "关闭后也会暂停复制粘贴式文件传输；更改后会自动重新连接。",
+                            &mut cfg.clipboard,
+                        )
+                    })
+                    .inner;
+                if toggled {
                     *dirty = true;
                 }
-            });
+                if active_transfer {
+                    ui.add_space(6.0);
+                    notice(ui, "文件传输期间暂不能更改剪贴板同步开关。", AMBER);
+                }
+
+                // 保留周期与点击行为栏
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                    ui.label(
+                        RichText::new("普通历史保留")
+                            .font(medium_font(12.5))
+                            .color(muted()),
+                    );
+                    let ret_labels: Vec<&str> = cliphist::ClipRetention::ALL
+                        .iter()
+                        .map(|r| r.label())
+                        .collect();
+                    let ret_idx = cliphist::ClipRetention::ALL
+                        .iter()
+                        .position(|r| *r == cfg.clip_retention);
+                    if let Some(chosen) = draw_segmented_pill(
+                        ui,
+                        &mut self.motion.clip_retention_pill,
+                        &ret_labels,
+                        ret_idx,
+                        Vec2::new(66.0, 26.0),
+                        now,
+                        reduced_motion,
+                    ) && let Some(&next_ret) = cliphist::ClipRetention::ALL.get(chosen)
+                        && next_ret != cfg.clip_retention
+                    {
+                        cfg.clip_retention = next_ret;
+                        *dirty = true;
+                    }
+                });
+            }
 
             // 内联新建常用短语
             if self.clip_adding_phrase {
@@ -518,7 +555,7 @@ impl App {
                     format!("全部 {}", clips.len()),
                     format!("收藏 {pinned_count}"),
                     format!("图片 {image_count}"),
-                    format!("对端 {peer_count}"),
+                    format!("{peer_name} {peer_count}"),
                 ];
                 let filter_refs: Vec<&str> = filter_labels.iter().map(String::as_str).collect();
                 if let Some(chosen) = draw_segmented_pill(
@@ -621,7 +658,12 @@ impl App {
                                         );
                                     }
                                     if entry.from_peer {
-                                        tag_pill(ui, "来自对端", PURPLE, purple_wash());
+                                        tag_pill(
+                                            ui,
+                                            &format!("来自 {peer_name}"),
+                                            PURPLE,
+                                            purple_wash(),
+                                        );
                                     } else if !entry.phrase {
                                         tag_pill(ui, "本机发出", ink(), Color32::WHITE);
                                     }
@@ -866,7 +908,7 @@ impl App {
                     .map(|r| r.name.clone())
             })
             .or_else(|| self.handle.status.peer_address())
-            .unwrap_or_else(|| "对端".into());
+            .unwrap_or_else(|| "另一台".into());
         let recipient = super::status_capsule::truncate_chars(&recipient, 12);
         let mut pending_send: Option<Vec<PathBuf>> = None;
 
@@ -954,7 +996,8 @@ impl App {
                                     if connected
                                         && !item.missing
                                         && !item.is_dir
-                                        && compact_button(ui, "发往对端").clicked()
+                                        && compact_button(ui, &format!("发往 {recipient}"))
+                                            .clicked()
                                     {
                                         pending_send = Some(vec![item.path.clone()]);
                                     }

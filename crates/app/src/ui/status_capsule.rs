@@ -204,7 +204,7 @@ impl CapsuleToast {
     pub(super) fn from_clip(notice: &cliphist::ClipNotice) -> Self {
         Self {
             badge: if notice.from_peer {
-                "来自对端".into()
+                "来自另一台".into()
             } else {
                 "已同步".into()
             },
@@ -612,8 +612,8 @@ impl StatusCapsule {
                 self.preview_locked = true;
                 self.show_toast(
                     CapsuleToast::info(
-                        "来自对端",
-                        "收到对端剪贴板",
+                        "来自另一台",
+                        "收到另一台的剪贴板",
                         "https://github.com/id399-dzx/fesilent-mouse",
                         ACCENT_PURPLE,
                     ),
@@ -1640,7 +1640,7 @@ fn status_accent(snap: &CapsuleSnapshot) -> (Color32, String, Option<String>) {
     }
     match snap.phase {
         ConnectionPhase::Connected => {
-            let name = snap.active_device_name.as_deref().unwrap_or("已连接对端");
+            let name = snap.active_device_name.as_deref().unwrap_or("已连接");
             // F-1081：延迟正常时不显示数字，只在偏高（≥ 30ms）时提醒。
             let rtt = snap
                 .rtt_ms
@@ -2947,7 +2947,7 @@ mod tests {
     fn 微提示倒计时与过期边界正确() {
         let start = Instant::now();
         let toast = CapsuleToast {
-            badge: "来自对端".into(),
+            badge: "来自另一台".into(),
             title: "收到".into(),
             detail: "hello".into(),
             accent: ACCENT_PURPLE,
