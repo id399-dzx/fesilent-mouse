@@ -332,3 +332,4 @@
 | 2026-12-16 | F-1075 胶囊环形徽章 | 按用户设计图把胶囊外设电量改为环形徽章（低电量橙色 + 数字角标），屏幕页电量改两列卡片；verify.sh 全绿 473 测试 | 完成，待真机 | 分支 ui/capsule-rings |
 | 2026-12-16 | F-1076 电量经连接同步 | Mac 收不到 Windows 的 mDNS 广播导致看不到对端外设；用户确认后新增 ALPN v13 PeripheralBattery（0x1C）；verify.sh 全绿 475 测试 | 完成，待两端真机 | 分支 ui/capsule-rings |
 | 2026-12-17 | 合并 main 上的环形徽章与 Windows 改动 | main 另有一版环形徽章（4dbbb4d）与 Windows 性能提交（0efc2c0），与 F-1075 冲突；按用户选择「合在一起」：保留 F-1075 布局，加入 main 版的来源小标、低电量浅橙卡片、有线蓝环闪电；修 main 在 Mac 上编译失败（缺 HasWindowHandle 导入）与仅 Windows 使用的更新器代码在 Mac 上的未使用警告；verify.sh 全绿 479 测试 | 完成，待真机 | 分支 ui/capsule-rings |
+| 2026-12-17 | F-1077 误穿修复 | 两端日志确认 Mac 在 Windows 交还后自己穿过去导致 Windows 被控；推挤蓄力加背离清零、被控进出清零、被控时本机鼠标收回控制权；新增 3 个测试，verify.sh 全绿 482 | 待人工 | 见 git |
