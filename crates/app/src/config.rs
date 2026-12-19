@@ -114,13 +114,30 @@ pub enum CapsuleEdge {
     #[default]
     Top,
     Bottom,
+    Left,
+    Right,
 }
 
 impl CapsuleEdge {
+    pub fn is_vertical(self) -> bool {
+        matches!(self, Self::Left | Self::Right)
+    }
+
+    pub fn opposite(self) -> Self {
+        match self {
+            Self::Top => Self::Bottom,
+            Self::Bottom => Self::Top,
+            Self::Left => Self::Right,
+            Self::Right => Self::Left,
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Top => "屏幕顶部",
             Self::Bottom => "屏幕底部",
+            Self::Left => "屏幕左侧",
+            Self::Right => "屏幕右侧",
         }
     }
 }
@@ -291,6 +308,9 @@ pub struct Config {
     /// 胶囊沿停靠边的水平位置比例（0.0 靠左，0.5 居中，1.0 靠右）。
     #[serde(default = "default_capsule_anchor_x")]
     pub capsule_anchor_x: f32,
+    /// 胶囊停靠的本机显示器名称（None 表示默认主显示器；副屏断开时自动回退主屏）。
+    #[serde(default)]
+    pub capsule_monitor: Option<String>,
     /// 鼠标悬停顶部胶囊时自动展开快捷面板（默认开）。
     #[serde(default = "default_true")]
     pub capsule_hover_expand: bool,
@@ -386,6 +406,7 @@ impl Default for Config {
             capsule_mode: CapsuleMode::AlwaysVisible,
             capsule_edge: CapsuleEdge::Top,
             capsule_anchor_x: default_capsule_anchor_x(),
+            capsule_monitor: None,
             capsule_hover_expand: true,
             capsule_toasts: true,
             keep_awake: false,

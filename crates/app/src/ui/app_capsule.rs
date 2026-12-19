@@ -62,7 +62,7 @@ impl App {
             // SAFETY: 在事件循环回调（主线程、循环活跃）中创建胶囊 GL 上下文。
             match unsafe { status_capsule::StatusCapsule::new(event_loop) } {
                 Ok(mut capsule) => {
-                    let (mode, edge, anchor_x, keep_awake) = self
+                    let (mode, edge, anchor_x, monitor, keep_awake) = self
                         .config
                         .lock()
                         .map(|c| {
@@ -70,6 +70,7 @@ impl App {
                                 c.capsule_mode,
                                 c.capsule_edge,
                                 c.capsule_anchor_x,
+                                c.capsule_monitor.clone(),
                                 c.keep_awake,
                             )
                         })
@@ -77,12 +78,13 @@ impl App {
                             config::CapsuleMode::AlwaysVisible,
                             config::CapsuleEdge::Top,
                             0.5,
+                            None,
                             false,
                         ));
                     if keep_awake && !self.ui_preview {
                         let _ = crate::brightness::set_keep_awake(true);
                     }
-                    capsule.sync_anchor(edge, anchor_x);
+                    capsule.sync_anchor(edge, anchor_x, monitor.as_deref());
                     capsule.sync_mode(mode);
                     if self.ui_preview
                         && let Ok(val) = std::env::var("FESILENT_UI_PREVIEW_CAPSULE")
@@ -228,6 +230,7 @@ impl App {
             mode: cfg.capsule_mode,
             edge: cfg.capsule_edge,
             anchor_x: cfg.capsule_anchor_x,
+            monitor: cfg.capsule_monitor.clone(),
             click_action: cfg.clip_click_action,
             shortcut_label: cfg.capsule_shortcut.label(),
             running: self.handle.is_running(),
@@ -410,7 +413,11 @@ impl App {
                 self.send_shelf_to(_snapshot.peer, paths);
             }
             CapsuleAction::SendBatch(paths) => self.send_shelf_to(_snapshot.peer, paths),
-            CapsuleAction::MoveAnchor { edge, anchor_x } => {
+            CapsuleAction::MoveAnchor {
+                edge,
+                anchor_x,
+                monitor,
+            } => {
                 let mut cfg = self
                     .config
                     .lock()
@@ -418,6 +425,7 @@ impl App {
                     .clone();
                 cfg.capsule_edge = edge;
                 cfg.capsule_anchor_x = anchor_x.clamp(0.05, 0.95);
+                cfg.capsule_monitor = monitor;
                 self.store_config(&cfg);
             }
             CapsuleAction::SetMode(mode) => {
