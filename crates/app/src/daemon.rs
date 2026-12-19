@@ -1697,6 +1697,9 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
                 break;
             }
             _ = hb.tick() => {
+                if heartbeat.outstanding() == 2 {
+                    tracing::info!(target: "mouseshare::app", "心跳：已有两次未响应，再等一秒");
+                }
                 if heartbeat.tick() {
                     tracing::warn!(target: "mouseshare::app", reason = ?DisconnectReason::HeartbeatTimeout, "连续三次无心跳响应");
                     return Err("对端未响应心跳，已释放输入并准备重连。".into());
@@ -1860,6 +1863,10 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
                     }
                     received.message
                 }));
+                // F-1079：对端发来的任何消息都证明连接活着，不只认 Pong。
+                if matches!(r, Ok(Some(_))) {
+                    heartbeat.on_alive();
+                }
                 match r {
                     Ok(Some(Msg::Ping(p))) => {
                         sender.send(&Msg::from(Pong { seq: p.seq, t0: p.t0 }), &mut input_stats).await?;
