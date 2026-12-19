@@ -12,8 +12,9 @@ fi
 
 sample() {
   local fp pool
-  fp="$(footprint "$pid" 2>/dev/null | awk '/phys_footprint:/{print $2; exit}')"
-  pool="$(leaks -autoreleasePools "$pid" 2>/dev/null | awk '/Total entries in autoreleasepools:/{print $NF; exit}')"
+  # leaks 发现泄漏时退出码为 1、footprint 偶尔也非零：只取输出，不让退出码中断脚本。
+  fp="$( (footprint "$pid" 2>/dev/null || true) | awk '/phys_footprint:/{print $2; exit}')"
+  pool="$( (leaks -autoreleasePools "$pid" 2>/dev/null || true) | awk '/Total entries in autoreleasepools:/{print $NF; exit}')"
   echo "${fp:-0} ${pool:-0}"
 }
 
