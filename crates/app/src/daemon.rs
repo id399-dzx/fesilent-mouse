@@ -43,6 +43,8 @@ struct LiveSettings {
     display_offset: f64,
     physical_align: bool,
     physical_align_pos: f64,
+    /// F-1085：首次使用（还没点过「知道了」）时让引擎学习方位，给出建议。
+    side_learning: bool,
 }
 
 /// 本机操作系统（线路编号 ms_proto::OS_*）。
@@ -81,6 +83,7 @@ impl LiveSettings {
             display_offset: c.display_offset,
             physical_align: c.physical_align,
             physical_align_pos: ms_core::physical::normalize_align(c.physical_align_pos),
+            side_learning: !c.onboarding_done,
         }
     }
 
@@ -98,6 +101,7 @@ impl LiveSettings {
         engine.set_scroll_speed(self.scroll_speed);
         engine.set_edge_push(self.edge_push);
         engine.set_return_push(self.return_push);
+        engine.set_side_learning(self.side_learning);
         engine.set_modifier_mode(if self.swap_modifiers {
             ModifierMode::SwapCtrlGui
         } else {
@@ -1819,6 +1823,16 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
                     status.set_auto_lock_reason(None);
                 }
                 status.set_local_locked(engine.local_locked());
+                // F-1085：首次使用时朝别的边持续推，可能是方位设错了，告诉界面给出建议。
+                if let Some(edge) = engine.take_side_hint() {
+                    tracing::info!(target: "mouseshare::engine", ?edge, "方位建议：用户朝非对端方位的边持续推挤");
+                    status.set_side_hint(edge);
+                }
+                // F-1080：推够了却被拦下（锁定 / 仅接收）时告诉界面原因。
+                if let Some(reason) = engine.take_blocked_crossing() {
+                    tracing::info!(target: "mouseshare::engine", ?reason, "穿屏被拦下：已推够距离但未穿越");
+                    status.set_blocked_crossing(reason);
+                }
                 // Phase 3：边缘推挤蓄力光弧（节流：进度变化 >= 3% 或归零时通知 UI）。
                 if let Some((_, pos, tension)) = engine.edge_tension() {
                     if (tension - last_tension).abs() >= 0.03 {

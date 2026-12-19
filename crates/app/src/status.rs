@@ -55,6 +55,8 @@ pub struct ConnStatus {
     disconnects: AtomicU32,
     last_error: Mutex<Option<String>>,
     phase: AtomicU8,
+    /// F-1085：从「已连接」掉进「重连中」的时刻；短暂掉线（< 3 秒）界面仍显示已连接。
+    reconnecting_since: Mutex<Option<std::time::Instant>>,
     control_state: AtomicU8,
     peer_address: Mutex<Option<String>>,
     interactive_pairing: AtomicBool,
@@ -82,6 +84,10 @@ pub struct ConnStatus {
     tension_listener: Mutex<Option<TensionListener>>,
     /// 全屏/按应用自动锁定时记录原因文案（None = 非自动锁定）。
     auto_lock_reason: Mutex<Option<String>>,
+    /// F-1080：最近一次「推够了却被拦下」的原因与时刻，界面取走后清空。
+    blocked_crossing: Mutex<Option<ms_core::engine::BlockedCrossing>>,
+    /// F-1085：引擎给出的方位建议（用户朝哪条边持续推了），界面取走后清空。
+    side_hint: Mutex<Option<ms_proto::Edge>>,
     /// 文件中转架直传队列：界面 → 守护进程（经既有 QUIC 文件流发送）。
     shelf_send_outbox: Mutex<Vec<std::path::PathBuf>>,
     /// 当前会话对端的操作系统（ms_proto::OS_*；未知/旧版对端为 None）。
@@ -145,6 +151,7 @@ impl ConnStatus {
             disconnects: AtomicU32::new(0),
             last_error: Mutex::new(None),
             phase: AtomicU8::new(ConnectionPhase::Idle as u8),
+            reconnecting_since: Mutex::new(None),
             control_state: AtomicU8::new(0),
             peer_address: Mutex::new(None),
             interactive_pairing: AtomicBool::new(false),
@@ -164,6 +171,8 @@ impl ConnStatus {
             capsule_listener: Mutex::new(None),
             tension_listener: Mutex::new(None),
             auto_lock_reason: Mutex::new(None),
+            blocked_crossing: Mutex::new(None),
+            side_hint: Mutex::new(None),
             shelf_send_outbox: Mutex::new(Vec::new()),
             peer_os: Mutex::new(None),
             crossing_mode: Mutex::new(None),
@@ -246,7 +255,38 @@ impl ConnStatus {
     }
 
     pub(crate) fn set_phase(&self, phase: ConnectionPhase) {
+        let previous = self.phase();
+        {
+            let mut since = self
+                .reconnecting_since
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if phase != ConnectionPhase::Reconnecting {
+                *since = None;
+            } else if previous == ConnectionPhase::Connected || since.is_none() {
+                *since = Some(std::time::Instant::now());
+            }
+        }
         self.phase.store(phase as u8, Ordering::Relaxed);
+    }
+
+    /// F-1085：给界面看的连接阶段——重连在 3 秒内恢复就不打扰用户，仍显示「已连接」。
+    pub fn displayed_phase(&self) -> ConnectionPhase {
+        self.displayed_phase_at(std::time::Instant::now())
+    }
+
+    fn displayed_phase_at(&self, now: std::time::Instant) -> ConnectionPhase {
+        let phase = self.phase();
+        if phase == ConnectionPhase::Reconnecting
+            && let Some(since) = *self
+                .reconnecting_since
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+            && now.saturating_duration_since(since) < RECONNECT_QUIET
+        {
+            return ConnectionPhase::Connected;
+        }
+        phase
     }
 
     /// 当前控制权直接来自引擎，不通过按键活动或窗口焦点猜测。
@@ -416,6 +456,35 @@ impl ConnStatus {
         {
             listener(x, y, tension);
         }
+    }
+
+    /// F-1080：守护进程报告一次「推够了却被拦下」。
+    pub fn set_blocked_crossing(&self, reason: ms_core::engine::BlockedCrossing) {
+        *self
+            .blocked_crossing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(reason);
+    }
+
+    /// F-1085：守护进程报告一次方位建议。
+    pub fn set_side_hint(&self, edge: ms_proto::Edge) {
+        *self.side_hint.lock().unwrap_or_else(|e| e.into_inner()) = Some(edge);
+    }
+
+    /// F-1085：界面取走方位建议。
+    pub fn take_side_hint(&self) -> Option<ms_proto::Edge> {
+        self.side_hint
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
+
+    /// F-1080：界面取走待显示的「被拦下」原因。
+    pub fn take_blocked_crossing(&self) -> Option<ms_core::engine::BlockedCrossing> {
+        self.blocked_crossing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
     }
 
     pub fn set_auto_lock_reason(&self, reason: Option<String>) {
@@ -803,8 +872,26 @@ impl Default for ConnStatus {
     }
 }
 
+/// F-1085：重连多久之内界面不提示。
+const RECONNECT_QUIET: std::time::Duration = std::time::Duration::from_secs(3);
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn 短暂重连不提示_超过三秒才显示重连中() {
+        let s = ConnStatus::default();
+        s.set_phase(ConnectionPhase::Connected);
+        s.set_phase(ConnectionPhase::Reconnecting);
+        let now = std::time::Instant::now();
+        assert_eq!(s.displayed_phase_at(now), ConnectionPhase::Connected);
+        assert_eq!(
+            s.displayed_phase_at(now + std::time::Duration::from_secs(4)),
+            ConnectionPhase::Reconnecting
+        );
+        s.set_phase(ConnectionPhase::Connected);
+        assert_eq!(s.displayed_phase(), ConnectionPhase::Connected);
+    }
+
     #[test]
     fn 连接报来的电量优先于广播_新连接清空() {
         let status = ConnStatus::new();

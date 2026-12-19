@@ -65,8 +65,8 @@ impl TrayActivity {
         match self {
             Self::Idle => "Fesilent Mouse · 未连接",
             Self::Connected => "Fesilent Mouse · 已连接，键鼠在本机",
-            Self::Controlling => "Fesilent Mouse · 正在控制对端电脑",
-            Self::Controlled => "Fesilent Mouse · 正被对端电脑控制",
+            Self::Controlling => "Fesilent Mouse · 正在控制另一台电脑",
+            Self::Controlled => "Fesilent Mouse · 正被另一台电脑控制",
         }
     }
 

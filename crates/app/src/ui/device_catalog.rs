@@ -33,6 +33,39 @@ impl App {
         let now = ui.ctx().input(|input| input.time);
         let reduced_motion = self.motion.prefers_reduced_motion(now);
         let transferring = transfers::center().has_active();
+        // F-1082：只保存了一台电脑时，空间排列已经画出这两台，列表收成一行，点「管理」再展开。
+        let expanded_id = egui::Id::new("device_catalog_expanded");
+        let simple = cfg.devices.records.len() == 1 && !self.first_pairing(cfg);
+        let expanded = ui
+            .ctx()
+            .data(|d| d.get_temp::<bool>(expanded_id))
+            .unwrap_or(false);
+        if simple && !expanded {
+            card(ui, "", "", |ui| {
+                ui.allocate_ui_with_layout(
+                    Vec2::new(ui.available_width(), 30.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.label(medium_text("我的设备", 16.0));
+                        ui.label(
+                            RichText::new(format!("本机与「{}」", cfg.devices.records[0].name))
+                                .size(12.5)
+                                .color(muted()),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if text_button(ui, "管理")
+                                .on_hover_text("改名、调整方位与对齐、重新连接或添加设备")
+                                .clicked()
+                            {
+                                ui.ctx().data_mut(|d| d.insert_temp(expanded_id, true));
+                            }
+                        });
+                    },
+                );
+            });
+            return;
+        }
         card(ui, "", "", |ui| {
             // 顶部单行标题栏：左「我的设备」+数量徽标，右「+ 添加设备」紧凑按钮
             ui.allocate_ui_with_layout(
@@ -59,22 +92,20 @@ impl App {
                         if add_resp.clicked() {
                             self.add_saved_device(cfg, dirty);
                         }
-                        if self.first_pairing(cfg) && compact_button(ui, "外设电量").clicked() {
-                            let _ = self.proxy.send_event(UserEvent::OpenCapsuleScreen);
+                        if simple && text_button(ui, "收起").clicked() {
+                            ui.ctx().data_mut(|d| d.insert_temp(expanded_id, false));
                         }
                     });
                 },
             );
-            ui.add_space(2.0);
-            ui.label(
-                RichText::new(if cfg.devices.records.is_empty() {
-                    "点“添加设备”，在两台电脑上核对配对码。"
-                } else {
-                    "点「连接」切换目标；点「编辑」修改名称、方位与对齐。"
-                })
-                .size(12.5)
-                .color(muted()),
-            );
+            if cfg.devices.records.is_empty() {
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new("点「添加设备」，在两台电脑上核对配对码。")
+                        .size(12.5)
+                        .color(muted()),
+                );
+            }
             ui.add_space(10.0);
             self.draw_local_device_row(ui, cfg, dirty);
             ui.add_space(6.0);
@@ -561,7 +592,7 @@ impl App {
             } else if let Some(name) = owners.iter().flatten().next() {
                 format!("淡色方向已有设备（如「{name}」），点它可与本设备互换位置。")
             } else {
-                "对端屏幕在本机的哪一侧，鼠标就从哪条边穿过去。".to_owned()
+                "另一台的屏幕在本机哪一侧，鼠标就从哪条边穿过去。".to_owned()
             };
             ui.add_space(2.0);
             ui.label(RichText::new(hint).size(11.5).color(muted()));
@@ -638,7 +669,8 @@ impl App {
                 }
                 let estimate = screens.is_none() || !selected;
                 let text = if !custom {
-                    "整条边按比例对应：从本机边缘任意位置穿过，都落在对端同一相对位置。".to_owned()
+                    "整条边按比例对应：从本机边缘任意位置穿过，都落在另一台的同一相对位置。"
+                        .to_owned()
                 } else {
                     let dir = match placement.side {
                         Edge::Left | Edge::Right => ("下移", "上移"),
@@ -649,7 +681,7 @@ impl App {
                         Edge::Top | Edge::Bottom => "左端",
                     };
                     if shown.abs() <= 1.0 {
-                        format!("拖动预览里的对端屏幕调整位置 · 两屏{edge}对齐")
+                        format!("拖动预览里另一台的屏幕调整位置 · 两屏{edge}对齐")
                     } else {
                         let (word, value) = if shown > 0.0 {
                             (dir.0, shown)
@@ -657,7 +689,7 @@ impl App {
                             (dir.1, -shown)
                         };
                         format!(
-                            "拖动预览里的对端屏幕调整位置 · 对端比本机{edge}{word} {value:.0} 像素"
+                            "拖动预览里另一台的屏幕调整位置 · 另一台比本机{edge}{word} {value:.0} 像素"
                         )
                     }
                 };

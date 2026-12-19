@@ -173,6 +173,8 @@ const ACCENT_PURPLE: Color32 = Color32::from_rgb(124, 58, 237);
 const ACCENT_GREEN: Color32 = Color32::from_rgb(22, 163, 74);
 const ACCENT_AMBER: Color32 = Color32::from_rgb(217, 119, 6);
 const ACCENT_RED: Color32 = Color32::from_rgb(220, 38, 38);
+/// F-1081：收起胶囊上显示延迟数字的门槛（毫秒）。
+const RTT_NOTICE_MS: u32 = 30;
 const ACCENT_SKY: Color32 = Color32::from_rgb(2, 132, 199);
 
 const fn rgba(r: u8, g: u8, b: u8, a: u8) -> Color32 {
@@ -202,7 +204,7 @@ impl CapsuleToast {
     pub(super) fn from_clip(notice: &cliphist::ClipNotice) -> Self {
         Self {
             badge: if notice.from_peer {
-                "来自对端".into()
+                "来自另一台".into()
             } else {
                 "已同步".into()
             },
@@ -610,8 +612,8 @@ impl StatusCapsule {
                 self.preview_locked = true;
                 self.show_toast(
                     CapsuleToast::info(
-                        "来自对端",
-                        "收到对端剪贴板",
+                        "来自另一台",
+                        "收到另一台的剪贴板",
                         "https://github.com/id399-dzx/fesilent-mouse",
                         ACCENT_PURPLE,
                     ),
@@ -1638,8 +1640,12 @@ fn status_accent(snap: &CapsuleSnapshot) -> (Color32, String, Option<String>) {
     }
     match snap.phase {
         ConnectionPhase::Connected => {
-            let name = snap.active_device_name.as_deref().unwrap_or("已连接对端");
-            let rtt = snap.rtt_ms.map(|ms| format!("{ms}ms"));
+            let name = snap.active_device_name.as_deref().unwrap_or("已连接");
+            // F-1081：延迟正常时不显示数字，只在偏高（≥ 30ms）时提醒。
+            let rtt = snap
+                .rtt_ms
+                .filter(|&ms| ms >= RTT_NOTICE_MS)
+                .map(|ms| format!("{ms}ms"));
             match snap.control_state {
                 ControlState::Remote => (ACCENT_PURPLE, format!("控制 {name}"), rtt),
                 ControlState::Controlled => (ACCENT_SKY, format!("{name} 控制中"), rtt),
@@ -2013,19 +2019,12 @@ fn draw_compact_pill_vertical(
     let mut y = pill.top() + 11.0 + extra_top;
 
     // 1. 顶部彩色环形状态指示器
-    let ring_progress = if snap.phase == ConnectionPhase::Connected {
-        0.78
-    } else if snap.running {
-        0.42
-    } else {
-        0.22
-    };
-    paint_status_ring(
+    // F-1081：静态状态点（旧的不满一圈的环像「加载中」）。
+    paint_status_dot(
         painter,
         Pos2::new(cx, y + 8.0),
-        6.8,
-        ring_progress,
         accent.gamma_multiply(alpha),
+        snap.phase == ConnectionPhase::Connected,
     );
     y += 16.0;
 
@@ -2173,19 +2172,12 @@ fn draw_compact_pill(
 
     // 左侧：BrimDeck 风格的彩色环形状态指示器
     let ring_center = Pos2::new(pill.left() + 18.0, pill.center().y);
-    let ring_progress = if snap.phase == ConnectionPhase::Connected {
-        0.78
-    } else if snap.running {
-        0.42
-    } else {
-        0.22
-    };
-    paint_status_ring(
+    // F-1081：静态状态点（旧的不满一圈的环像「加载中」）。
+    paint_status_dot(
         ui.painter(),
         ring_center,
-        6.5,
-        ring_progress,
         accent.gamma_multiply(alpha),
+        snap.phase == ConnectionPhase::Connected,
     );
 
     // 中部设备名 + 右侧等宽延迟或传输环
@@ -2955,7 +2947,7 @@ mod tests {
     fn 微提示倒计时与过期边界正确() {
         let start = Instant::now();
         let toast = CapsuleToast {
-            badge: "来自对端".into(),
+            badge: "来自另一台".into(),
             title: "收到".into(),
             detail: "hello".into(),
             accent: ACCENT_PURPLE,
