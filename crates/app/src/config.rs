@@ -131,15 +131,6 @@ impl CapsuleEdge {
             Self::Right => Self::Left,
         }
     }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Top => "屏幕顶部",
-            Self::Bottom => "屏幕底部",
-            Self::Left => "屏幕左侧",
-            Self::Right => "屏幕右侧",
-        }
-    }
 }
 
 fn default_capsule_anchor_x() -> f32 {

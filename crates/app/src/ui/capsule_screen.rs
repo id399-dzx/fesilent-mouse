@@ -34,15 +34,8 @@ pub(super) fn draw_screen_deck(
                     .color(c_primary()),
             );
             if snap.displays_loading {
-                ui.label(RichText::new("读取中…").size(11.0).color(c_muted()));
+                ui.label(RichText::new("读取中…").size(11.0).color(c_secondary()));
             }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(
-                    RichText::new(format!("{} · {}", snap.edge.label(), snap.mode.label()))
-                        .size(10.8)
-                        .color(c_muted()),
-                );
-            });
         });
 
         let controllable: Vec<&ms_platform::brightness::DisplayBrightness> = snap
@@ -139,7 +132,7 @@ pub(super) fn draw_screen_deck(
                             }
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if disp.is_external && disp.unsupported.is_none() {
-                                    let label = if is_open { "收起" } else { "高级" };
+                                    let label = if is_open { "收起" } else { "更多" };
                                     if dark_pill_button(ui, label, is_open) {
                                         if is_open {
                                             *expanded_display_id = None;
@@ -179,25 +172,23 @@ pub(super) fn draw_screen_deck(
                                     }
                                 };
                             }
-                            // 快捷亮度档位
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 5.0;
-                                for (preset, tag) in
-                                    [(20u8, "暗光"), (50, "办公"), (75, "清晰"), (100, "高亮")]
-                                {
-                                    let active = cur.abs_diff(preset) <= 3;
-                                    if dark_pill_button(ui, tag, active) {
-                                        out.action = CapsuleAction::DisplayBrightnessRelease {
-                                            id: disp.id.clone(),
-                                            percent: preset,
-                                        };
-                                    }
-                                }
-                            });
-
-                            // 外接显示器高级 DDC/CI 控制：对比度、音量、输入信号源
+                            // F-1081：默认只留一条亮度；档位、对比度、音量、信号源收进「更多」。
                             if is_open && disp.is_external {
                                 ui.add_space(2.0);
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                    for (preset, tag) in
+                                        [(20u8, "暗光"), (50, "办公"), (75, "清晰"), (100, "高亮")]
+                                    {
+                                        let active = cur.abs_diff(preset) <= 3;
+                                        if dark_pill_button(ui, tag, active) {
+                                            out.action = CapsuleAction::DisplayBrightnessRelease {
+                                                id: disp.id.clone(),
+                                                percent: preset,
+                                            };
+                                        }
+                                    }
+                                });
                                 let con = disp.contrast.unwrap_or(50);
                                 ui.horizontal(|ui| {
                                     ui.label(
@@ -213,7 +204,7 @@ pub(super) fn draw_screen_deck(
                                     });
                                 });
                                 if let Some((val, released)) =
-                                    draw_glass_slider(ui, ("con", &disp.id), con, ACCENT_SKY)
+                                    draw_glass_slider(ui, ("con", &disp.id), con, c_blue())
                                 {
                                     out.action = if released {
                                         CapsuleAction::DisplayContrast {
@@ -243,7 +234,7 @@ pub(super) fn draw_screen_deck(
                                     });
                                 });
                                 if let Some((val, released)) =
-                                    draw_glass_slider(ui, ("vol", &disp.id), vol, ACCENT_GREEN)
+                                    draw_glass_slider(ui, ("vol", &disp.id), vol, c_blue())
                                 {
                                     out.action = if released {
                                         CapsuleAction::DisplayVolume {
@@ -298,16 +289,11 @@ pub(super) fn draw_screen_deck(
         });
     });
 
-    // ── 右栏：屏幕快捷功能 + 跨机外设电量 ──
+    // ── 右栏：屏幕快捷操作 + 外设电量（F-1081：电量改为紧凑列表，一屏放得下） ──
     ui.scope_builder(egui::UiBuilder::new().max_rect(right_rect), |ui| {
-        ui.spacing_mut().item_spacing.y = 7.0;
-        ui.label(
-            RichText::new("屏幕工具")
-                .font(medium_font(14.0))
-                .color(c_primary()),
-        );
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+        ui.spacing_mut().item_spacing.y = 6.0;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
             if dark_pill_button(
                 ui,
                 if snap.keep_awake {
@@ -325,7 +311,7 @@ pub(super) fn draw_screen_deck(
             }
         });
 
-        ui.add_space(4.0);
+        ui.add_space(2.0);
         let sep_y = ui.cursor().min.y;
         ui.painter().line_segment(
             [
@@ -337,42 +323,27 @@ pub(super) fn draw_screen_deck(
         ui.add_space(4.0);
 
         ui.horizontal(|ui| {
-            if !snap.peripherals_loading && dark_pill_button(ui, "刷新电量", false) {
-                out.action = CapsuleAction::RefreshBatteries;
-            }
-            ui.label(
-                RichText::new(if let Some(name) = &snap.active_device_name {
-                    format!("本机 + {}", truncate_chars(name, 12))
-                } else {
-                    "本机".into()
-                })
-                .size(11.)
-                .color(c_muted()),
-            );
-        });
-        ui.horizontal(|ui| {
             ui.label(
                 RichText::new("外设电量")
                     .font(medium_font(14.0))
                     .color(c_primary()),
             );
             if snap.peripherals_loading {
-                ui.label(RichText::new("扫描中…").size(10.8).color(c_muted()));
+                ui.label(RichText::new("读取中…").size(11.0).color(c_secondary()));
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if !snap.peripherals_loading
-                    && let Some(read) = snap.local_read
-                {
-                    let minutes = read.elapsed().as_secs() / 60;
-                    ui.label(
-                        RichText::new(if minutes == 0 {
-                            "本机刚读取".to_string()
-                        } else {
-                            format!("本机 {minutes} 分钟前")
-                        })
-                        .size(10.5)
-                        .color(c_muted()),
-                    );
+                if !snap.peripherals_loading {
+                    let resp = dark_pill_button_response(ui, "刷新");
+                    let hint = match snap.local_read {
+                        Some(read) if read.elapsed().as_secs() >= 60 => {
+                            format!("本机 {} 分钟前读取", read.elapsed().as_secs() / 60)
+                        }
+                        Some(_) => "本机刚读取".to_string(),
+                        None => "重新读取外设电量".to_string(),
+                    };
+                    if resp.on_hover_text(hint).clicked() {
+                        out.action = CapsuleAction::RefreshBatteries;
+                    }
                 }
             });
         });
@@ -383,27 +354,20 @@ pub(super) fn draw_screen_deck(
                 RichText::new(if snap.peripherals_loading {
                     "正在读取无线外设电量…"
                 } else {
-                    "暂未检测到无线外设；连接插有无线键鼠的对端后将自动同步"
+                    "没有读到无线外设的电量。连接后，另一台电脑的键鼠电量也会显示在这里。"
                 })
                 .size(11.5)
-                .color(c_muted()),
+                .color(c_secondary()),
             );
         } else {
             egui::ScrollArea::vertical()
                 .id_salt("capsule_periph_scroll")
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    // 方案 A：两列环形卡片，鼠标停上去看设备全名与来源。
-                    let gap = 8.0;
-                    let w = ((ui.available_width() - gap) / 2.0).floor().max(80.0);
-                    for row in snap.peripherals.chunks(2) {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = gap;
-                            for p in row {
-                                draw_peripheral_card(ui, Vec2::new(w, 88.0), p);
-                            }
-                        });
-                        ui.add_space(gap - ui.spacing().item_spacing.y);
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    let w = ui.available_width();
+                    for p in &snap.peripherals {
+                        draw_peripheral_row(ui, w, p, snap.active_device_name.as_deref());
                     }
                 });
         }

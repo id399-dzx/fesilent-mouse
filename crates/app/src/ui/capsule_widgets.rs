@@ -3,6 +3,15 @@
 use super::*;
 
 pub(super) fn dark_pill_button(ui: &mut egui::Ui, label: &str, primary: bool) -> bool {
+    dark_pill_button_inner(ui, label, primary).clicked()
+}
+
+/// 同 [`dark_pill_button`]，返回完整响应（用于加悬停说明）。
+pub(super) fn dark_pill_button_response(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    dark_pill_button_inner(ui, label, false)
+}
+
+fn dark_pill_button_inner(ui: &mut egui::Ui, label: &str, primary: bool) -> egui::Response {
     let (bg, fg, stroke) = if primary {
         (
             rgba(79, 70, 229, 32),
@@ -24,7 +33,6 @@ pub(super) fn dark_pill_button(ui: &mut egui::Ui, label: &str, primary: bool) ->
             .min_size(Vec2::new(0.0, 22.0)),
     )
     .on_hover_cursor(egui::CursorIcon::PointingHand)
-    .clicked()
 }
 
 pub(super) fn icon_button(
@@ -99,6 +107,21 @@ pub(super) fn paint_status_ring(
     }
     if pts.len() >= 2 {
         painter.add(egui::Shape::line(pts, Stroke::new(2.2_f32, color)));
+    }
+}
+
+/// 收起胶囊左侧的连接状态点（F-1081）：已连接为实心点加柔光，未连接为空心圈。
+pub(super) fn paint_status_dot(
+    painter: &egui::Painter,
+    center: Pos2,
+    color: Color32,
+    connected: bool,
+) {
+    if connected {
+        painter.circle_filled(center, 7.5, color.gamma_multiply(0.18));
+        painter.circle_filled(center, 4.2, color);
+    } else {
+        painter.circle_stroke(center, 4.2, Stroke::new(1.8_f32, color));
     }
 }
 
@@ -433,55 +456,39 @@ pub(super) fn draw_compact_peripheral(
 /// 收起胶囊上每个环形徽章占的边长。
 pub(super) const COMPACT_RING_SIZE: f32 = 22.0;
 
-/// 「外设电量」面板里的一张设备卡：环 + 百分比（或「有线」）+ 设备名。
-pub(super) fn draw_peripheral_card(ui: &mut egui::Ui, size: Vec2, p: &CapsulePeripheral) {
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
+/// 胶囊「屏幕与外设」页的外设电量行（F-1081）：小圆环 + 设备名 + 来源 + 读数，
+/// 一行 34 像素，面板里能完整放下 5～6 个外设，不再用大卡片截断。
+pub(super) fn draw_peripheral_row(
+    ui: &mut egui::Ui,
+    width: f32,
+    p: &CapsulePeripheral,
+    peer_name: Option<&str>,
+) {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 34.0), Sense::hover());
     let painter = ui.painter();
-    // 低电量整张卡片浅橙底 + 橙色描边（合入 main 版设计）。
     let low = !p.wired && p.percent.is_some_and(|v| v <= LOW_BATTERY);
-    let (fill, border) = if low {
-        (
-            RING_ORANGE.gamma_multiply(0.08),
-            RING_ORANGE.gamma_multiply(0.45),
-        )
-    } else {
-        (c_glass_chip(false), c_hairline())
-    };
-    painter.rect(
-        rect,
-        12.0,
-        fill,
-        Stroke::new(1.0_f32, border),
-        egui::StrokeKind::Inside,
-    );
+    if low {
+        painter.rect_filled(rect, 9.0, RING_ORANGE.gamma_multiply(0.10));
+    } else if resp.hovered() {
+        painter.rect_filled(rect, 9.0, c_glass_chip(true));
+    }
     let alpha = if p.stale { 0.55 } else { 1.0 };
-    // 右上角来源小标：本机 / 对端（旧读数灰色）。
-    let tag = match (p.from_peer, p.stale) {
-        (false, false) => "本机",
-        (true, false) => "对端",
-        (false, true) => "旧值",
-        (true, true) => "对端·旧",
-    };
-    painter.text(
-        rect.right_top() + Vec2::new(-8.0, 8.0),
-        egui::Align2::RIGHT_TOP,
-        tag,
-        egui::FontId::proportional(9.2),
-        if p.stale {
-            c_muted()
-        } else {
-            c_blue().gamma_multiply(0.85)
-        },
-    );
-    let kind = kind_of(&p.name);
-    let ring_c = Pos2::new(rect.center().x, rect.top() + 28.0);
+    let ring_c = Pos2::new(rect.left() + 17.0, rect.center().y);
     paint_battery_ring(
-        painter, ring_c, 17.0, 3.0, p.percent, p.wired, kind, 1.45, alpha,
+        painter,
+        ring_c,
+        10.5,
+        2.2,
+        p.percent,
+        p.wired,
+        kind_of(&p.name),
+        0.95,
+        alpha,
     );
     let (value, col) = match p.percent {
-        _ if p.wired => ("有线".to_string(), c_primary()),
+        _ if p.wired => ("有线".to_string(), c_secondary()),
         Some(v) => (
-            format!("{}{v}%", if p.estimated { "约" } else { "" }),
+            format!("{}{v}%", if p.estimated { "约 " } else { "" }),
             if v <= LOW_BATTERY {
                 RING_ORANGE
             } else {
@@ -490,27 +497,72 @@ pub(super) fn draw_peripheral_card(ui: &mut egui::Ui, size: Vec2, p: &CapsulePer
         ),
         None => ("—".to_string(), c_muted()),
     };
-    painter.text(
-        Pos2::new(rect.center().x, rect.top() + 59.0),
-        egui::Align2::CENTER_CENTER,
-        value,
-        medium_font(13.0),
-        col.gamma_multiply(alpha),
+    let value_galley = painter.layout_no_wrap(value, medium_font(12.5), col.gamma_multiply(alpha));
+    let value_w = value_galley.size().x;
+    painter.galley(
+        Pos2::new(
+            rect.right() - 8.0 - value_w,
+            rect.center().y - value_galley.size().y / 2.0,
+        ),
+        value_galley,
+        col,
     );
-    painter.text(
-        Pos2::new(rect.center().x, rect.top() + 75.0),
-        egui::Align2::CENTER_CENTER,
-        truncate_chars(&p.name, 14),
-        egui::FontId::proportional(10.5),
-        c_muted().gamma_multiply(alpha),
-    );
-    let source = match (p.from_peer, p.stale) {
-        (false, false) => "本机",
-        (true, false) => "对端",
-        (false, true) => "本机 · 上次读数",
-        (true, true) => "对端 · 上次读数",
+    let source = match (p.from_peer, peer_name) {
+        (true, Some(name)) => truncate_chars(name, 10),
+        (true, None) => "另一台".to_string(),
+        (false, _) => "本机".to_string(),
     };
-    resp.on_hover_text(format!("{} · {source}", p.name));
+    let source = if p.stale {
+        format!("{source} · 上次读数")
+    } else {
+        source
+    };
+    let text_left = rect.left() + 34.0;
+    let name_w = rect.right() - 8.0 - value_w - 10.0 - text_left;
+    painter.text(
+        Pos2::new(text_left, rect.center().y - 7.0),
+        egui::Align2::LEFT_CENTER,
+        fit_to_width(painter, &p.name, medium_font(12.0), name_w),
+        medium_font(12.0),
+        c_primary().gamma_multiply(alpha),
+    );
+    painter.text(
+        Pos2::new(text_left, rect.center().y + 8.0),
+        egui::Align2::LEFT_CENTER,
+        source,
+        egui::FontId::proportional(10.0),
+        c_secondary().gamma_multiply(alpha),
+    );
+    resp.on_hover_text(&p.name);
+}
+
+/// 按实际像素宽度截断文字（超出时末尾加「…」）。
+pub(super) fn fit_to_width(
+    painter: &egui::Painter,
+    text: &str,
+    font: egui::FontId,
+    max_w: f32,
+) -> String {
+    let width = |s: &str| {
+        painter
+            .layout_no_wrap(s.to_owned(), font.clone(), Color32::WHITE)
+            .size()
+            .x
+    };
+    if width(text) <= max_w {
+        return text.to_owned();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut n = chars.len();
+    while n > 1 {
+        n -= 1;
+        let head: String = chars[..n].iter().collect();
+        let candidate = format!("{}…", head.trim_end());
+        if width(&candidate) <= max_w {
+            return candidate;
+        }
+    }
+    "…".to_owned()
 }
 
 /// 设备类别图标（基准约 12 像素，`s` 为放大倍数；卡片里用 1.45 倍）：鼠标、键盘、耳机、手柄、其他（电池）。
