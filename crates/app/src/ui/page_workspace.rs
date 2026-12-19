@@ -286,12 +286,6 @@ impl App {
                                 .set_local_locked(!self.handle.status.local_locked());
                         }
                     }
-                    if secondary_button(ui, "外设电量")
-                        .on_hover_text("打开屏幕与外设，查看本机和对端电量")
-                        .clicked()
-                    {
-                        let _ = self.proxy.send_event(UserEvent::OpenCapsuleScreen);
-                    }
                     if let Some(address) = self.handle.status.peer_address() {
                         if !compact {
                             ui.label(RichText::new(address).small().monospace().color(muted()));

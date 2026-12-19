@@ -626,7 +626,9 @@ if self.section!=Section::Connection && (self.section!=Section::Sharing){
                 .handle
                 .status
                 .rtt_ms()
-                .map(|rtt| format!(" · {rtt} ms"))
+                // F-1082：延迟正常时只写「已连接」，偏高才显示数字。
+                .filter(|&rtt| rtt >= 30)
+                .map(|rtt| format!(" · 延迟 {rtt} ms"))
                 .unwrap_or_default();
             (GREEN, format!("已连接{suffix}"))
         } else if running {
@@ -957,16 +959,20 @@ if self.section!=Section::Connection && (self.section!=Section::Sharing){
                                 }
                             }
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{} 切换 · {} 锁定",
-                                        cfg.switch_shortcut.label(),
-                                        cfg.lock_shortcut.label()
-                                    ))
-                                    .monospace()
-                                    .size(12.0)
-                                    .color(muted()),
+                                let keys = format!(
+                                    "{} 切换 · {} 锁定",
+                                    cfg.switch_shortcut.label(),
+                                    cfg.lock_shortcut.label()
                                 );
+                                // F-1082：熟悉之后（点过「知道了」）底栏只留一个「快捷键」，悬停再看。
+                                if cfg.onboarding_done {
+                                    ui.label(RichText::new("快捷键").size(12.0).color(muted()))
+                                        .on_hover_text(keys);
+                                } else {
+                                    ui.label(
+                                        RichText::new(keys).monospace().size(12.0).color(muted()),
+                                    );
+                                }
                             });
                         },
                     );
