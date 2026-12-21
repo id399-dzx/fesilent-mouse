@@ -7,7 +7,7 @@
 //! 运行需"辅助功能"授权（H-1）：未授权时 `CGEventTapCreate` 返回 NULL，
 //! 系统弹出授权窗，本函数返回 `PermissionDenied`。
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -77,6 +77,11 @@ unsafe extern "C" {
     fn CGAssociateMouseAndMouseCursorPosition(connected: bool) -> i32;
     fn CGDisplayHideCursor(display: u32) -> i32;
     fn CGDisplayShowCursor(display: u32) -> i32;
+    fn CGWarpMouseCursorPosition(point: CGPoint) -> i32;
+    // 私有但长期稳定的 WindowServer 接口（Barrier / Deskflow 同样使用）：
+    // 允许后台（托盘）程序隐藏光标。不设置时 CGDisplayHideCursor 返回成功却不生效。
+    fn _CGSDefaultConnection() -> i32;
+    fn CGSSetConnectionProperty(cid: i32, target: i32, key: CFStringRef, value: CFTypeRef) -> i32;
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -97,6 +102,12 @@ unsafe extern "C" {
     fn CFRunLoopStop(rl: CFRunLoopRef);
     fn CFMachPortInvalidate(port: CFMachPortRef);
     fn CFRelease(cf: CFTypeRef);
+    fn CFStringCreateWithCString(
+        alloc: CFAllocatorRef,
+        c_str: *const std::ffi::c_char,
+        encoding: u32,
+    ) -> CFStringRef;
+    static kCFBooleanTrue: CFTypeRef;
     static kCFRunLoopCommonModes: CFStringRef;
     static kCFRunLoopDefaultMode: CFStringRef;
 }
@@ -104,6 +115,34 @@ unsafe extern "C" {
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
     fn AXIsProcessTrusted() -> bool;
+}
+
+/// F-1086：允许本（托盘后台）进程隐藏光标。返回 WindowServer 错误码，0 为成功。
+pub(crate) fn allow_background_cursor_hide() -> i32 {
+    const UTF8: u32 = 0x0800_0100; // kCFStringEncodingUTF8
+    // SAFETY: 以静态 C 字符串创建 CFString，用后释放；连接号来自本进程默认连接，
+    // kCFBooleanTrue 为 CF 常量。均为标量/CF 对象参数，无别名要求。
+    unsafe {
+        let key =
+            CFStringCreateWithCString(std::ptr::null(), c"SetsCursorInBackground".as_ptr(), UTF8);
+        if key.is_null() {
+            return -1;
+        }
+        let cid = _CGSDefaultConnection();
+        let err = CGSSetConnectionProperty(cid, cid, key, kCFBooleanTrue);
+        CFRelease(key);
+        err
+    }
+}
+
+/// F-1086：控制另一台期间，本机光标离开冻结点超过这么多点即视为「冻结失效」。
+const DRIFT_PX: f64 = 2.0;
+/// 冻结失效时重新冻结的最短间隔（拉回光标会让系统短暂吞掉本机移动，不能每帧做）。
+const REFREEZE_GAP_MS: u64 = 200;
+
+/// 冻结点与当前光标位置相距是否超过 [`DRIFT_PX`]。
+fn cursor_drifted(park: (f64, f64), now: (f64, f64)) -> bool {
+    (now.0 - park.0).hypot(now.1 - park.1) > DRIFT_PX
 }
 
 /// 关心的事件掩码：键盘 + flagsChanged + 各类鼠标 + 滚轮。
@@ -138,6 +177,75 @@ struct Context {
     failed: Arc<AtomicBool>,
     port: CFMachPortRef,
     start: Instant,
+    /// F-1086：grab 期间光标应停住的位置（grab 后第一次移动时记下）。
+    park: Cell<Option<(f64, f64)>>,
+    /// grab 开关变过：下一次事件须重新记冻结点（每次进入另一台时光标位置不同）。
+    park_reset: Arc<AtomicBool>,
+    /// 本次 grab 已记录过「冻结失效」日志。
+    drift_logged: Cell<bool>,
+    /// 上次重新冻结的时刻（毫秒，相对 `start`）。
+    last_refreeze_ms: Cell<Option<u64>>,
+}
+
+impl Context {
+    /// F-1086：grab 期间本机光标本应不动。若系统恢复了鼠标与光标的关联（用户看到两台的光标
+    /// 同时在动、察觉不到自己正控制另一台），重新解除关联并把光标拉回冻结点。
+    fn keep_cursor_parked(&self, etype: u32, fields: &RawFields) {
+        if !matches!(
+            etype,
+            ev_type::MOUSE_MOVED
+                | ev_type::LEFT_MOUSE_DRAGGED
+                | ev_type::RIGHT_MOUSE_DRAGGED
+                | ev_type::OTHER_MOUSE_DRAGGED
+        ) {
+            return;
+        }
+        let now = (fields.abs_x, fields.abs_y);
+        let Some(park) = self.park.get() else {
+            self.park.set(Some(now));
+            return;
+        };
+        if !cursor_drifted(park, now) {
+            return;
+        }
+        let now_ms = self.start.elapsed().as_millis() as u64;
+        if self
+            .last_refreeze_ms
+            .get()
+            .is_some_and(|last| now_ms.saturating_sub(last) < REFREEZE_GAP_MS)
+        {
+            return;
+        }
+        self.last_refreeze_ms.set(Some(now_ms));
+        // SAFETY: 标量参数的 CoreGraphics 调用，在 tap 线程内调用无别名要求。
+        let (assoc, warp) = unsafe {
+            (
+                CGAssociateMouseAndMouseCursorPosition(false),
+                CGWarpMouseCursorPosition(CGPoint {
+                    x: park.0,
+                    y: park.1,
+                }),
+            )
+        };
+        if !self.drift_logged.replace(true) {
+            tracing::warn!(
+                target: "mouseshare::mac",
+                park_x = park.0,
+                park_y = park.1,
+                now_x = now.0,
+                now_y = now.1,
+                assoc,
+                warp,
+                "控制另一台期间本机光标仍在移动：已重新冻结并拉回（F-1086）"
+            );
+        }
+    }
+
+    fn release_park(&self) {
+        self.park.set(None);
+        self.drift_logged.set(false);
+        self.last_refreeze_ms.set(None);
+    }
 }
 
 /// 提取原始字段。
@@ -229,10 +337,15 @@ extern "C" fn tap_callback(
             if let Ok(mut sink) = ctx.sink.try_borrow_mut() {
                 (sink)(ev);
             }
+            if ctx.park_reset.swap(false, Ordering::AcqRel) {
+                ctx.release_park();
+            }
             if ctx.grab.load(Ordering::Acquire) {
+                ctx.keep_cursor_parked(etype, &fields);
                 // grab：吞掉事件，本机不响应
                 return std::ptr::null_mut();
             }
+            ctx.release_park();
             event
         }
         Decoded::TapDisabled { by_timeout } => {
@@ -268,6 +381,7 @@ extern "C" fn tap_callback(
 
 pub struct MacCapture {
     grab: Arc<AtomicBool>,
+    park_reset: Arc<AtomicBool>,
     failed: Arc<AtomicBool>,
     stop_requested: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
@@ -278,6 +392,7 @@ impl MacCapture {
     pub fn new() -> Self {
         Self {
             grab: Arc::new(AtomicBool::new(false)),
+            park_reset: Arc::new(AtomicBool::new(false)),
             failed: Arc::new(AtomicBool::new(false)),
             stop_requested: Arc::new(AtomicBool::new(false)),
             thread: None,
@@ -307,6 +422,7 @@ impl InputCapture for MacCapture {
         self.stop_requested.store(false, Ordering::Release);
 
         let grab_flag = Arc::clone(&self.grab);
+        let park_reset_flag = Arc::clone(&self.park_reset);
         let failed_flag = Arc::clone(&self.failed);
         let stop_requested = Arc::clone(&self.stop_requested);
 
@@ -330,6 +446,10 @@ impl InputCapture for MacCapture {
                     failed: failed_flag,
                     port: std::ptr::null_mut(),
                     start: Instant::now(),
+                    park: Cell::new(None),
+                    park_reset: park_reset_flag,
+                    drift_logged: Cell::new(false),
+                    last_refreeze_ms: Cell::new(None),
                 });
                 let ctx_ptr = (&mut *ctx as *mut Context) as *mut c_void;
 
@@ -414,6 +534,7 @@ impl InputCapture for MacCapture {
     }
 
     fn set_grab(&mut self, grab: bool) -> Result<()> {
+        self.park_reset.store(true, Ordering::Release);
         self.grab.store(grab, Ordering::Release);
         Ok(())
     }
@@ -447,6 +568,12 @@ impl InputCapture for MacCapture {
         // 注：warp 到屏幕中心并按帧重置的完整实现属 T-105（TECH-REVIEW B-1）。
         if on == self.confined {
             return Ok(());
+        }
+        if on {
+            let err = allow_background_cursor_hide();
+            if err != 0 {
+                tracing::warn!(target: "mouseshare::mac", err, "允许后台隐藏光标失败：控制另一台时本机光标可能仍可见");
+            }
         }
         // SAFETY: 均为无参数/标量的 CoreGraphics 调用，无别名要求。
         // 恢复时两项都尝试，不能因恢复鼠标关联失败就跳过显示光标。
@@ -485,6 +612,18 @@ impl Drop for MacCapture {
 mod tests {
     #![allow(clippy::expect_used)] // 测试断言；不执行真实 tap 捕获或光标隐藏。
     use super::*;
+
+    #[test]
+    fn 冻结点偏移超过两点才算冻结失效() {
+        assert!(!cursor_drifted((100.0, 100.0), (101.0, 101.0)));
+        assert!(cursor_drifted((100.0, 100.0), (103.0, 100.0)));
+        assert!(cursor_drifted((100.0, 100.0), (100.0, 97.0)));
+    }
+
+    #[test]
+    fn 允许后台隐藏光标的接口可调用() {
+        assert_eq!(allow_background_cursor_hide(), 0, "WindowServer 接受该属性");
+    }
 
     #[test]
     fn 停止捕获必定解除grab并允许重复停止() {

@@ -1660,16 +1660,18 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
                     if let Some(why) = reason {
                         if !auto_locked {
                             auto_locked = true;
+                            tracing::info!(target: "mouseshare::app", reason = %why, "自动锁定：只拦本机穿出，另一台仍可进入");
                             status.set_auto_lock_reason(Some(why));
-                            let out = engine.set_local_lock(true);
+                            let out = engine.set_auto_lock(true);
                             apply(out, &mut capture, &mut inject, &mut sender, &mut key_stats, &mut input_stats, status).await?;
                             status.set_local_locked(engine.local_locked());
                             status.set_control_state(engine.state());
                         }
                     } else if auto_locked {
                         auto_locked = false;
+                        tracing::info!(target: "mouseshare::app", "自动锁定解除");
                         status.set_auto_lock_reason(None);
-                        let out = engine.set_local_lock(false);
+                        let out = engine.set_auto_lock(false);
                         apply(out, &mut capture, &mut inject, &mut sender, &mut key_stats, &mut input_stats, status).await?;
                         status.set_local_locked(engine.local_locked());
                         status.set_control_state(engine.state());
@@ -1727,7 +1729,13 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
                     if cur.side != live.side || cur.display_offset != live.display_offset || cur.no_takeover != live.no_takeover {
                         let out = engine.set_local_lock(true);
                         apply(out, &mut capture, &mut inject, &mut sender, &mut key_stats, &mut input_stats, status).await?;
-                        engine.set_local_lock(status.local_locked());
+                        // 恢复原锁定状态，并保留它是自动还是手动（F-1086：两者对另一台进入的处理不同）。
+                        engine.set_local_lock(false);
+                        if auto_locked {
+                            engine.set_auto_lock(true);
+                        } else if status.local_locked() {
+                            engine.set_local_lock(true);
+                        }
                     }
                     cur.apply(&mut engine);
                     inject.set_smooth_scroll(cur.smooth_scroll);

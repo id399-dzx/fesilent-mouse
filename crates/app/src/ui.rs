@@ -2526,6 +2526,12 @@ fn blocked_crossing_notice(
             "到「使用偏好 → 控制方式」改为双向互控".into(),
             2,
         ),
+        BlockedCrossing::PeerRefused => (
+            "进不去".into(),
+            "另一台暂时不让进入".into(),
+            "它可能已锁定（在那台解锁），或正有人用它的鼠标；往回移一点再推即可重试".into(),
+            2,
+        ),
     }
 }
 
@@ -2555,6 +2561,8 @@ mod tests {
         assert!(detail.contains("游戏") && detail.contains("自动恢复"));
         let (_, _, detail, _) = blocked_crossing_notice(BlockedCrossing::ReceiveOnly, None, "");
         assert!(detail.contains("控制方式"), "要告诉用户去哪里改");
+        let (_, title, detail, _) = blocked_crossing_notice(BlockedCrossing::PeerRefused, None, "");
+        assert!(title.contains("不让进入") && detail.contains("解锁") && detail.contains("往回移"));
     }
 
     #[test]
