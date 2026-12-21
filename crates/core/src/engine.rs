@@ -30,6 +30,8 @@ pub enum BlockedCrossing {
     Locked,
     /// 本机设为「仅接收」，不能主动控制对端。
     ReceiveOnly,
+    /// 刚进入就被另一台退回（F-1086：它已手动锁定，或有人正用它的鼠标）。
+    PeerRefused,
 }
 
 /// 引擎一次处理的输出。
@@ -52,6 +54,8 @@ const AWAY_RESET_PX: f64 = 2.0;
 const CONTROLLED_TAKEBACK_PX: f64 = 120.0;
 /// F-1080：关闭推挤阈值时，被拦下的推挤要累计这么多像素才报原因。
 const BLOCKED_PUSH_PX: f64 = 40.0;
+/// F-1086：进入对端后转发不到这么多次移动就被退回，视为「对端不让进」。
+const REFUSED_ENTRY_MOVES: u32 = 30;
 /// F-1085：朝非对端方位的边累计推这么多像素，才给出方位建议（刻意推，而不是碰到）。
 const SIDE_HINT_PX: f64 = 120.0;
 
@@ -122,6 +126,14 @@ pub struct Engine {
     blocked_push_accum: f64,
     /// F-1080：最近一次「推够了却被拦下」的原因，界面取走后清空。
     blocked: Option<BlockedCrossing>,
+    /// F-1086：本次贴边已报过「被拦下」，离开边缘前不再重复报。
+    blocked_reported: bool,
+    /// F-1086：当前锁定来自自动锁定（只拦本机穿出，不拒绝对端进入）。
+    auto_lock: bool,
+    /// F-1086：刚被对端退回；须先往回移一点才重新蓄力，避免贴边反复进出。
+    entry_rearm: bool,
+    /// F-1086：本次进入对端后已转发的移动次数。
+    remote_moves: u32,
     /// F-1085：首次使用时学习方位——朝非对端方位的边持续推挤，报出那条边作为建议。
     side_learning: bool,
     side_probe: Option<(proto::Edge, f64)>,
@@ -173,6 +185,10 @@ impl Engine {
             controlled_local_net: (0.0, 0.0),
             blocked_push_accum: 0.0,
             blocked: None,
+            blocked_reported: false,
+            auto_lock: false,
+            entry_rearm: false,
+            remote_moves: 0,
             side_learning: false,
             side_probe: None,
             side_hint: None,
@@ -342,6 +358,7 @@ impl Engine {
     /// 临时锁定立即退出控制关系，同时通知对端释放。解锁后需重新推挤。
     pub fn set_local_lock(&mut self, locked: bool) -> EngineOut {
         self.local_locked = locked;
+        self.auto_lock = false;
         self.edge_push_accum = 0.0;
         self.return_push_accum = 0.0;
         if locked {
@@ -349,6 +366,22 @@ impl Engine {
         } else {
             EngineOut::default()
         }
+    }
+
+    /// F-1086：自动锁定（前台全屏 / 指定应用）。只拦本机主动穿出，不改变当前控制关系，
+    /// 也不拒绝另一台推进来——那边的人推过来就是想用这台。手动锁定仍走 `set_local_lock`。
+    pub fn set_auto_lock(&mut self, locked: bool) -> EngineOut {
+        if locked {
+            if !self.local_locked {
+                self.local_locked = true;
+                self.auto_lock = true;
+                self.edge_push_accum = 0.0;
+            }
+        } else if self.auto_lock {
+            self.local_locked = false;
+            self.auto_lock = false;
+        }
+        EngineOut::default()
     }
 
     fn return_local(&mut self) -> EngineOut {
@@ -511,6 +544,7 @@ impl Engine {
         if let InputEvent::MouseMove { dx, dy, ax, ay } = ev {
             // LOCAL 用绝对光标位置判边缘（比累积位移可靠）
             self.local_pos = clamp_to_rect(&self.own_rect, Point { x: ax, y: ay });
+            self.remote_moves = 0;
             // 从属端：不主动发起控制对端（单向主从）；锁定时同样不穿屏。
             // F-1080：此时用户仍朝边缘推够距离，记下原因，让界面说明为什么穿不过去。
             let blocked = if self.local_locked {
@@ -523,6 +557,15 @@ impl Engine {
             if let Some(reason) = blocked {
                 self.track_blocked_push(reason, dx, dy);
                 return;
+            }
+            // F-1086：刚被对端退回，往回移一点之前不重新蓄力。
+            if self.entry_rearm {
+                if push_toward(self.layout.peer_position, -dx, -dy) > AWAY_RESET_PX {
+                    self.entry_rearm = false;
+                } else {
+                    self.edge_push_accum = 0.0;
+                    return;
+                }
             }
             let Some(mut info) = detect_exit(
                 &self.own_rect,
@@ -614,6 +657,7 @@ impl Engine {
         };
         match ev {
             InputEvent::MouseMove { dx, dy, .. } => {
+                self.remote_moves = self.remote_moves.saturating_add(1);
                 // 按两端逻辑像素换算，跨屏后光标速度与本机一致；交还推挤仍按本机单位累计。
                 let f = shadow.apply_delta(dx * self.motion_scale, dy * self.motion_scale);
                 self.motion_seq = f.seq;
@@ -768,6 +812,10 @@ impl Engine {
             || push_toward(self.layout.peer_position, -dx, -dy) > AWAY_RESET_PX
         {
             self.blocked_push_accum = 0.0;
+            self.blocked_reported = false;
+            return;
+        }
+        if self.blocked_reported {
             return;
         }
         self.blocked_push_accum += push_toward(self.layout.peer_position, dx, dy);
@@ -778,6 +826,7 @@ impl Engine {
         };
         if self.blocked_push_accum >= need {
             self.blocked_push_accum = 0.0;
+            self.blocked_reported = true;
             self.blocked = Some(reason);
         }
     }
@@ -793,7 +842,7 @@ impl Engine {
         let mut out = EngineOut::default();
         match msg {
             Msg::EnterScreen(e) => {
-                if self.local_locked {
+                if self.local_locked && !self.auto_lock {
                     out.to_peer.push(signal_to_msg(Signal::ReleaseAll));
                     out.to_peer.push(signal_to_msg(Signal::LeaveScreen));
                     return out;
@@ -828,6 +877,20 @@ impl Engine {
                     state = ?self.machine.state(),
                     "收到对端 LeaveScreen → 退出当前控制关系"
                 );
+                // F-1086：本机正控制对端却被退回。刚进去就被退回说明对端不让进（已锁定，
+                // 或有人正用它的鼠标）：报原因；无论哪种都要先往回移再推，避免贴边反复进出。
+                if self.machine.state() == ControlState::Remote {
+                    self.entry_rearm = true;
+                    if self.remote_moves < REFUSED_ENTRY_MOVES {
+                        tracing::info!(
+                            target: "mouseshare::engine",
+                            moves = self.remote_moves,
+                            "刚进入就被另一台退回：它可能已锁定，或有人正用它的鼠标"
+                        );
+                        self.blocked = Some(BlockedCrossing::PeerRefused);
+                    }
+                    self.remote_moves = 0;
+                }
                 // F-1077：交还后光标正停在边缘，残留蓄力不能带过来。
                 self.reset_push_state();
                 let acts = self.machine.on_event(ControlEvent::PeerLeave);
@@ -1529,6 +1592,13 @@ mod tests {
         assert_eq!(a.state(), ControlState::Local);
         assert_eq!(a.take_blocked_crossing(), Some(BlockedCrossing::Locked));
         assert_eq!(a.take_blocked_crossing(), None, "取走后不重复报");
+        at_edge(&mut a, 50.0);
+        at_edge(&mut a, 50.0);
+        assert_eq!(
+            a.take_blocked_crossing(),
+            None,
+            "同一次贴边继续推不重复报（F-1086：原先每推 40 像素报一次，日志刷屏）"
+        );
         for _ in 0..10 {
             at_edge(&mut a, 3.0);
             at_edge(&mut a, -3.0);
@@ -1542,6 +1612,74 @@ mod tests {
             b.take_blocked_crossing(),
             Some(BlockedCrossing::ReceiveOnly)
         );
+    }
+
+    /// F-1086：自动锁定（前台全屏 / 指定应用）只防本机误穿出去，不拦另一台推进来；
+    /// 手动锁定仍拒绝进入。
+    #[test]
+    fn 自动锁定只拦本机穿出_另一台仍可进入() {
+        let enter = || {
+            Msg::EnterScreen(proto::EnterScreen {
+                entry_edge: Edge::Right,
+                ratio: 0.5,
+            })
+        };
+        let mut a = push_engine();
+        a.set_auto_lock(true);
+        assert!(a.local_locked(), "界面仍显示已锁定");
+        at_edge(&mut a, 50.0);
+        assert_eq!(a.state(), ControlState::Local, "自动锁定时本机不穿出");
+        assert_eq!(a.take_blocked_crossing(), Some(BlockedCrossing::Locked));
+        let out = a.feed_peer(enter());
+        assert_eq!(a.state(), ControlState::Controlled, "另一台推进来应接受");
+        assert!(
+            !out.to_peer.iter().any(|m| matches!(m, Msg::LeaveScreen(_))),
+            "不应把另一台退回去"
+        );
+        a.set_auto_lock(false);
+        assert!(!a.local_locked());
+
+        let mut b = push_engine();
+        b.set_local_lock(true);
+        let out = b.feed_peer(enter());
+        assert_eq!(b.state(), ControlState::Local, "手动锁定仍拒绝进入");
+        assert!(out.to_peer.iter().any(|m| matches!(m, Msg::LeaveScreen(_))));
+    }
+
+    /// F-1086：刚穿过去就被另一台退回（它已手动锁定，或有人正用它的鼠标），
+    /// 不能贴着边每 10 毫秒进出一次：报出原因，且要先往回移一点再推才会重新进入。
+    #[test]
+    fn 刚进入就被退回_报原因且需往回移再推() {
+        let mut a = push_engine();
+        at_edge(&mut a, 50.0);
+        assert_eq!(a.state(), ControlState::Remote);
+        a.feed_peer(Msg::LeaveScreen(proto::LeaveScreen {}));
+        assert_eq!(a.state(), ControlState::Local);
+        assert_eq!(
+            a.take_blocked_crossing(),
+            Some(BlockedCrossing::PeerRefused)
+        );
+        for _ in 0..5 {
+            at_edge(&mut a, 30.0);
+        }
+        assert_eq!(a.state(), ControlState::Local, "仍贴边推不再反复进出");
+        at_edge(&mut a, -10.0);
+        at_edge(&mut a, 25.0);
+        at_edge(&mut a, 25.0);
+        assert_eq!(a.state(), ControlState::Remote, "往回移再推可以进入");
+
+        // 已经控制了一段时间才被收回：不当作「不让进」报原因。
+        for _ in 0..80 {
+            a.feed_local(InputEvent::MouseMove {
+                dx: -1.0,
+                dy: 1.0,
+                ax: 999.0,
+                ay: 500.0,
+            });
+        }
+        a.feed_peer(Msg::LeaveScreen(proto::LeaveScreen {}));
+        assert_eq!(a.state(), ControlState::Local);
+        assert_eq!(a.take_blocked_crossing(), None);
     }
 
     /// F-1085：首次使用时用户反复朝另一条边推（方位设错了），引擎报出那条边作为方位建议；
