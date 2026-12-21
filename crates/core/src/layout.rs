@@ -129,6 +129,28 @@ pub fn detect_exit(
 
 /// 把收到的 `(entry_edge, ratio)` 映射为本机虚拟屏幕内的进入坐标。
 /// 进入点离边 1px，避免立刻又触发对侧边缘判定。
+/// F-1087：与 [`entry_point`] 相同，但落点离开四角死区（`corner_dead` 外再留 2 像素），
+/// 否则从被控端推回来会因落在死区而无法穿越。两端用同一算法，影子与真实光标保持一致。
+pub fn entry_point_off_corners(
+    rect: &Rect,
+    entry_edge: Edge,
+    ratio: f32,
+    corner_dead: f64,
+) -> Point {
+    let mut p = entry_point(rect, entry_edge, ratio);
+    let margin = corner_dead.max(0.0) + 2.0;
+    match entry_edge {
+        Edge::Left | Edge::Right if rect.h > margin * 2.0 => {
+            p.y = p.y.clamp(rect.y + margin, bottom(rect) - margin);
+        }
+        Edge::Top | Edge::Bottom if rect.w > margin * 2.0 => {
+            p.x = p.x.clamp(rect.x + margin, right(rect) - margin);
+        }
+        _ => {}
+    }
+    p
+}
+
 pub fn entry_point(rect: &Rect, entry_edge: Edge, ratio: f32) -> Point {
     let r = ratio.clamp(0.0, 1.0) as f64;
     match entry_edge {

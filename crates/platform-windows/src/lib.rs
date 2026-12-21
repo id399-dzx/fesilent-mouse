@@ -22,6 +22,9 @@ pub mod system_info;
 #[cfg(any(target_os = "windows", test))]
 mod inject_state;
 
+#[cfg(any(target_os = "windows", test))]
+mod move_baseline;
+
 #[cfg(target_os = "windows")]
 pub mod brightness;
 
