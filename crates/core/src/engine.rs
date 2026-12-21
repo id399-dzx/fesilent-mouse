@@ -8,7 +8,8 @@ use ms_proto::{self as proto, Layout, Msg};
 use crate::control::{Action, ControlEvent, ControlMachine, ControlState, Signal};
 use crate::input_map::{ModifierMode, Shortcut, ShortcutTracker, map_modifier};
 use crate::layout::{
-    Point, clamp_to_rect, detect_exit, entry_point, inset_from_edge, opposite, push_toward,
+    Point, clamp_to_rect, detect_exit, entry_point_off_corners, inset_from_edge, opposite,
+    push_toward,
 };
 use crate::shadow::{SeqGate, ShadowCursor};
 
@@ -441,7 +442,9 @@ impl Engine {
             match a {
                 Action::InitShadow { edge, ratio } => {
                     self.scroll_scaler.reset();
-                    let e = entry.unwrap_or_else(|| entry_point(&self.peer_rect, edge, ratio));
+                    let e = entry.unwrap_or_else(|| {
+                        entry_point_off_corners(&self.peer_rect, edge, ratio, self.cfg.corner_dead)
+                    });
                     self.shadow = Some(if self.datagram_motion {
                         ShadowCursor::reset_continuing(e, self.peer_rect, self.motion_seq)
                     } else {
@@ -453,7 +456,8 @@ impl Engine {
                 Action::Send(sig) => out.to_peer.push(signal_to_msg(sig)),
                 Action::LocalReleaseAll => out.inject.push(Inject::ReleaseAll),
                 Action::ShowCursorAtEntry { edge, ratio } => {
-                    let p = entry_point(&self.own_rect, edge, ratio);
+                    let p =
+                        entry_point_off_corners(&self.own_rect, edge, ratio, self.cfg.corner_dead);
                     out.actions.push(a);
                     out.inject.push(Inject::WarpTo { x: p.x, y: p.y });
                 }
@@ -625,7 +629,12 @@ impl Engine {
                 }
                 self.edge_push_accum = 0.0; // 穿越，清零蓄力
             }
-            let entry = entry_point(&self.peer_rect, info.entry_edge, info.ratio);
+            let entry = entry_point_off_corners(
+                &self.peer_rect,
+                info.entry_edge,
+                info.ratio,
+                self.cfg.corner_dead,
+            );
             // 记下离开点供交还时还原（朝屏内回缩，避免贴边/立即再次穿越）。
             self.exit_pos = inset_from_edge(
                 &self.own_rect,
@@ -1611,6 +1620,37 @@ mod tests {
         assert_eq!(
             b.take_blocked_crossing(),
             Some(BlockedCrossing::ReceiveOnly)
+        );
+    }
+
+    /// F-1087：落点贴着屏幕的角（物理换算后超出对端高度、比例被夹到 0/1）时，被控端光标
+    /// 落进四角死区，从那边推回来不会触发穿越。两端都要把落点移出角落死区（且算法一致，
+    /// 发起端的影子与被控端光标位置才对得上）。
+    #[test]
+    fn 进入落点不落在四角死区() {
+        let mut b = push_engine();
+        let out = b.feed_peer(Msg::EnterScreen(proto::EnterScreen {
+            entry_edge: Edge::Left,
+            ratio: 0.999_999,
+        }));
+        let y = out
+            .inject
+            .iter()
+            .find_map(|i| match i {
+                Inject::WarpTo { y, .. } => Some(*y),
+                _ => None,
+            })
+            .unwrap_or(1000.0);
+        assert!(y < 1000.0 - 10.0, "被控端落点 y={y} 不应在下角死区内");
+        assert!(y > 1000.0 - 20.0, "只挪出死区，不大幅改变落点");
+        let r = rect(1000.0, 1000.0);
+        let top = crate::layout::entry_point_off_corners(&r, Edge::Left, 0.0, 10.0);
+        assert!(top.y > 10.0, "上角同样避开");
+        let mid = crate::layout::entry_point_off_corners(&r, Edge::Left, 0.5, 10.0);
+        assert_eq!(
+            mid,
+            crate::layout::entry_point(&r, Edge::Left, 0.5),
+            "中间落点不变"
         );
     }
 

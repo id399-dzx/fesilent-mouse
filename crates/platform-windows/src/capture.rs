@@ -227,7 +227,8 @@ struct HookCtx {
     grab: Arc<AtomicBool>,
     /// grab 刚开启的一帧标志：建立位移基准，不产生跳变位移。
     grab_reset: Arc<AtomicBool>,
-    last_mouse: Option<(i32, i32)>,
+    /// 位移基准；自家注入的移动也会更新它（F-1087）。
+    last_mouse: crate::move_baseline::MoveBaseline,
     center: (i32, i32),
 }
 
@@ -291,6 +292,19 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
         // SAFETY: 低级鼠标钩子 lparam 指向有效 MSLLHOOKSTRUCT
         let ms = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
         if is_own_event(ms.dwExtraInfo as u64) {
+            // F-1087：被控时对端注入的移动挪动了光标，基准跟着走；否则本机轻碰一下鼠标，
+            // 算出的位移就是对端挪动的全部距离，会被误判为「人在本机」而收回控制。
+            if wparam.0 as u32 == wm::MOUSEMOVE {
+                // 用 try_borrow：即便系统在本线程别处回调中重入，也只是这一帧不更新基准。
+                CTX.with(|c| {
+                    if let Ok(mut c) = c.try_borrow_mut()
+                        && let Some(ctx) = c.as_mut()
+                        && !ctx.grabbed()
+                    {
+                        ctx.last_mouse.on_injected((ms.pt.x, ms.pt.y));
+                    }
+                });
+            }
             // SAFETY: 与键盘相同，自家合成移动/按键/滚轮始终透传给系统。
             return unsafe { CallNextHookEx(None, code, wparam, lparam) };
         }
@@ -305,7 +319,7 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
                 if grabbed && crate::drag_source::holding_cursor() {
                     // 正在把跨屏拖放「放」到边缘接收条上（光标被临时移到接收条）：
                     // 吞掉移动、不拉回中心也不计位移，结束后重新建立基准。
-                    ctx.last_mouse = None;
+                    ctx.last_mouse.set(None);
                     return true;
                 }
                 if grabbed {
@@ -315,7 +329,7 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
                     // 它有取整误差，旧实现按 (x-center) 算位移会让该误差每帧累积，
                     // 光标飞到右下角。读回真实落点当基准即可消除累积（本次修复）。
                     let first = ctx.grab_reset.swap(false, Ordering::AcqRel);
-                    if !first && let Some((lx, ly)) = ctx.last_mouse {
+                    if !first && let Some((lx, ly)) = ctx.last_mouse.get() {
                         let dx = (x - lx) as f64;
                         let dy = (y - ly) as f64;
                         if dx != 0.0 || dy != 0.0 {
@@ -331,18 +345,15 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
                     unsafe {
                         let _ = SetCursorPos(ctx.center.0, ctx.center.1);
                         let mut p = POINT::default();
-                        ctx.last_mouse = if GetCursorPos(&mut p).is_ok() {
+                        ctx.last_mouse.set(if GetCursorPos(&mut p).is_ok() {
                             Some((p.x, p.y))
                         } else {
                             Some(ctx.center)
-                        };
+                        });
                     }
                     return true; // 吞掉，本机光标不动
                 } else {
-                    let (dx, dy) = match ctx.last_mouse {
-                        Some((lx, ly)) => ((x - lx) as f64, (y - ly) as f64),
-                        None => (0.0, 0.0),
-                    };
+                    let (dx, dy) = ctx.last_mouse.on_physical((x, y));
                     // LOCAL：始终上报绝对位置供边缘判定（即便 delta 为 0）
                     (ctx.sink)(InputEvent::MouseMove {
                         dx,
@@ -350,7 +361,6 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
                         ax: x as f64,
                         ay: y as f64,
                     });
-                    ctx.last_mouse = Some((x, y));
                     return false;
                 }
             }
@@ -434,7 +444,7 @@ impl InputCapture for WinCapture {
                         sink,
                         grab: grab_flag,
                         grab_reset: grab_reset_flag,
-                        last_mouse: None,
+                        last_mouse: Default::default(),
                         center,
                     });
                 });
