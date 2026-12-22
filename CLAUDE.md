@@ -72,7 +72,7 @@ app/网络层的**真机功能验证**仍归 H-2 批次（T-501/T-701）；但"�
 
 ## 4. 验证协议（"完成"的定义）
 
-- **每个任务的最低门槛**：`bash scripts/verify.sh` 全绿（= CI 同命令：fmt --check、`clippy --workspace --all-targets -D warnings`、Windows 目标平台层 clippy、`test --workspace --no-fail-fast`）。不得用 `命令 | tail` 之类会吞退出码的写法自行拼凑校验；未跑通该脚本不得提交。（UI 为 egui + tray-icon 纯 Rust，无前端工程；UI 任务的额外验证是 `cargo build -p ms-app` 通过，**不涉及 pnpm/npm**。）
+- **每个任务的最低门槛**：`bash scripts/verify.sh` 全绿（= CI 同命令：fmt --check、`clippy --workspace --all-targets -D warnings`、Windows 目标 clippy（装了 zig 时查整个工作区，否则只查平台层）、任务编号检查、`test --workspace --no-fail-fast`）。不得用 `命令 | tail` 之类会吞退出码的写法自行拼凑校验；未跑通该脚本不得提交。（UI 为 egui + tray-icon 纯 Rust，无前端工程；UI 任务的额外验证是 `cargo build -p ms-app` 通过，**不涉及 pnpm/npm**。）
 - **平台相关代码**：macOS 侧本机实测；Windows 侧编译通过 + 单测（可在 mac 上跑的逻辑部分）通过即可标 `已完成`，并自动在对应的 H-2 批次任务中登记待真机验证项。
 - **禁止**：跳过验证直接标完成；为让测试通过而放宽断言/删除测试；用 `#[ignore]` 掩盖失败（确需 ignore 必须在备注说明原因与恢复条件）。
 - 回归保障：修一个 bug 必须先写复现测试（能写的话），再修。
@@ -118,3 +118,29 @@ app/网络层的**真机功能验证**仍归 H-2 批次（T-501/T-701）；但"�
 - main 已开分支保护（2026-12-18）：不能直接推送，所有改动走 PR，且「Windows x64」检查通过后才能合并（对管理员同样生效）。其他工具（如 Codex）也须先推分支再开 PR。
 - Mac 端改动后台线程上的 AppKit / CoreFoundation 调用后，装机运行一段时间跑 `bash scripts/mem-check.sh 600`（F-1078：后台线程没有自动释放池，临时对象会一直堆积）。
 - 改动 `.github/workflows` 前先 `gh auth status` 确认含 `workflow` 权限；需授权时后台运行 `echo | gh auth refresh -h github.com -s workflow`，验证码交用户在浏览器输入（事件 16，TECH-REVIEW B-18）。
+
+## 7. 复盘沉淀规则（二）（2026-12-21，详见 docs/RETRO-2026-12-B.md）
+
+> 上次复盘的结论：做成脚本 / 测试的规则都守住了，只写成文字的都复发了。以下每条都已配了会失败的检查，
+> 括号内是检查所在。
+
+**本机就能查出 CI 才报的错（R1 复发）**
+- 本机须装 `zig`（`brew install zig`）：`verify.sh` 据此对整个工作区跑 Windows 目标 clippy，含 `ms-app` 与 `ms-platform-macos` 的平台门控（verify.sh；12-14、12-16、12-12 三次只在 CI 暴露的错误已回放验证可在本机抓到）。
+
+**穿屏 / 收回 / 锁定 / 落点（R7）**
+- 改动引擎里消费本机位移的逻辑（蓄力、背离清零、收回、落点、锁定），或任一平台计算移动事件的代码，必须跑通并按需扩充 `crates/core/tests/crossing_matrix.rs`；修 Bug 先在矩阵里加一格看它失败（cargo test；平台契约见 TECH-REVIEW B-23）。
+- 新加的场景测试要做一次变异检验：撤掉被测的修复，确认对应格会失败；不失败说明场景不够真实。
+
+**修现场问题（R4 复发、R8）**
+- 按 Skill `cross-machine-feature` §5a 写清「证据 / 预测并核对 / 波及面 / 场景格」四项再改代码，PR 描述按模板填写（.github/pull_request_template.md）。只来自用户描述、没有日志行支撑的推断标「推测」，不得据此改代码。
+- 同一功能上一个修复还没真机确认时，不再叠第二个行为改动进同一个包；确需叠加，测试说明按改动分别写判定方法与日志特征。
+
+**多会话 / 多工具并行（R9）**
+- 任务编号从 TASKS.md 领取并先登记再提交；编号不得重复（verify.sh：`scripts/check-task-ids.py`）。
+- 新增入口、面板、页面前先对照 `docs/FESILENT-UI.md`「入口清单」，一个功能一个入口，并同步更新清单。
+- 改变控制权、锁定、穿屏相关的默认值或语义时，在场景矩阵里补上「另一台」那一侧的格，说明对另一台的影响（自动锁定曾默认双向，导致另一台推不进来）。
+
+**界面与手感（R10）**
+- 外观或交互有两种以上合理做法时，先给用户看预览截图（`ui-snapshots.py`、胶囊截图变量）并选定，再做完整实现与出包。
+- 动画 / 手感类改动交付前，在真实窗口路径记录帧间隔与绘制耗时（穿越浮层已有「动画帧统计」日志，新动画照此加同样的统计）：平均间隔超过 20 ms 不交付（离屏逐帧存图只能验形状，量不到真实窗口的耗时）。
+- 新写的脚本 / CI 自动化，交付前至少人为制造一次失败，确认失败会被如实报告（mem-check、自动重跑都曾在失败路径上出错）。
