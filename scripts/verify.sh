@@ -29,13 +29,23 @@ step() {
 step "格式（cargo fmt --check）" cargo fmt --all -- --check
 step "严格 clippy（含测试代码）" cargo clippy --workspace --all-targets --keep-going --locked -- -D warnings
 
-# Windows 目标：不依赖 C 工具链的 crate 可在 macOS 上直接检查（含 unsafe FFI 的平台层）。
-if rustup target list --installed 2>/dev/null | grep -q '^x86_64-pc-windows-gnu$'; then
+# Windows 目标：CI 的 Windows 作业会编译整个工作区（含 ms-app 与 ms-platform-macos）。
+# 复盘 2026-12-21 R1 复发：只查平台层时，「模块没按平台门控」「Windows 专用代码不合 clippy」
+# 连续 3 次只在 CI 暴露。装了 zig 就用它编 C 依赖，在本机查整个工作区（增量约 10 秒）。
+if ! rustup target list --installed 2>/dev/null | grep -q '^x86_64-pc-windows-gnu$'; then
+  echo "Windows 目标 clippy                跳过：先运行 rustup target add x86_64-pc-windows-gnu"
+elif command -v zig >/dev/null 2>&1; then
+  step "Windows 目标 clippy（整个工作区）" env \
+    CC_x86_64_pc_windows_gnu="$PWD/scripts/lib/zig-cc-windows.sh" \
+    AR_x86_64_pc_windows_gnu="$PWD/scripts/lib/zig-ar.sh" \
+    cargo clippy --target x86_64-pc-windows-gnu --workspace --all-targets --locked -- -D warnings
+else
   step "Windows 目标 clippy（平台层）" cargo clippy --target x86_64-pc-windows-gnu \
     -p ms-proto -p ms-platform -p ms-platform-windows --all-targets --locked -- -D warnings
-else
-  echo "Windows 目标 clippy（平台层）     跳过：先运行 rustup target add x86_64-pc-windows-gnu"
+  echo "  提示：未装 zig，ms-app 等含 C 依赖的 crate 的 Windows 代码只有 CI 能查。brew install zig 后自动启用全量检查。"
 fi
+
+step "任务编号（不重复、提交已登记）" python3 scripts/check-task-ids.py
 
 if [[ "$QUICK" == 0 ]]; then
   step "全部测试（不提前停止）" cargo test --workspace --no-fail-fast --locked

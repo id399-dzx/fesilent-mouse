@@ -152,6 +152,12 @@
 - **现代笔记本内建 OLED/eDP 屏误判为外接 DDC/CI**：独显直连 / MUX 笔记本（如 ROG Zephyrus G14 `ATNA40CU05-0`）的 `outputTechnology` 上报 `DISPLAYPORT_EMBEDDED (0xB)` 而非 `INTERNAL`。修正：`brightness.rs` 同时识别 `INTERNAL | DISPLAYPORT_EMBEDDED | LVDS | UDI_EMBEDDED`。
 - **多 GL 上下文常驻内存与最小权限**：Windows 托盘常驻时不预先创建主窗口/拖放角标 GL 上下文，主窗口隐藏 15 秒 / 穿越浮层空闲 60 秒后释放并 `SetProcessWorkingSetSize(-1, -1)` 裁剪工作集；主窗口按 WGL `alpha_size >= 8` + `DwmExtendFrameIntoClientArea(-1)` 开启 Windows 11 原生 Mica；同时启动时检查 `is_running_elevated()`，提权运行打警告日志（后续拿到正式 Authenticode 签名证书后可改用 `uiAccess="true"` 替代整进程管理员权限）。
 
+
+### B-23 本机物理移动的位移契约：光标被夹住时仍要算出真实位移（F-1087 / F-1088）
+
+- **问题**：Windows 低级鼠标钩子里 `MSLLHOOKSTRUCT.pt` 是「当前光标 + 本次位移」，回调时光标还没动。旧实现非 grab 时用「上一次 `pt`」当基准：①光标顶在屏幕边上往外推，`pt` 每次越界一点而光标被夹住，算出的位移互相抵消（≈0），推不满穿屏蓄力、被控时推不出「收回」；②被控时对端注入挪动了光标、基准没跟着走，本机轻碰一下鼠标就算出整段位移，误判「人在本机」立即收回。两处互相掩盖：修好②（F-1087）后①才暴露（F-1088）。macOS 用事件里的 `kCGMouseEventDeltaX/Y`，天然满足契约。
+- **契约**：送进引擎的本机 `MouseMove` 里，`dx/dy` 必须是设备真实位移（光标被夹在边上时仍非零，不含对端注入造成的光标位移），`ax/ay` 是光标真实位置。Windows 非 grab 时按 `pt − GetCursorPos()` 计算（`move_baseline.rs`，与 grab 分支同一原理）。
+- **规则**：改动任一平台的移动事件计算，或引擎里消费 `dx/dy` 的逻辑（蓄力、背离清零、收回、方位建议），必须跑通 `crates/core/tests/crossing_matrix.rs`；新增一种「谁在控制 × 物理鼠标在哪 × 光标在边 / 角」的情形就加一格。
 ---
 
 ## C. 低危问题与确认项
