@@ -1,0 +1,173 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Fesilent Mouse：一套键盘鼠标，同时用 Windows 和 Mac</title>
+<meta name="description" content="把鼠标推过屏幕边缘，就到另一台电脑。键盘、剪贴板和文件跟着过去，只在局域网里直连，全程加密。">
+<meta name="theme-color" content="#000000">
+<meta name="color-scheme" content="light">
+<meta property="og:type" content="website">
+<meta property="og:locale" content="zh_CN">
+<meta property="og:title" content="Fesilent Mouse：鼠标推过去，就到另一台电脑">
+<meta property="og:description" content="一套键盘鼠标，同时用 Windows 和 Mac。复制的内容和文件，也跟着过去。">
+<meta property="og:image" content="assets/og.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+<link rel="icon" href="assets/favicon-32.png" sizes="32x32" type="image/png">
+<link rel="apple-touch-icon" href="assets/apple-touch-icon.png">
+<link rel="preload" href="assets/fonts/archivo.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="assets/fonts/noto-sans-sc.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="style.css">
+<script src="main.js" defer></script>
+</head>
+<body>
+
+<svg width="0" height="0" aria-hidden="true" style="position:absolute">
+<symbol id="cmd" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" d="M9 9H15V15H9ZM9 9H6A3 3 0 1 1 9 6ZM15 9V6A3 3 0 1 1 18 9ZM15 15H18A3 3 0 1 1 15 18ZM9 15V18A3 3 0 1 1 6 15Z"/></symbol>
+</svg>
+
+<header class="hero" id="top" data-side="L">
+<svg class="seam" width="1" height="1" aria-hidden="true"><path d="M-2 -176C0 -74 118 -92 118 0C118 92 0 74 -2 176Z"/></svg>
+
+<!-- 这一层与底色取反：文字和按钮越过分界线时自动黑白互换 -->
+<div class="ink">
+<nav aria-label="主导航">
+<a class="logo" href="#top"><svg width="30" height="28" viewBox="258 300 462 433" aria-hidden="true"><path fill="currentColor" d="M273 300H607L567 346H311ZM337 380H403L466 457L432 496ZM646 300H720L333 733H258ZM537 539L701 733H632L503 577ZM413 688H563L599 733H374Z"/></svg>Fesilent Mouse</a>
+<span class="links"><a class="wide" href="#clip">功能</a><a class="wide" href="#safe">安全</a><a class="wide" href="#limit">适用范围</a><a href="#get">下载</a></span>
+</nav>
+<h1>鼠标推过去，<br>就到另一台电脑。</h1>
+<p class="lead"><span>一套键盘鼠标，</span><span>同时用 Windows 和 Mac。</span><span>复制的内容和文件，</span><span>也跟着过去。</span></p>
+<button class="hint" type="button" hidden><span class="by-mouse"><span>把鼠标推到边上，</span><span>再用点力</span></span><span class="by-touch"><span>按住光标，</span><span>推到另一边</span></span></button>
+<div class="start"><a class="btn" href="https://github.com/id399-dzx/fesilent-mouse/releases/download/v0.2.4/FesilentMouse-Setup-0.2.4-x64.exe" data-then="win">下载 Windows 版</a></div>
+<div class="start"><a class="btn" href="https://github.com/id399-dzx/fesilent-mouse/releases/download/v0.2.4/FesilentMouse-0.2.4-macOS-arm64.dmg" data-then="mac">下载 Mac 版</a></div>
+</div>
+
+<div class="states" aria-hidden="true"><span class="state l">正在控制这台</span><span class="state r">正在控制这台</span></div>
+<svg class="arrow" viewBox="0 0 14 21" aria-hidden="true"><path fill="#5b5bff" d="M0 0V17.4L4.3 13.6L7.3 20.6L10.5 19.2L7.5 12.4H13.3Z"/></svg>
+</header>
+
+<main>
+
+<section class="split clip" id="clip">
+<div class="half l">
+<div class="keys"><kbd>Ctrl</kbd><kbd>C</kbd></div>
+<div class="say">
+<h2 class="h">这边复制，<span class="vh">那边粘贴。</span></h2>
+<p>文字、图片、网页内容和文件，都用平时的快捷键，没有新东西要学。</p>
+</div>
+</div>
+<div class="half r">
+<div class="keys"><kbd><svg class="cmd" role="img" aria-label="Command"><use href="#cmd"/></svg></kbd><kbd>V</kbd></div>
+<div class="say">
+<p class="h" aria-hidden="true">那边粘贴。</p>
+<p>文件走单独的通道，传大文件时鼠标照样跟手。能看到速度，也能随时取消。</p>
+</div>
+</div>
+<div class="carry" role="img" aria-label="一份文档横跨两块屏幕：一半还是原件的线稿，另一半已经送到">
+<div class="from"><svg viewBox="0 0 340 440" fill="none" stroke="#fff" stroke-width="2"><path d="M1 1H339V439H1ZM40 40H300V200H40ZM40 176L98 118L180 200M196 200L244 138L300 196M40 246H300M40 282H300M40 318H300M40 354H246"/><circle cx="92" cy="84" r="16"/></svg></div>
+<div class="to"><svg viewBox="0 0 340 440"><path fill="#5b5bff" d="M0 0H340V440H0Z"/><path fill="#fff" d="M40 40H300V200H40ZM40 241H300V251H40ZM40 277H300V287H40ZM40 313H300V323H40ZM40 349H246V359H40Z"/><path fill="#5b5bff" d="M40 176L98 118L180 200H40ZM196 200L244 138L300 196V200Z"/><circle cx="92" cy="84" r="16" fill="#5b5bff"/></svg></div>
+</div>
+</section>
+
+<section class="split drag">
+<div class="half l"><h2 class="h">拖着文件，<span class="vh">直接走过去。</span></h2></div>
+<div class="half r">
+<p class="h" aria-hidden="true">直接走过去。</p>
+<svg class="narrow" viewBox="1006 260 150 210" aria-hidden="true"><path fill="#5b5bff" d="M1016 268H1112L1144 300V426H1016Z"/><path fill="#fff" d="M1038 330H1122V336H1038ZM1038 352H1122V358H1038ZM1038 374H1090V380H1038Z"/><path transform="translate(1118 396) scale(3)" stroke="#fff" stroke-width=".9" d="M0 0V17.4L4.3 13.6L7.3 20.6L10.5 19.2L7.5 12.4H13.3Z"/></svg>
+<p>拖的时候，文件图标一直跟在光标旁边。在哪个文件夹窗口松手，就放进哪个文件夹；松在桌面上，就摆在松手的地方。</p>
+</div>
+<svg class="trail" viewBox="0 0 1440 720" fill="none" stroke="#fff" stroke-width="2" aria-hidden="true"><path stroke-opacity=".3" d="M72 470L160 458L190 482L205 596L88 612Z"/><path stroke-opacity=".4" d="M196 414L284 405L313 430L325 545L207 557Z"/><path stroke-opacity=".5" d="M322 368L410 363L438 389L446 504L328 511Z"/><path stroke-opacity=".62" d="M450 332L538 330L565 357L568 473L450 476Z"/><path stroke-opacity=".74" d="M580 307L668 308L694 336L692 452L574 450Z"/><path stroke-opacity=".86" d="M712 292L800 297L824 326L817 442L699 434Z"/><path d="M846 288L933 296L956 327L945 442L827 431Z"/></svg>
+<svg class="landed" viewBox="0 0 1440 720" role="img" aria-label="文件沿着弧线从左边的屏幕被拖到右边的屏幕"><path fill="#5b5bff" d="M984 292H1080L1112 324V450H984Z"/><path fill-opacity=".28" d="M1080 292V324H1112Z"/><path fill="#fff" d="M1006 354H1090V360H1006ZM1006 376H1090V382H1006ZM1006 398H1058V404H1006Z"/><path transform="translate(1094 420) scale(3)" stroke="#fff" stroke-width=".9" d="M0 0V17.4L4.3 13.6L7.3 20.6L10.5 19.2L7.5 12.4H13.3Z"/></svg>
+</section>
+
+<section class="mapping">
+<div class="split">
+<div class="half l"><h2 class="h">你按的是 Ctrl，<span class="vh">那边收到 Command。</span></h2></div>
+<div class="half r"><p class="h" aria-hidden="true">那边收到 <svg class="cmd"><use href="#cmd"/></svg>。</p></div>
+</div>
+<ul>
+<li><div class="l"><span><span>复制、粘贴、</span><span>保存、撤销，</span><span>手指不用改习惯</span></span><kbd>Ctrl</kbd></div><div class="r"><kbd><svg class="cmd" aria-hidden="true"><use href="#cmd"/></svg>cmd</kbd><span><span>C、V、S、Z</span> <span>都照样生效</span></span></div></li>
+<li><div class="l"><span>Windows 徽标键</span><kbd>Win</kbd></div><div class="r"><kbd>control</kbd><span><span>终端里要用的</span> <span>Control 在这里</span></span></div></li>
+<li><div class="l"><span>单独按一下</span><kbd>Shift</kbd></div><div class="r"><kbd>中 / 英</kbd><span>Mac 输入法跟着切</span></div></li>
+</ul>
+</section>
+
+<section class="sizes">
+<div class="l title"><h2 class="h">屏幕有大有小，<span class="vh">光标不会跳。</span></h2></div>
+<div class="r title"><p class="h" aria-hidden="true">光标不会跳。</p></div>
+<div class="l stage"><div class="screen laptop"><span>14 英寸笔记本<i>，屏幕宽 30 厘米</i></span></div></div>
+<div class="r stage">
+<div class="screen monitor"><span>27 英寸显示器<i>，屏幕宽 60 厘米</i></span></div>
+<svg viewBox="0 0 59.8 33.6" fill="none" role="img" aria-label="光标在笔记本上离桌面多高，到显示器上还是多高；按百分比换算则会往上跳一截"><path stroke="#767676" stroke-width=".14" stroke-dasharray=".5 .4" d="M0 11.5C3 11.5 3 4.5 6.4 4.5"/><path transform="translate(6.6 4.3) scale(.13)" stroke="#767676" stroke-width="1.1" d="M0 0V17.4L4.3 13.6L7.3 20.6L10.5 19.2L7.5 12.4H13.3Z"/><path stroke="#5b5bff" stroke-width=".28" d="M-24 11.5H37"/><path transform="translate(36.9 11.36) scale(.2)" fill="#5b5bff" d="M0 0V17.4L4.3 13.6L7.3 20.6L10.5 19.2L7.5 12.4H13.3Z"/></svg>
+<p>按百分比换算，会跳到这里</p>
+</div>
+<div class="l foot"><p>按两块屏幕的真实尺寸对齐，不按像素换算。从哪个高度出去，就从哪个高度进来。</p></div>
+<div class="r foot"></div>
+</section>
+
+<section class="split battery">
+<div class="half l"><h2 class="h">两台的外设电量，<span class="vh">在一处看。</span></h2><p>无线键盘、鼠标、触控板和耳机，只要系统读得到电量，接在哪台上都能看。快没电的，不展开也会标出数字。</p></div>
+<div class="half r"><p class="h" aria-hidden="true">在一处看。</p><p>点一下菜单栏或托盘里的图标，屏幕顶上的胶囊就展开。显示器支持 DDC/CI 的话，亮度、对比度、音量和信号源也在里面调，不用再去摸屏幕背后的按键。</p></div>
+<svg class="pill" viewBox="0 0 1060 184" role="img" aria-label="胶囊里的电量：键盘 15%，鼠标 82%，触控板 64%，耳机 40%" fill="none" stroke-linecap="round" stroke-linejoin="round">
+<rect width="1060" height="184" rx="92" fill="#fff"/>
+<g transform="translate(36 40)"><circle cx="52" cy="52" r="46" stroke="#cfcfcf" stroke-width="11"/><circle cx="52" cy="52" r="46" stroke="#000" stroke-width="11" stroke-linecap="butt" stroke-dasharray="43.4 289" transform="rotate(-90 52 52)"/><g transform="translate(30 30) scale(1.83)" stroke="#000" stroke-width="1.6"><rect x="2.5" y="6.5" width="19" height="11" rx="2"/><path d="M6.5 10.2H6.6M10.1 10.2H10.2M13.8 10.2H13.9M17.4 10.2H17.5M8 14H16"/></g><text x="122" y="68">15%</text></g>
+<g transform="translate(284 40)"><circle cx="52" cy="52" r="46" stroke="#cfcfcf" stroke-width="11"/><circle cx="52" cy="52" r="46" stroke="#000" stroke-width="11" stroke-linecap="butt" stroke-dasharray="237 289" transform="rotate(-90 52 52)"/><g transform="translate(30 30) scale(1.83)" stroke="#000" stroke-width="1.6"><rect x="7" y="3" width="10" height="18" rx="5"/><path d="M12 7V10"/></g><text x="122" y="68">82%</text></g>
+<g transform="translate(552 40)"><circle cx="52" cy="52" r="46" stroke="#cfcfcf" stroke-width="11"/><circle cx="52" cy="52" r="46" stroke="#000" stroke-width="11" stroke-linecap="butt" stroke-dasharray="185 289" transform="rotate(-90 52 52)"/><g transform="translate(30 30) scale(1.83)" stroke="#000" stroke-width="1.6"><rect x="3" y="5" width="18" height="14" rx="2.5"/><path d="M3 14.6H21"/></g><text x="122" y="68">64%</text></g>
+<g transform="translate(800 40)"><circle cx="52" cy="52" r="46" stroke="#cfcfcf" stroke-width="11"/><circle cx="52" cy="52" r="46" stroke="#000" stroke-width="11" stroke-linecap="butt" stroke-dasharray="115.6 289" transform="rotate(-90 52 52)"/><g transform="translate(30 30) scale(1.83)" stroke="#000" stroke-width="1.6"><path d="M5 14V12A7 7 0 0 1 19 12V14"/><rect x="3.5" y="13.5" width="4" height="7" rx="1.5"/><rect x="16.5" y="13.5" width="4" height="7" rx="1.5"/></g><text x="122" y="68">40%</text></g>
+</svg>
+</section>
+
+<section class="split safe" id="safe">
+<div class="half l">
+<h2 class="h">两边数字一样，<span class="vh">才连得上。</span></h2>
+<div class="code" role="img" aria-label="配对码 482 913">482<br>913</div>
+<p>第一次连接时，两台电脑显示同一组六位数。看一眼，一样就点确认。</p>
+</div>
+<div class="half r">
+<p class="h" aria-hidden="true">才连得上。</p>
+<div class="code" aria-hidden="true">482<br>913</div>
+<p>以后自动重连。键盘、鼠标、剪贴板和文件只在你的局域网里直连，全程 TLS 加密。</p>
+</div>
+</section>
+
+<section class="split limit" id="limit">
+<div class="half l">
+<h2 class="h">它能做这些，</h2>
+<ul><li><span>Windows 和 Mac 互控，</span><span>两台 Windows、两台 Mac 也行</span></li><li><span>另一台摆在</span><span>左、右、上、下都可以</span></li><li><span>存好几台设备，</span><span>要用哪台就连哪台</span></li><li><span>按快捷键直接切到另一台，</span><span>也能把鼠标锁在这一台</span></li><li><span>可以开机自启，</span><span>关掉窗口后照样在后台工作</span></li></ul>
+</div>
+<div class="half r">
+<h2 class="h">不做这些。</h2>
+<ul><li><span>不能隔着互联网远程控制，</span><span>两台要在同一个局域网</span></li><li><span>不传屏幕画面，</span><span>它不是远程桌面</span></li><li><span>锁屏、登录界面和</span> <span>Windows 的 UAC 弹窗控制不了</span></li><li><span>不能直接传文件夹，</span><span>要先压缩成 ZIP</span></li><li><span>不支持 Intel Mac、</span><span>ARM 版 Windows 和 Linux</span></li></ul>
+</div>
+</section>
+
+<section class="split get" id="get">
+<div class="half l" id="win">
+<h2 class="h">两台都装上，<span class="vh">就能连起来。</span></h2>
+<p>连着同一个局域网，两边都打开，会自动找到对方。</p>
+<h3>Windows</h3>
+<div class="file"><a class="btn" href="https://github.com/id399-dzx/fesilent-mouse/releases/download/v0.2.4/FesilentMouse-Setup-0.2.4-x64.exe">下载 Windows 版</a><span>Windows 10 / 11，x64，5.2 MB</span></div>
+<p>安装不需要管理员权限。第一次打开时如果提示「Windows 已保护你的电脑」，点「更多信息」，再点「仍要运行」。弹出防火墙提示时，点允许。</p>
+</div>
+<div class="half r" id="mac">
+<p class="h" aria-hidden="true">就能连起来。</p>
+<p>没找到也不要紧，填上对方的 IP 地址一样能连。</p>
+<h3>Mac</h3>
+<div class="file"><a class="btn" href="https://github.com/id399-dzx/fesilent-mouse/releases/download/v0.2.4/FesilentMouse-0.2.4-macOS-arm64.dmg">下载 Mac 版</a><span>Apple 芯片，7.5 MB</span></div>
+<p>打开后拖进「应用程序」。提示无法验证开发者时，到「系统设置」的「隐私与安全性」里点「仍要打开」，再勾选「辅助功能」。</p>
+<p>Mac 默认只接收控制。想用 Mac 的键盘鼠标去控制另一台，到「使用偏好」里把控制方式改成「双向互控」。</p>
+</div>
+</section>
+
+</main>
+
+<footer class="split">
+<div class="half l">Fesilent Mouse 是 <a href="https://github.com/Yujay-Z/MouseShare">Yujay-Z/MouseShare</a> 的 Fork</div>
+<div class="half r"><a href="https://github.com/id399-dzx/fesilent-mouse">GitHub</a><a href="https://github.com/id399-dzx/fesilent-mouse/releases">更新日志</a><a href="https://github.com/id399-dzx/fesilent-mouse/issues">反馈问题</a><span><span>Windows 是 Microsoft 的商标，</span><span>Mac 是 Apple 的商标</span></span></div>
+</footer>
+
+</body>
+</html>
