@@ -113,7 +113,7 @@ bash scripts/verify.sh
 | `crates/platform` | 平台接口定义 |
 | `crates/platform-windows` / `crates/platform-macos` | 键鼠捕获与注入、剪贴板、拖放、亮度、电量等平台实现 |
 | `crates/app` | 应用入口与 egui 界面 |
-| `site` | 官网（静态页面，未上线），见 [site/README.md](site/README.md) |
+| `site` | 官网 <https://mouse.fesilent.com>，见 [site/README.md](site/README.md) |
 
 ## 文档
 

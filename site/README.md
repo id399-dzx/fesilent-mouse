@@ -1,6 +1,6 @@
 # 官网
 
-Fesilent Mouse 的官方网页：一个静态页面，没有框架，也不用构建。准备放到 <https://mouse.fesilent.com>：网页托管在 Vercel，域名解析在腾讯云 DNSPod。目前还没有上线。
+Fesilent Mouse 的官方网页：一个静态页面，没有框架，也不用构建。网址是 <https://mouse.fesilent.com>：网页托管在 Vercel 的 `fesilent-mouse` 项目，域名解析在腾讯云 DNSPod（主机记录 `mouse`，CNAME）。已经能打开，但还没有正式公开，暂时不让搜索引擎收录。
 
 ## 本机预览
 
@@ -30,13 +30,13 @@ python3 -m http.server 4173 --directory site
 
 ## 上传
 
-第一次用先登录：`vercel login`。改完页面、检查通过后：
+合并到 main 不会自动更新网页，要手动上传。改完页面、检查通过后：
 
 ```bash
 vercel deploy --prod --cwd site
 ```
 
-不带 `--prod` 传的是测试版，不影响正式网址。
+不带 `--prod` 传的是测试版，不影响正式网址。换一台电脑时，先运行 `vercel login` 和 `vercel link --project fesilent-mouse --cwd site`。
 
 ## 正式公开前要办的事
 
