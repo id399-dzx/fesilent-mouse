@@ -10,7 +10,9 @@ use ms_platform::{InputEvent, Platform, Rect};
 use ms_proto::Msg;
 
 use crate::input_metrics::{LatencyHistogram, MotionGaps, OneWayDelay};
+use crate::screen_settle::{ScreenSettle, Settle};
 use crate::session_safety;
+use crate::status::ConnStatus;
 
 use super::send_measured;
 
@@ -265,6 +267,7 @@ impl SessionChecker {
     pub(super) fn spawn<P: Platform + Send + 'static>(
         platform: P,
         own: Rect,
+        status: Arc<ConnStatus>,
     ) -> std::io::Result<Self> {
         let checks = Arc::new(SessionChecks::default());
         let shared = Arc::clone(&checks);
@@ -272,6 +275,7 @@ impl SessionChecker {
             .name("session-checks".into())
             .spawn(move || {
                 let mut tick = 0u32;
+                let mut settle = ScreenSettle::new(own, status.screen_changed_at());
                 while !shared.stop.load(Ordering::Acquire) {
                     if !platform.has_input_permission() {
                         shared.permission_revoked.store(true, Ordering::Release);
@@ -281,10 +285,11 @@ impl SessionChecker {
                         && let Ok(current) =
                             platform.screen_info().and_then(|mut s| s.virtual_screen())
                         && session_safety::valid_screen(current.rect)
-                        && current.rect != own
+                        && screen_settled(&mut settle, current.rect, own)
                     {
                         shared.screen_changed.store(true, Ordering::Release);
                     }
+                    status.set_screen_changed_at(settle.last_change());
                     std::thread::park_timeout(SESSION_CHECK_INTERVAL);
                 }
             })?;
@@ -292,6 +297,33 @@ impl SessionChecker {
             checks,
             thread: Some(thread),
         })
+    }
+}
+
+/// 看一眼屏幕：稳住了、又和会话用的不一样才算变了。
+fn screen_settled(settle: &mut ScreenSettle, screen: Rect, own: Rect) -> bool {
+    match settle.observe(std::time::Instant::now(), screen) {
+        Settle::Same | Settle::Waiting => false,
+        Settle::Moved => {
+            tracing::info!(
+                target: "mouseshare::app",
+                from_w = own.w, from_h = own.h, w = screen.w, h = screen.h,
+                "屏幕有变化，等它稳定"
+            );
+            false
+        }
+        Settle::Reverted => {
+            tracing::info!(target: "mouseshare::app", "屏幕变回原样，不用重连");
+            false
+        }
+        Settle::Changed { waited } => {
+            tracing::info!(
+                target: "mouseshare::app",
+                w = screen.w, h = screen.h, waited_ms = waited.as_millis() as u64,
+                "屏幕已稳定，按新尺寸重连"
+            );
+            true
+        }
     }
 }
 

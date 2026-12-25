@@ -213,8 +213,8 @@ pub(super) fn draw_expanded_deck(
                     c_secondary()
                 };
                 let lock_tip = if snap.locked {
-                    if let Some(reason) = snap.auto_lock_reason.as_deref() {
-                        format!("{reason}（点击解锁）")
+                    if let Some(cause) = &snap.auto_lock {
+                        format!("{}（点击解锁）", cause.text())
                     } else {
                         "已锁在本机（点击解锁）".to_owned()
                     }

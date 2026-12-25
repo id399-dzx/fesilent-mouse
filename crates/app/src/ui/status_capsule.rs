@@ -41,6 +41,7 @@ use winit::event_loop::ActiveEventLoop;
 use winit::raw_window_handle::HasWindowHandle as _;
 use winit::window::{Window, WindowId};
 
+use crate::auto_lock::Cause;
 use crate::cliphist::{self, Entry, Kind, SemanticKind};
 use crate::config::{CapsuleEdge, CapsuleMode, ClipClickAction};
 use crate::status::ConnectionPhase;
@@ -49,7 +50,7 @@ use crate::transfers::{self, Dir, Phase};
 use super::crossing_overlay::{
     GlWindow, create_capsule_gl_window, hide_native, log_gl_renderer, platform_cursor,
 };
-use super::install_cjk_font;
+use super::{blocked_crossing_notice, install_cjk_font};
 
 /// Windows 上 `set_outer_position` / `request_inner_size` 使用物理像素；macOS 使用逻辑点。
 const PHYSICAL_COORDS: bool = cfg!(target_os = "windows");
@@ -281,7 +282,8 @@ pub(super) struct CapsuleSnapshot {
     pub phase: ConnectionPhase,
     pub control_state: ControlState,
     pub locked: bool,
-    pub auto_lock_reason: Option<String>,
+    /// 自动锁着的原因；用户自己锁的、没锁都是 None。
+    pub auto_lock: Option<Cause>,
     pub rtt_ms: Option<u32>,
     pub peer: Option<[u8; 32]>,
     pub active_device_id: Option<String>,
@@ -619,6 +621,19 @@ impl StatusCapsule {
                         "https://github.com/id399-dzx/fesilent-mouse",
                         ACCENT_PURPLE,
                     ),
+                    CapsuleMode::AlwaysVisible,
+                );
+            }
+            // 手机连着时往外推的提示，用的就是真的那句。
+            "toast-phone" => {
+                self.preview_locked = true;
+                let (badge, title, detail, _) = blocked_crossing_notice(
+                    ms_core::engine::BlockedCrossing::Locked,
+                    Some(Cause::Phone),
+                    "Ctrl + Alt + L",
+                );
+                self.show_toast(
+                    CapsuleToast::info(badge, title, detail, ACCENT_AMBER),
                     CapsuleMode::AlwaysVisible,
                 );
             }
@@ -1629,13 +1644,19 @@ fn active_transfer_summary() -> Option<ActiveTransferBrief> {
     })
 }
 
+/// 锁着时的短标签。原因写全了会压到旁边的电量和页签，完整的放在锁按钮的提示里。
+fn lock_label(cause: Option<&Cause>) -> &'static str {
+    match cause {
+        Some(Cause::Phone) => "手机远程中",
+        _ => "已锁在本机",
+    }
+}
+
+/// 状态点的颜色、标签，以及偏高时才有的延迟。
 fn status_accent(snap: &CapsuleSnapshot) -> (Color32, String, Option<String>) {
     if snap.locked {
-        return (
-            ACCENT_AMBER,
-            "已锁在本机".into(),
-            snap.auto_lock_reason.clone(),
-        );
+        let label = lock_label(snap.auto_lock.as_ref());
+        return (ACCENT_AMBER, label.into(), None);
     }
     if !snap.running {
         return (c_muted(), "未启用互控".into(), None);
@@ -1953,8 +1974,6 @@ fn compact_width_for(snap: &CapsuleSnapshot, has_transfer: bool) -> f64 {
         } else {
             212.0
         }
-    } else if snap.locked && snap.auto_lock_reason.is_some() {
-        232.0
     } else {
         186.0
     };
@@ -2803,6 +2822,14 @@ mod tests {
         // 每个电量标记让胶囊变宽，宽度随数量增加。
         assert!(compact_extra_width(3) > compact_extra_width(1));
         assert_eq!(compact_extra_width(0), 0.0);
+    }
+
+    #[test]
+    fn 锁着时胶囊只写短标签() {
+        assert_eq!(lock_label(Some(&Cause::Phone)), "手机远程中");
+        let rule = Cause::Rule("「Keynote」全屏中，已自动锁在本机".into());
+        assert_eq!(lock_label(Some(&rule)), "已锁在本机");
+        assert_eq!(lock_label(None), "已锁在本机");
     }
 
     #[test]

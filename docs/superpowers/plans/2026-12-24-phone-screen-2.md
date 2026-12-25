@@ -72,42 +72,45 @@
 
 **Interfaces:**
 - `Engine::lock_for_phone(&mut self) -> EngineOut`：正在控制对端就先收回来，然后同自动锁定；手动锁定时不动。解除仍用 `set_auto_lock(false)`。
-- 光标在主屏之外（手机屏上）时，往外推不算「穿不过去」。
+- `Engine::set_phone_here(&mut self, here: bool)`：手机连着时，光标在主屏之外（手机屏上）往外推不算「穿不过去」。Windows 的钩子给的坐标本来就可能越界，不能只看坐标（格 14）。
+- `Engine::auto_locked(&self) -> bool`：区分自动锁上的和用户自己锁的。
 
-- [ ] **Step 1:** 场景格：
+- [x] **Step 1:** 场景格：
   - 9 手机连入时 Mac 正控制 Windows → 两边都回本机，Windows 收到抬起全部按键
   - 10 手机在主屏左边的手机屏上连续往左滑 → 不穿，也不报「穿不过去」
   - 11 手机连着，Windows 推过来 → 进得来；手机连入时 Windows 正控制 Mac → 不打断
   - 12 手机连着，人在 Mac 主屏左边缘往外推 → 不穿，报 `Locked`
   - 13 手机断开后 → Mac 又能穿出去
-- [ ] **Step 2:** 看它们失败，实现，通过；再逐项撤掉修复确认 9、10 会失败。
+  - 14 Windows 锁定时顶着边推，坐标越界 → 照样说明原因（实现时补的）
+- [x] **Step 2:** 看它们失败，实现，通过；再逐项撤掉修复确认 9、10 会失败。
 
 ### Task 5: 会话里用起来（F-1097）
 
 **Files:** Create `crates/app/src/auto_lock.rs`；Modify `status.rs`、`daemon.rs`、`phone_screen.rs`、`ui.rs`、`ui/{page_phone,app_capsule,status_capsule}.rs`；Test 同文件与 `runtime_tests.rs`
 
 **Interfaces:**
-- `enum Cause { Phone, Rule(String) }`，`Cause::text(&self) -> String`
-- `AutoLock::update(&mut self, phone: bool, rule: Option<&str>) -> Option<Change>`，`enum Change { Lock(Cause), Unlock }`；手机优先于规则；原因换了也给 `Lock`
+- `enum Cause { Phone, Rule(String) }`，`Cause::text(&self) -> &str`
+- `AutoLock::update(&mut self, phone: bool, rule: Option<&str>) -> Option<Change>`，`struct Change { from, to: Option<Cause> }`；手机优先于规则
 - `AutoLock::dismiss(&mut self)`：此刻在的原因全部作罢，直到它消失；`restart(&mut self)`：新会话的引擎没上锁，重新来过但作罢的仍算数
 - `ConnStatus::{set_phone_remote, phone_remote, auto_lock_cause}`；`Snapshot.occupied: bool`（手机连着，或手机屏还没撤掉）
 
-- [ ] **Step 1:** 状态机与会话测试（Review Focus 1、2 的用例，加 `手机连入时收回控制并暂停穿屏_断开后恢复`），看它们失败，再实现。
-- [ ] **Step 2:** 日志：`手机连入：暂停向外穿屏`（带是否收回了控制权）、`手机已断开：恢复穿屏`。
-- [ ] **Step 3:** 提示文字：标题「手机正在远程，暂不穿屏」，说明「手机断开后自动恢复，或按 {快捷键} 解锁」；手机引起的上锁、解锁不弹胶囊提示。
+- [x] **Step 1:** 状态机与会话测试（Review Focus 1、2 的用例，加 `手机连入时收回控制并暂停穿屏_断开后恢复`），看它们失败，再实现。
+- [x] **Step 2:** 日志：`手机连入：暂停向外穿屏`（带是否收回了控制权）、`手机已断开：恢复穿屏`。
+- [x] **Step 3:** 提示文字：徽标「暂不穿屏」，说明「手机正在远程，按 {快捷键} 解锁」（提示条只画这两处，标题要悬停才看得到）；手机引起的上锁、解锁不弹胶囊提示。
+- [x] **Step 4:**（实现时补的）胶囊锁着时只写短标签，手机连着写「手机远程中」；原来把整句原因塞在延迟的位置，会压到电量和页签。截图回归加上胶囊的 5 种状态。
 
 ### Task 6: 屏幕接连变化时等稳定再重连（F-1097）
 
-**Files:** Modify `crates/app/src/daemon_input.rs`、`status.rs`；Test 同文件
+**Files:** Create `crates/app/src/screen_settle.rs`；Modify `daemon_input.rs`、`status.rs`；Test 同文件与 `runtime_tests.rs`
 
 **Interfaces:**
-- `ScreenSettle::new(own: Rect, last_change: Option<Instant>)`、`observe(&mut self, now: Instant, current: Rect) -> Settle`，`enum Settle { Same, Waiting, Reverted, Changed }`
+- `ScreenSettle::new(own: Rect, last_change: Option<Instant>)`、`observe(&mut self, now: Instant, current: Rect) -> Settle`，`enum Settle { Same, Moved, Waiting, Reverted, Changed { waited } }`
 - 平时等 2 秒不再变；30 秒内变过就等 5 秒。上次变化的时刻放在 `ConnStatus`，重连后接着用。
 
-- [ ] **Step 1:** 测试：`现场连入断开的变化各最多重连两次`（回放 2026-12-24 14:02 与 14:17 的时间线；同一回放用旧规则得到各 4 次，证明回放是真的）、`变回原样就不用重连`、`只变一次两秒后重连`、`重连后仍记得刚变过`。
-- [ ] **Step 2:** 看它们失败，实现；`会话_显示器变化时退出旧坐标会话并释放输入` 放宽等待时间后通过。
-- [ ] **Step 3:** 日志：`屏幕有变化，等它稳定` 、`屏幕变回原样，不用重连`、重连时写明等了多久。
-- [ ] **Step 4:** `bash scripts/verify.sh`，提交 F-1097。
+- [x] **Step 1:** 测试：`现场连入断开的变化各最多重连两次`（回放 2026-12-24 14:02 与 14:17 的时间线；同一回放用旧规则得到各 4 次，证明回放是真的）、`变回原样就不用重连`、`只变一次两秒后重连`、`重连后仍记得刚变过`。
+- [x] **Step 2:** 看它们失败，实现；`会话_显示器变化时退出旧坐标会话并释放输入` 放宽等待时间后通过。
+- [x] **Step 3:** 日志：`屏幕有变化，等它稳定` 、`屏幕变回原样，不用重连`、重连时写明等了多久。
+- [x] **Step 4:** `bash scripts/verify.sh`，提交 F-1097。
 
 ### Task 7: 收尾
 

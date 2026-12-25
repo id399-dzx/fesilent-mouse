@@ -143,6 +143,7 @@ fn preview_snapshot() -> Option<Snapshot> {
         zoom: Some(4),
         remote: Some("UU远程".into()),
         watching: state == "connected",
+        ..Snapshot::default()
     })
 }
 
@@ -159,7 +160,10 @@ impl App {
                 return;
             };
             let proxy = self.proxy.clone();
-            self.phone_screen = Some(PhoneScreen::new(spec, move || {
+            let status = Arc::clone(&self.handle.status);
+            self.phone_screen = Some(PhoneScreen::new(spec, move |snapshot| {
+                // 会话据此暂停、恢复穿屏；主窗口没开着也要说
+                status.set_phone_remote(snapshot.occupied);
                 let _ = proxy.send_event(UserEvent::PanelRepaint);
             }));
         }
@@ -513,6 +517,7 @@ mod tests {
             zoom: Some(4),
             remote: Some("UU远程".into()),
             watching,
+            ..Snapshot::default()
         }
     }
 

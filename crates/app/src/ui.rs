@@ -22,6 +22,7 @@ use winit::event::{StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::window::{Window, WindowId};
 
+use crate::auto_lock::Cause;
 use crate::cli::Args;
 use crate::cliphist;
 use crate::config::{self, Config};
@@ -704,6 +705,11 @@ impl App {
                         },
                         true,
                     )));
+                    // 预览手机连着时的锁定样子（FESILENT_UI_PREVIEW_PHONE=connected）。
+                    #[cfg(target_os = "macos")]
+                    if std::env::var("FESILENT_UI_PREVIEW_PHONE").as_deref() == Ok("connected") {
+                        handle.status.set_lock(true, Some(Cause::Phone));
+                    }
                     if preview_promo() {
                         populate_promo_nearby(&handle.status);
                         handle.status.set_peer_fingerprint([1; 32]);
@@ -2349,6 +2355,8 @@ fn spawn_transfer_watcher(
         let mut pairing_shown = None;
         let mut activity_shown = TrayActivity::Idle;
         let mut locked_shown = status.local_locked();
+        // 锁上那一刻的原因，解开时用它判断要不要提示
+        let mut lock_cause: Option<Cause> = None;
         let mut last_history_count = crate::transfers::center().history().len();
         #[cfg(target_os = "windows")]
         let mut tick: u32 = 0;
@@ -2402,7 +2410,7 @@ fn spawn_transfer_watcher(
                         .map(|c| c.lock_shortcut.label())
                         .unwrap_or_default();
                     let (badge, title, detail, accent_kind) =
-                        blocked_crossing_notice(reason, status.auto_lock_reason(), &lock_label);
+                        blocked_crossing_notice(reason, status.auto_lock_cause(), &lock_label);
                     if proxy
                         .send_event(UserEvent::CapsuleNotice {
                             badge,
@@ -2419,29 +2427,21 @@ fn spawn_transfer_watcher(
             let locked_now = status.local_locked();
             if locked_now != locked_shown {
                 locked_shown = locked_now;
-                let auto_why = status.auto_lock_reason();
-                let (badge, title, detail, accent_kind) = if locked_now {
-                    if let Some(reason) = auto_why {
-                        ("自动锁定", "已自动锁在本机", reason, 2)
-                    } else {
-                        (
-                            "锁定",
-                            "已锁在本机",
-                            "暂时锁定，鼠标不会穿越到对端".into(),
-                            2,
-                        )
-                    }
-                } else {
-                    ("已解锁", "已解除锁定", "恢复边缘穿越与跨屏互控".into(), 1)
-                };
-                if proxy
-                    .send_event(UserEvent::CapsuleNotice {
-                        badge: badge.into(),
-                        title: title.into(),
-                        detail,
-                        accent_kind,
-                    })
-                    .is_err()
+                if locked_now {
+                    lock_cause = status.auto_lock_cause();
+                }
+                // 断线也会解开，那不是用户按的
+                let phone_here = status.connected() && status.phone_remote();
+                if let Some((badge, title, detail, accent_kind)) =
+                    lock_notice(locked_now, lock_cause.as_ref(), phone_here)
+                    && proxy
+                        .send_event(UserEvent::CapsuleNotice {
+                            badge: badge.into(),
+                            title: title.into(),
+                            detail: detail.into(),
+                            accent_kind,
+                        })
+                        .is_err()
                 {
                     return;
                 }
@@ -2520,16 +2520,39 @@ fn side_hint_notice(edge: ms_proto::Edge, current_side: &str) -> Option<(String,
     })
 }
 
+/// 锁上、解开时的胶囊提示：(徽标, 标题, 说明, 颜色类型)。`cause` 是锁上那一刻的原因，
+/// `phone_here` 是手机此刻还连着。
+fn lock_notice(
+    locked: bool,
+    cause: Option<&Cause>,
+    phone_here: bool,
+) -> Option<(&'static str, &'static str, &str, u8)> {
+    Some(match (locked, cause) {
+        // 手机连入和断开：人在手机那头，弹了也没人看；想往外穿的时候再说明原因
+        (true, Some(Cause::Phone)) => return None,
+        (false, Some(Cause::Phone)) if !phone_here => return None,
+        (true, Some(why)) => ("自动锁定", "已自动锁在本机", why.text(), 2),
+        (true, None) => ("锁定", "已锁在本机", "暂时锁定，鼠标不会穿越到对端", 2),
+        (false, _) => ("已解锁", "已解除锁定", "恢复边缘穿越与跨屏互控", 1),
+    })
+}
+
 /// F-1080：「推够了却穿不过去」的胶囊提示文案：(徽标, 标题, 说明, 颜色类型)。
 fn blocked_crossing_notice(
     reason: ms_core::engine::BlockedCrossing,
-    auto_reason: Option<String>,
+    cause: Option<Cause>,
     lock_label: &str,
 ) -> (String, String, String, u8) {
     use ms_core::engine::BlockedCrossing;
     match reason {
-        BlockedCrossing::Locked => match auto_reason {
-            Some(why) => (
+        BlockedCrossing::Locked => match cause {
+            Some(Cause::Phone) => (
+                "暂不穿屏".into(),
+                "手机断开后自动恢复".into(),
+                format!("手机正在远程，按 {lock_label} 解锁"),
+                2,
+            ),
+            Some(Cause::Rule(why)) => (
                 "已锁定".into(),
                 "穿不过去：已自动锁在本机".into(),
                 format!("{why}；离开该应用后自动恢复，或按 {lock_label} 解锁"),
@@ -2577,14 +2600,38 @@ mod tests {
         assert!(detail.contains("Ctrl + Alt + L"), "要告诉用户怎么解锁");
         let (_, _, detail, _) = blocked_crossing_notice(
             BlockedCrossing::Locked,
-            Some("前台应用「游戏」触发自动锁定".into()),
+            Some(Cause::Rule("前台应用「游戏」触发自动锁定".into())),
             "Ctrl + Alt + L",
         );
-        assert!(detail.contains("游戏") && detail.contains("自动恢复"));
+        assert!(detail.contains("游戏") && detail.contains("离开该应用后自动恢复"));
+        // 提示条上只画徽标和说明，标题要悬停才看得到：原因得写在这两处
+        let (badge, _, detail, _) = blocked_crossing_notice(
+            BlockedCrossing::Locked,
+            Some(Cause::Phone),
+            "Ctrl + Alt + L",
+        );
+        assert_eq!(badge, "暂不穿屏");
+        assert_eq!(detail, "手机正在远程，按 Ctrl + Alt + L 解锁");
         let (_, _, detail, _) = blocked_crossing_notice(BlockedCrossing::ReceiveOnly, None, "");
         assert!(detail.contains("控制方式"), "要告诉用户去哪里改");
         let (_, title, detail, _) = blocked_crossing_notice(BlockedCrossing::PeerRefused, None, "");
         assert!(title.contains("不让进入") && detail.contains("解锁") && detail.contains("往回移"));
+    }
+
+    #[test]
+    fn 手机连入断开不弹锁定提示_用户自己按的照样说() {
+        let title = |locked, cause: Option<&Cause>, phone_here| {
+            lock_notice(locked, cause, phone_here).map(|(_, title, ..)| title)
+        };
+        let phone = Some(&Cause::Phone);
+        assert_eq!(title(true, phone, true), None, "手机连入");
+        assert_eq!(title(false, phone, false), None, "手机断开，或这轮连接断了");
+        assert_eq!(title(false, phone, true), Some("已解除锁定"), "用户解锁");
+        let rule = Cause::Rule("「Keynote」全屏中，已自动锁在本机".into());
+        assert_eq!(title(true, Some(&rule), true), Some("已自动锁在本机"));
+        assert_eq!(title(false, Some(&rule), false), Some("已解除锁定"));
+        assert_eq!(title(true, None, true), Some("已锁在本机"), "手动锁定");
+        assert_eq!(title(false, None, false), Some("已解除锁定"));
     }
 
     #[test]

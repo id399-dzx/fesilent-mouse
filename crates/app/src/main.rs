@@ -9,6 +9,7 @@
     windows_subsystem = "windows"
 )]
 
+mod auto_lock;
 mod battery;
 mod brightness;
 mod cli;
@@ -32,6 +33,7 @@ mod phone_models;
 #[cfg(target_os = "macos")]
 mod phone_screen;
 mod record;
+mod screen_settle;
 mod selftest;
 mod session_safety;
 mod shelf;

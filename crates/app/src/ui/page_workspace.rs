@@ -2,6 +2,21 @@
 
 use super::*;
 
+/// 连着时，状态条说清此刻是谁在用键鼠；锁着就说为什么锁着。
+fn control_text(status: &ConnStatus) -> String {
+    if status.local_locked() {
+        return status
+            .auto_lock_cause()
+            .map_or("已临时锁在本机".into(), |cause| cause.text().into());
+    }
+    match status.control_state() {
+        ControlState::Remote => "正在控制另一台电脑",
+        ControlState::Controlled => "另一台电脑正在控制这台",
+        ControlState::Local => "当前使用本机键鼠",
+    }
+    .into()
+}
+
 impl App {
     pub(super) fn apply_connection(&mut self, cfg: &mut Config, restart: bool) -> bool {
         if transfers::center().has_active() {
@@ -79,15 +94,7 @@ impl App {
                 GREEN,
             )
         } else if self.handle.status.connected() && running {
-            let control = if self.handle.status.local_locked() {
-                "已临时锁在本机"
-            } else {
-                match self.handle.status.control_state() {
-                    ControlState::Remote => "正在控制另一台电脑",
-                    ControlState::Controlled => "另一台电脑正在控制这台",
-                    ControlState::Local => "当前使用本机键鼠",
-                }
-            };
+            let control = control_text(&self.handle.status);
             let quality = String::new();
             (
                 "设备已连接".to_owned(),
@@ -285,7 +292,7 @@ impl App {
                         if self.ui_preview {
                             self.handle
                                 .status
-                                .set_local_locked(!self.handle.status.local_locked());
+                                .set_lock(!self.handle.status.local_locked(), None);
                         }
                     }
                     if let Some(address) = self.handle.status.peer_address() {
@@ -1693,6 +1700,19 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 锁着时状态条说出原因() {
+        let status = ConnStatus::new();
+        assert_eq!(control_text(&status), "当前使用本机键鼠");
+        status.set_lock(true, None);
+        assert_eq!(control_text(&status), "已临时锁在本机");
+        status.set_lock(true, Some(Cause::Phone));
+        assert_eq!(control_text(&status), "手机正在远程，暂不穿屏");
+        let rule = "「Keynote」全屏中，已自动锁在本机";
+        status.set_lock(true, Some(Cause::Rule(rule.into())));
+        assert_eq!(control_text(&status), rule);
+    }
 
     #[test]
     fn 首次使用三步_按实际状态逐步点亮() {

@@ -77,6 +77,8 @@ pub struct Snapshot {
     pub remote: Option<String>,
     /// 手机此刻看的就是手机屏
     pub watching: bool,
+    /// 手机连着，或手机屏还没撤掉：这段时间 Mac 不向外穿屏
+    pub occupied: bool,
 }
 
 /// 组件在哪、文件放哪。
@@ -153,8 +155,8 @@ pub struct PhoneScreen {
 }
 
 impl PhoneScreen {
-    /// `notify` 在状态变化后调用（后台线程上），用来请界面重画。
-    pub fn new(spec: Spec, notify: impl Fn() + Send + 'static) -> Self {
+    /// `notify` 在状态变化后带着新状态调用（后台线程上）。
+    pub fn new(spec: Spec, notify: impl Fn(&Snapshot) + Send + 'static) -> Self {
         let snapshot = Arc::new(Mutex::new(Snapshot::default()));
         let (events, inbox) = mpsc::channel();
         let supervisor = Supervisor {
@@ -225,7 +227,7 @@ struct Supervisor {
     spec: Spec,
     events: Sender<Event>,
     snapshot: Arc<Mutex<Snapshot>>,
-    notify: Box<dyn Fn() + Send>,
+    notify: Box<dyn Fn(&Snapshot) + Send>,
     enabled: bool,
     running: Option<Running>,
     /// 近来意外退出的时刻
@@ -386,6 +388,8 @@ impl Supervisor {
         let Some(mut running) = self.running.take_if(|r| r.id == id) else {
             return;
         };
+        // 它一退出，屏就跟着没了
+        self.store(|s| s.occupied = false);
         // 输入已经断了，就是我们让它退出的
         let asked = running.stdin.take().is_none();
         let code = match running.child.wait() {
@@ -428,7 +432,7 @@ impl Supervisor {
         self.publish(Phase::Failed(reason.to_owned()));
     }
 
-    /// 只换阶段：型号留着，手机的情况清掉。
+    /// 只换阶段：型号留着，手机的情况清掉。手机占没占着不动：关了开关，屏也要等它收完尾才撤。
     fn publish(&self, phase: Phase) {
         self.store(|s| {
             s.phase = phase;
@@ -438,6 +442,8 @@ impl Supervisor {
     }
 
     fn publish_state(&self, state: StateLine) {
+        let occupied = matches!(state.phase.as_str(), "connected" | "reconnecting")
+            || matches!(state.screen.as_str(), "preparing" | "ready");
         let phase = match (&state.conflict, state.trusted, state.phase.as_str()) {
             (Some(name), ..) => Phase::Conflict(name.clone()),
             (None, false, _) => Phase::NeedsPermission,
@@ -455,19 +461,20 @@ impl Supervisor {
                 zoom: state.zoom,
                 remote: state.remote,
                 watching: state.watching,
+                occupied,
             }
         });
     }
 
-    /// 真的变了才通知界面重画。
+    /// 真的变了才通知。
     fn store(&self, change: impl FnOnce(&mut Snapshot)) {
-        let changed = self.snapshot.lock().is_ok_and(|mut shared| {
+        let changed = self.snapshot.lock().ok().and_then(|mut shared| {
             let before = shared.clone();
             change(&mut shared);
-            *shared != before
+            (*shared != before).then(|| shared.clone())
         });
-        if changed {
-            (self.notify)();
+        if let Some(snapshot) = changed {
+            (self.notify)(&snapshot);
         }
     }
 }
@@ -599,6 +606,8 @@ mod tests {
         dir: PathBuf,
         phone: PhoneScreen,
         notified: Arc<AtomicUsize>,
+        /// 最近一次通知带来的状态
+        told: Arc<Mutex<Snapshot>>,
     }
 
     impl Fake {
@@ -616,6 +625,8 @@ mod tests {
             std::fs::write(dir.join("script"), format!("echo x >> started\n{script}\n")).unwrap();
             let notified = Arc::new(AtomicUsize::new(0));
             let count = Arc::clone(&notified);
+            let told = Arc::new(Mutex::new(Snapshot::default()));
+            let latest = Arc::clone(&told);
             let phone = PhoneScreen::new(
                 Spec {
                     helper: Some(HELPER.into()),
@@ -624,7 +635,8 @@ mod tests {
                     os_major,
                     timing,
                 },
-                move || {
+                move |snapshot| {
+                    *latest.lock().unwrap() = snapshot.clone();
                     count.fetch_add(1, Ordering::Relaxed);
                 },
             );
@@ -632,6 +644,7 @@ mod tests {
                 dir,
                 phone,
                 notified,
+                told,
             }
         }
 
@@ -707,6 +720,72 @@ cat > /dev/null"#
             f.phone.snapshot().device.as_deref() == Some("iPhone Air")
         });
         assert_eq!(fake.phone.snapshot().zoom, None);
+    }
+
+    #[test]
+    fn 手机连着或屏还没撤_都算占着() {
+        let states = [
+            ("waiting", "off", false),
+            ("connected", "off", true),
+            ("connected", "failed", true),
+            ("waiting", "failed", false),
+            ("waiting", "preparing", true),
+            ("reconnecting", "ready", true),
+            ("waiting", "ready", true),
+            ("waiting", "off", false),
+        ];
+        let script: String = states
+            .iter()
+            .enumerate()
+            .map(|(i, (phase, screen, _))| {
+                format!(
+                    "while [ ! -e {i} ]; do sleep 0.02; done\necho '{{\"kind\":\"state\",\"trusted\":true,\"phase\":\"{phase}\",\"device\":\"第 {i} 条\",\"screen\":\"{screen}\"}}'\n"
+                )
+            })
+            .collect();
+        let fake = Fake::new(&format!("{script}cat > /dev/null"));
+        fake.phone.set_enabled(true);
+        for (i, (phase, screen, expected)) in states.iter().enumerate() {
+            std::fs::write(fake.dir.join(i.to_string()), "").unwrap();
+            fake.wait("下一条状态", |f| {
+                f.phone.snapshot().device == Some(format!("第 {i} 条"))
+            });
+            assert_eq!(
+                fake.phone.snapshot().occupied,
+                *expected,
+                "{phase} {screen}"
+            );
+        }
+    }
+
+    #[test]
+    fn 组件退出后不再算手机连着() {
+        const CONNECTED: &str =
+            r#"echo '{"kind":"state","trusted":true,"phase":"connected","screen":"ready"}'"#;
+        let occupied = |f: &Fake| f.told.lock().unwrap().occupied;
+
+        // 关了开关：收尾那几秒窗口还在往回放、屏还在，退出了才算
+        let fake = Fake::new(&format!(
+            "{CONNECTED}\ncat > /dev/null\nwhile [ ! -e cleaned ]; do sleep 0.02; done"
+        ));
+        fake.phone.set_enabled(true);
+        fake.wait("手机连入", occupied);
+        fake.phone.set_enabled(false);
+        fake.wait("开关关上", |f| f.phone.snapshot().phase == Phase::Off);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(occupied(&fake), "屏还没撤");
+        std::fs::write(fake.dir.join("cleaned"), "").unwrap();
+        fake.wait("收尾完", |f| !occupied(f));
+
+        // 崩溃：屏跟着没了，等重启的时候不能一直锁着
+        let fake = Fake::new(&format!(
+            "{CONNECTED}\nwhile [ ! -e crash ]; do sleep 0.02; done\nexit 1"
+        ));
+        fake.phone.set_enabled(true);
+        fake.wait("手机连入", occupied);
+        std::fs::write(fake.dir.join("crash"), "").unwrap();
+        fake.wait("崩溃", |f| !occupied(f));
+        assert_eq!(fake.phone.snapshot().phase, Phase::Starting);
     }
 
     #[test]
@@ -931,7 +1010,7 @@ cat > /dev/null"#
                 os_major: 26,
                 timing: NEVER,
             },
-            || {},
+            |_| {},
         );
         phone.set_enabled(true);
         let deadline = Instant::now() + Duration::from_secs(5);

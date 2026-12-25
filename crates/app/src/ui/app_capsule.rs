@@ -242,7 +242,7 @@ impl App {
             phase: self.handle.status.displayed_phase(),
             control_state: self.handle.status.control_state(),
             locked: self.handle.status.local_locked(),
-            auto_lock_reason: self.handle.status.auto_lock_reason(),
+            auto_lock: self.handle.status.auto_lock_cause(),
             rtt_ms: self.handle.status.rtt_ms(),
             peer,
             active_device_id: active_id,
