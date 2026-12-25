@@ -65,6 +65,8 @@ const BOTTOM_MARGIN: f64 = if cfg!(target_os = "macos") {
 const SIDE_MARGIN: f64 = 8.0;
 /// 触碰边界唤出轮询间隔（轻量，仅检查光标位置，零 GL 开销）。
 const EDGE_PEEK_POLL: Duration = Duration::from_millis(120);
+/// 多久核对一次胶囊还在不在原位（F-1099）。
+const PLACE_CHECK: Duration = Duration::from_secs(1);
 /// 触碰边界刚浮现后的宽限停留时间，给用户移入胶囊的余裕。
 const EDGE_PEEK_GRACE: Duration = Duration::from_millis(1_400);
 /// 胶囊与对端穿越边重合时的边界轻停防误触时长。
@@ -480,6 +482,9 @@ pub(super) struct StatusCapsule {
     focused: bool,
     placed_size: Option<(f64, f64)>,
     placed_pos: Option<(f64, f64)>,
+    /// 下次核对位置的时刻，以及上次核对时是不是离了位（只在刚离位时记日志）。
+    place_check_at: Instant,
+    out_of_place: bool,
     edge: CapsuleEdge,
     anchor_x: f32,
     monitor_name: Option<String>,
@@ -554,6 +559,8 @@ impl StatusCapsule {
             focused: false,
             placed_size: None,
             placed_pos: None,
+            place_check_at: now,
+            out_of_place: false,
             edge: CapsuleEdge::Top,
             anchor_x: 0.5,
             monitor_name: None,
@@ -678,11 +685,8 @@ impl StatusCapsule {
             };
         }
         if changed && self.visible && self.drag_origin.is_none() {
-            let size = match self.stage {
-                Stage::Hidden => return,
-                Stage::Compact => self.compact_size,
-                Stage::Toast => TOAST_WIN,
-                Stage::Expanded => EXPANDED_WIN,
+            let Some(size) = self.stage_size() else {
+                return;
             };
             if let Some(px) = self.place_anchored(size) {
                 self.gl_surface.resize(
@@ -905,14 +909,23 @@ impl StatusCapsule {
             .or_else(|| self.window.available_monitors().next())
     }
 
-    /// 按锚点摆放并设尺寸；尺寸当场生效时返回新的物理尺寸（此时不会再收到 Resized，
-    /// 调用方若正在绘制，要立即同步 GL 画布，见 TECH-REVIEW B-21）。
-    fn place_anchored(&mut self, size: (f64, f64)) -> Option<winit::dpi::PhysicalSize<u32>> {
+    /// 此刻这个形态有多大；藏着时没有。
+    fn stage_size(&self) -> Option<(f64, f64)> {
+        match self.stage {
+            Stage::Hidden => None,
+            Stage::Compact => Some(self.compact_size),
+            Stage::Toast => Some(TOAST_WIN),
+            Stage::Expanded => Some(EXPANDED_WIN),
+        }
+    }
+
+    /// 按锚点算出窗口该在哪、多大，以及那块屏的缩放。
+    fn target_frame(&self, size: (f64, f64)) -> Option<((f64, f64, f64, f64), f64)> {
         let monitor = self.dock_monitor()?;
         let scale = monitor.scale_factor();
         let mpos = monitor.position();
         let msize = monitor.size();
-        let (x, y, w, h) = place_capsule_anchored(
+        let frame = place_capsule_anchored(
             (f64::from(mpos.x), f64::from(mpos.y)),
             (f64::from(msize.width), f64::from(msize.height)),
             scale,
@@ -923,6 +936,45 @@ impl StatusCapsule {
             BOTTOM_MARGIN,
             PHYSICAL_COORDS,
         );
+        Some((frame, scale))
+    }
+
+    /// 屏幕改了分辨率或排列，系统会把窗口挪走，常常挪到屏幕外面，又没有事件告诉我们：
+    /// 隔一会儿核对一次，不在原位就摆回来（F-1099）。
+    fn keep_in_place(&mut self, now: Instant) {
+        if now < self.place_check_at || !self.visible || self.drag_origin.is_some() {
+            return;
+        }
+        self.place_check_at = now + PLACE_CHECK;
+        let Some(size) = self.stage_size() else {
+            return;
+        };
+        let (Some(((x, y, ..), _)), Ok(at)) =
+            (self.target_frame(size), self.window.outer_position())
+        else {
+            return;
+        };
+        let unit = if PHYSICAL_COORDS {
+            1.0
+        } else {
+            self.window.scale_factor()
+        };
+        let at = (f64::from(at.x) / unit, f64::from(at.y) / unit);
+        let moved = out_of_place((x, y), at);
+        if moved {
+            if !self.out_of_place {
+                tracing::info!(target: "mouseshare::ui", from_x = at.0, from_y = at.1, x, y, "胶囊被挪走了，摆回原位");
+            }
+            self.place_anchored(size);
+            self.request_frame();
+        }
+        self.out_of_place = moved;
+    }
+
+    /// 按锚点摆放并设尺寸；尺寸当场生效时返回新的物理尺寸（此时不会再收到 Resized，
+    /// 调用方若正在绘制，要立即同步 GL 画布，见 TECH-REVIEW B-21）。
+    fn place_anchored(&mut self, size: (f64, f64)) -> Option<winit::dpi::PhysicalSize<u32>> {
+        let ((x, y, w, h), scale) = self.target_frame(size)?;
         let resize = self.placed_size != Some((w, h));
         if PHYSICAL_COORDS {
             self.window
@@ -1021,11 +1073,8 @@ impl StatusCapsule {
         self.anchor_x = anchor_x;
         self.monitor_name = monitor_name.clone();
         self.compact_size = compact_size_for(edge, snap, has_transfer);
-        let logical = match self.stage {
-            Stage::Compact => self.compact_size,
-            Stage::Toast => TOAST_WIN,
-            Stage::Expanded => EXPANDED_WIN,
-            Stage::Hidden => return Some((edge, anchor_x, monitor_name)),
+        let Some(logical) = self.stage_size() else {
+            return Some((edge, anchor_x, monitor_name));
         };
         if let Some(new_size) = self.place_anchored(logical) {
             self.gl_surface.resize(
@@ -1196,6 +1245,7 @@ impl StatusCapsule {
         hover_expand: bool,
         same_edge_as_peer: bool,
     ) {
+        self.keep_in_place(now);
         if mode == CapsuleMode::EdgePeek && !self.preview_locked {
             if self.stage == Stage::Hidden {
                 if self.cursor_touches_edge_peek(same_edge_as_peer) {
@@ -2536,6 +2586,11 @@ fn snap_edge_for_drop(mb: MonitorBounds, drop_x: f64, drop_y: f64) -> CapsuleEdg
     }
 }
 
+/// 窗口该在 `want`，实际在 `at`：差得多了才算离位，取整的误差不算。
+fn out_of_place(want: (f64, f64), at: (f64, f64)) -> bool {
+    (want.0 - at.0).abs() > 2.0 || (want.1 - at.1).abs() > 2.0
+}
+
 /// 纯函数：计算胶囊按指定停靠边与锚点比例在目标显示器上的窗口位置与尺寸。
 /// 顶/底停靠时 `anchor_x` 为水平比例；左/右停靠时为垂直比例。
 #[allow(clippy::too_many_arguments)]
@@ -2927,6 +2982,32 @@ mod tests {
         );
         assert_eq!((rx, rw, rh), (-1600.0 + 1600.0 - 38.0 - 8.0, 38.0, 120.0));
         assert_eq!(ry, -965.0 + 8.0 + ((2560.0 - 120.0 - 60.0) * 0.5));
+    }
+
+    /// 数字是 2026-12-24 在虚拟屏上实测的（F-1099）：胶囊停在 2560×1440 的屏顶部，改成 1280×720 后被
+    /// 系统挪到屏幕上沿之外，改回来又落到了主屏上。
+    #[test]
+    fn 屏幕改了分辨率_胶囊算离位() {
+        let want = |left: f64, w: f64, h: f64| {
+            let (x, y, ..) = place_capsule_anchored(
+                (left, 0.0),
+                (w, h),
+                1.0,
+                (355.0, 32.0),
+                CapsuleEdge::Top,
+                0.5,
+                28.0,
+                14.0,
+                false,
+            );
+            (x, y)
+        };
+        let big = want(-2560.0, 2560.0, 1440.0);
+        assert!(!out_of_place(big, (-1457.0, 28.0)), "没人动过");
+        assert!(!out_of_place(big, (-1456.0, 28.0)), "取整差一点不算");
+        let small = want(-1280.0, 1280.0, 720.0);
+        assert!(out_of_place(small, (-1280.0, -692.0)), "改小之后");
+        assert!(out_of_place(big, (960.0, 1804.0)), "改回来之后");
     }
 
     #[test]
