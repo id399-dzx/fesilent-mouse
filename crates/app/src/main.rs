@@ -27,6 +27,8 @@ mod input_transport;
 mod layout_profiles;
 mod logging;
 mod nearby;
+#[cfg(target_os = "macos")]
+mod phone_screen;
 mod record;
 mod selftest;
 mod session_safety;
@@ -84,6 +86,24 @@ fn main() -> ExitCode {
     // 自检模式：不需要日志/平台装配，直接跑并按结果设退出码
     if args.selftest {
         return if selftest::run() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    }
+
+    // 手机屏组件的自检：同样不碰日志与平台装配。要用 `open` 启动 App 包来跑，
+    // 直接在终端里运行时，系统查的是终端的权限（用法见 helpers/phone-screen/README.md）。
+    #[cfg(target_os = "macos")]
+    if args.phone_screen_check || args.phone_screen_preview {
+        let passed = phone_screen::Spec::current(args.log_dir.clone()).is_some_and(|spec| {
+            if args.phone_screen_preview {
+                phone_screen::run_preview(&spec, std::time::Duration::from_secs(10))
+            } else {
+                phone_screen::run_check(&spec)
+            }
+        });
+        return if passed {
             ExitCode::SUCCESS
         } else {
             ExitCode::FAILURE

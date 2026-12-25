@@ -133,3 +133,10 @@ mod imp {
 
 #[cfg(target_os = "macos")]
 pub use imp::MacPlatform;
+
+/// 系统的大版本号，如 macOS 26.6.2 是 26。
+#[cfg(target_os = "macos")]
+pub fn os_major_version() -> u32 {
+    let version = objc2_foundation::NSProcessInfo::processInfo().operatingSystemVersion();
+    u32::try_from(version.majorVersion).unwrap_or(0)
+}

@@ -107,6 +107,24 @@ def loader_smoke(binary):
     require(result.returncode == 2, "loader 自检未按预期在参数解析阶段退出（要求 exit 2）")
 
 
+def verify_phone_screen(bundle, smoke):
+    """手机屏组件（F-1095）。少了它主程序照常能开，要到用户打开开关才会发现，所以在这里拦。"""
+    helper = bundle / "Contents/Helpers/PhoneScreen.app"
+    binary = helper / "Contents/MacOS/fesilent-phone-screen"
+    require(binary.is_file(), "bundle 缺少手机屏组件")
+    require(os.access(binary, os.X_OK), "手机屏组件没有执行权限")
+    verify_macho(binary.read_bytes()[:32])
+    info = plistlib.loads((helper / "Contents/Info.plist").read_bytes())
+    require(info.get("CFBundleIdentifier") == "com.fesilent.mouse.phone-screen", "手机屏组件的 bundle id 不正确")
+    outer = plistlib.loads((bundle / "Contents/Info.plist").read_bytes())
+    require(info.get("CFBundleShortVersionString") == outer.get("CFBundleShortVersionString"),
+            "手机屏组件的版本与主程序不一致")
+    for name in ("device-models.json", "LICENSES.txt"):
+        require((helper / "Contents/Resources" / name).is_file(), "手机屏组件缺少 " + name)
+    if smoke:
+        loader_smoke(binary)
+
+
 def verify_bundle(bundle, smoke):
     binary = bundle / "Contents/MacOS/fesilent-mouse"
     require(binary.is_file(), "bundle 缺少主程序")
@@ -114,6 +132,7 @@ def verify_bundle(bundle, smoke):
     verify_macho(binary.read_bytes()[:32])
     verify_plist((bundle / "Contents/Info.plist").read_bytes())
     require((bundle / "Contents/Resources/icon.icns").is_file(), "bundle 缺少图标")
+    verify_phone_screen(bundle, smoke)
     require((bundle / "Contents/_CodeSignature/CodeResources").is_file(), "bundle 缺少代码签名资源")
     if sys.platform == "darwin":
         run_checked(["codesign", "--verify", "--deep", "--strict", str(bundle)])

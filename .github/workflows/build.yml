@@ -129,6 +129,9 @@ jobs:
     # GitHub 的 macos-15 标准镜像为 M1 arm64；运行时再校验，防止错发架构。
     runs-on: macos-15
     timeout-minutes: 45
+    env:
+      # 手机屏组件要 macOS 26 的开发包，镜像默认的 Xcode 16.4 编不了；只给它用，主程序不变（F-1095）。
+      FESILENT_PHONE_DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
     steps:
       - uses: actions/checkout@v4
       - name: Verify Apple Silicon runner
@@ -151,6 +154,8 @@ jobs:
           bash scripts/build-macos-dmg.sh "$ver" dist/fesilent-mouse.app "dist/FesilentMouse-${ver}-macOS-arm64.dmg"
           cd dist
           shasum -a 256 fesilent-mouse-macOS-arm64.zip FesilentMouse-*-macOS-arm64.dmg > SHA256SUMS
+      - name: Test phone screen component
+        run: python3 -B scripts/phone-screen.py test
       - name: Test workspace
         run: cargo test --workspace --locked
       - name: Check Clippy warnings

@@ -378,6 +378,10 @@ pub struct Config {
     /// 边缘推挤蓄力时在屏幕边显示液态光弧反馈（Phase 3，默认开）。
     #[serde(default = "default_true")]
     pub edge_tension_effect: bool,
+    /// 手机用 UU远程 这类软件连入时多出一块手机屏（F-1095，仅 macOS，默认关）。
+    /// 型号、文字大小、置顶的应用存在组件自己的文件里，手机上也能改。
+    #[serde(default)]
+    pub phone_screen: bool,
 }
 
 impl Default for Config {
@@ -423,6 +427,7 @@ impl Default for Config {
             auto_lock_fullscreen: true,
             auto_lock_apps: Vec::new(),
             edge_tension_effect: true,
+            phone_screen: false,
         }
     }
 }

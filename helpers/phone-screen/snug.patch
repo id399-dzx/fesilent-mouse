@@ -1,0 +1,385 @@
+--- a/Sources/Snug/App/AppController+Intents.swift
++++ b/Sources/Snug/App/AppController+Intents.swift
+@@ -1,6 +1,5 @@
+ // AppController 的意图（设置窗口、菜单栏、各块屏上的面板都走这里）和退出收尾
+ import AppKit
+-import ServiceManagement
+ import SnugCore
+ 
+ extension AppController: AppIntents {
+@@ -120,31 +119,6 @@
+         catalog.setPins(state.config.pinnedApps)
+     }
+ 
+-    /// 打开没成时写明原因：在「登录项」里被关过（系统要用户去那里允许）、不在「应用程序」里，还是别的
+-    func setLaunchAtLogin(_ on: Bool) {
+-        var failed = false
+-        do {
+-            if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
+-            Log.info("设置：开机启动 → \(on ? "开" : "关")")
+-        } catch {
+-            failed = true
+-            Log.error("开机启动设置失败（\(Bundle.main.bundlePath)）：\(error)")
+-        }
+-        let status = SMAppService.mainApp.status
+-        let issue: LoginItemIssue? = if on, status == .requiresApproval {
+-            .needsApproval
+-        } else if failed {
+-            Bundle.main.bundlePath.hasPrefix("/Applications/") ? .failed : .notInApplications
+-        } else {
+-            nil
+-        }
+-        if issue == .needsApproval { Log.warn("开机启动待用户在「登录项」里允许") }
+-        state.update(\.loginItemIssue, issue)
+-        refreshLaunchAtLogin()
+-    }
+-
+-    func openLoginItemsSettings() { SMAppService.openSystemSettingsLoginItems() }
+-
+     /// 装了哪些不随时认屏的远控：启动时、Snug 被激活（打开设置）时重查，装上、删掉不用重启 Snug
+     func refreshRemoteInstalls() {
+         let installed = Remotes.all.map(\.identity).filter { remote in
+@@ -153,37 +127,7 @@
+         state.update(\.perConnectionRemotes, installed.filter { $0.screenDiscovery == .perConnection }.map(\.displayName))
+     }
+ 
+-    func refreshLaunchAtLogin() {
+-        let enabled = SMAppService.mainApp.status == .enabled
+-        state.update(\.launchAtLogin, enabled)
+-        if enabled { state.update(\.loginItemIssue, nil) }
+-    }
+-
+-    func markWelcomed() { changeConfig("看过欢迎页") { $0.welcomed = true } }
+-
+-    /// 记下这次运行的版本，交回是不是刚换了版本（应用内更新或手动替换）。第一次记的不算
+-    func recordVersion() -> Bool {
+-        guard let current = Updater.current, state.config.lastVersion != current else { return false }
+-        let previous = state.config.lastVersion
+-        changeConfig("运行版本 → \(current)") { $0.lastVersion = current }
+-        return previous != nil
+-    }
+-
+-    func quitLegacyApp() { LegacyApp.quit() }
+-
+     func quit() { onQuitRequested?() }
+-
+-    func checkForUpdates() { updater.check(userInitiated: true) }
+-
+-    func installUpdate() { updater.install() }
+-
+-    /// 换了更新源，上一个源连不上之类的提示就不作数了
+-    func setUpdateSource(_ source: UpdateSource) {
+-        guard changeConfig("更新源 → \(source.title)", { $0.updateSource = source }) else { return }
+-        state.update.problem = nil
+-    }
+-
+-    func openDownloadPage() { NSWorkspace.shared.open(state.config.updateSource.downloadPage) }
+ 
+     // MARK: 退出收尾
+ 
+@@ -276,23 +220,3 @@
+     func cancelCrop() { app.screenshots.cancelCrop() }
+     func finishCrop(_ selection: CGRect) { app.screenshots.finishCrop(selection) }
+ }
+-
+-/// 一块桌面模式的屏的资源库的意图：落到这块屏上
+-final class DesktopScreenIntents: DesktopIntents {
+-    let id: ScreenID
+-    private unowned let app: AppController
+-    private var desks: DeskSet { app.desks }
+-
+-    init(id: ScreenID, app: AppController) {
+-        self.id = id
+-        self.app = app
+-    }
+-
+-    func focus(_ window: WindowInfo) { desks.focus(window, on: id) }
+-    func pull(_ window: WindowInfo) { desks.pull(window, on: id) }
+-    func open(_ app: AppInfo) { desks.open(app, on: id) }
+-    func putBack(_ window: WindowKey) { desks.putBack(window, on: id) }
+-    func setBehavior(_ behavior: ScreenBehavior) { app.setScreenBehavior(id, behavior) }
+-    func setPinned(_ app: AppInfo, _ on: Bool) { self.app.setPinned(app, on) }
+-    func dismissNotice() { desks.dismissNotice(on: id) }
+-}
+--- a/Sources/Snug/App/AppController.swift
++++ b/Sources/Snug/App/AppController.swift
+@@ -16,7 +16,6 @@
+     static let verifyInterval: TimeInterval = 2
+ 
+     let state = AppState()
+-    let updater: Updater
+     let desks: DeskSet
+     /// App 资源库的统一数据源（触摸、桌面两种模式的资源库共用）。界面碰得到的系统入口只有 desks 和它
+     let catalog: AppCatalog
+@@ -61,7 +60,6 @@
+         state.previewing = preview
+         state.devices = devices
+         state.accessibilityTrusted = AX.isTrusted
+-        updater = Updater(state: state)
+         AX.configureTimeout()
+         // 选过的型号按机型库现在的数值来（机型库改过数值时跟着改），建屏前就定下来
+         for screen in store.config.screens {
+@@ -69,12 +67,6 @@
+             guard resolved != screen.device else { continue }
+             changeConfig("「\(screen.name)」的型号 \(resolved.title) 按机型库更新") { config in
+                 if let i = config.screens.firstIndex(where: { $0.id == screen.id }) { config.screens[i].device = resolved }
+-            }
+-        }
+-        // 2.6.x 设的主屏只在远程时生效；改为常驻后，代价要在设置里看过确认框才算数。升上来先撤掉，同样在建屏前定下来
+-        if let current = Updater.current, let last = store.config.lastVersion {
+-            changeConfig("从 \(last) 升级：原先只在远程时生效的设为主屏改回「不改」（现为常驻，需在设置中重新选定）") {
+-                _ = $0.dropRemoteOnlyMain(running: current)
+             }
+         }
+     }
+--- a/Sources/Snug/App/AppState.swift
++++ b/Sources/Snug/App/AppState.swift
+@@ -41,17 +41,10 @@
+     var accessibilityTrusted = false
+     /// 录屏权限：触摸模式的屏上的截图要它，和辅助功能分开授权（开了截图键才去读）
+     var screenRecordingTrusted = false
+-    var launchAtLogin = false
+-    /// 上一次打开开机启动没成
+-    var loginItemIssue: LoginItemIssue?
+     /// 上一次改设置没能写进 config.json
+     var configSaveFailed = false
+-    /// 旧版「UU远程伴侣」正在运行
+-    var legacyAppRunning = false
+     /// 正在退出收尾
+     var quitting = false
+-    /// 应用内更新：查到了什么、进行到哪（Updater 写）
+-    var update = UpdateState()
+     /// 屏上浮着的截图界面：缩略图、裁剪或一句结果（Screenshots 写），和它在哪块屏上
+     var screenshotOverlay: ScreenshotOverlay?
+     var screenshotScreen: ScreenID?
+@@ -93,14 +86,6 @@
+     }
+ }
+ 
+-enum LoginItemIssue: Equatable {
+-    /// 用户在「登录项」里关过 Snug，要在那里允许
+-    case needsApproval
+-    /// Snug 不在「应用程序」里
+-    case notInApplications
+-    case failed
+-}
+-
+ /// 触摸模式的屏上的面板看到的状态：这块屏自己的（含触摸模式那部分），加上全局的「正在退出 / 正在关闭」
+ @dynamicMemberLookup
+ struct PanelState: Equatable {
+@@ -137,19 +122,9 @@
+     func setMainScreen(_ id: ScreenID?)
+     func setGestures(_ on: Bool)
+     func setZoomSteps(_ steps: Int, for group: ZoomGroup)
+-    func setLaunchAtLogin(_ on: Bool)
+-    /// 开机启动待允许：直接打开系统设置的「登录项」
+-    func openLoginItemsSettings()
+-    func markWelcomed()
+-    func quitLegacyApp()
+     /// 不等重连窗口，立即结束本次远程（断开后的重连等待期里才有意义，issue #29）
+     func endSessionNow()
+     func quit()
+-    func checkForUpdates()
+-    func installUpdate()
+-    func setUpdateSource(_ source: UpdateSource)
+-    /// 自动更新走不通时，打开所选更新源的下载地址
+-    func openDownloadPage()
+     /// 指示条上的相机键（截图）
+     func setScreenshot(_ on: Bool)
+     /// 置顶、取消置顶（两种模式的资源库都走这里）：资源库当场重排
+@@ -192,15 +167,3 @@
+     /// selection 是图片里的比例（0…1，见 CropGeometry）
+     func finishCrop(_ selection: CGRect)
+ }
+-
+-/// 打开各个窗口
+-@MainActor
+-protocol Navigation: AnyObject, Sendable {
+-    /// 设置、关于：从菜单栏打开时摆到点的那块屏上（display 为点的那块屏，不是从菜单栏打开的给 nil）
+-    func openSettings(on display: DisplayID?)
+-    func openWelcome()
+-    func openAbout(on display: DisplayID?)
+-    func openUpdate()
+-    /// 调这块屏的分辨率（屏幕详情里的「调整…」）
+-    func openResolution(_ id: ScreenID)
+-}
+--- a/Sources/Snug/Screens/TouchScreenPage.swift
++++ b/Sources/Snug/Screens/TouchScreenPage.swift
+@@ -50,9 +50,6 @@
+ 
+     private func content(_ config: ScreenConfig) -> some View {
+         VStack(alignment: .leading, spacing: 0) {
+-            TitledSection("模式") { BehaviorList(current: ScreenPlan.behavior(of: config), choose: use) }
+-                .padding(.top, TouchTokens.Space.s)
+-            FootnoteLink(title: "两种模式有什么不同？") { pages.open(.modes) }
+             TitledSection("显示") {
+                 VStack(spacing: 0) {
+                     LinkRow(title: "型号", value: config.device.displayName) { pages.open(.model) }
+@@ -109,30 +106,6 @@
+         .padding(.top, TouchTokens.Space.section)
+     }
+ 
+-    /// 选中的那种不用再选；选另一种回到首页，整屏写明「正在切换」
+-    private func use(_ behavior: ScreenBehavior) {
+-        guard let config = state.screen(screen), behavior != ScreenPlan.behavior(of: config) else { return }
+-        pages.close()
+-        intents.setBehavior(behavior)
+-    }
+-}
+-
+-/// 两种模式，选中的打勾：图标、名字、怎么用。分隔线从字起，和 iOS 设置里带图标的行一样
+-private struct BehaviorList: View {
+-    let current: ScreenBehavior
+-    let choose: (ScreenBehavior) -> Void
+-
+-    var body: some View {
+-        ListCard(ScreenBehavior.allCases, dividerInset: RowSymbol.textInset) { behavior in
+-            CheckRow(selected: behavior == current, minHeight: TouchTokens.Size.touchTarget + TouchTokens.Space.m) { choose(behavior) } label: {
+-                RowSymbol(symbol: behavior.symbol)
+-                VStack(alignment: .leading, spacing: TouchTokens.Space.xs) {
+-                    Text(behavior.title).font(TouchTokens.Font.body.font)
+-                    Text(behavior.summary).font(TouchTokens.Font.label.font).foregroundStyle(.secondary).lineLimit(1)
+-                }
+-            }
+-        }
+-    }
+ }
+ 
+ /// 点进下一页的一行：左边名字，右边现在的值和「›」。值太长时截它，名字不截
+--- a/Sources/Snug/Screens/TouchStyle.swift
++++ b/Sources/Snug/Screens/TouchStyle.swift
+@@ -10,10 +10,17 @@
+     static var backgroundNSColor: NSColor { NSColor(background) }
+ }
+ 
++private struct TopTrailingClearKey: EnvironmentKey {
++    static let defaultValue: CGFloat = 0
++}
++
+ extension EnvironmentValues {
+     /// 这块屏右上角要让开的宽度：顶栏最右边的按钮（首页的「型号」、搜索页的「取消」、型号页的「完成」、裁剪的「完成」）往左挪这么多。
+     /// 整块屏共用，建面板时按这块屏的类别注入（见 View.screenPanel），各页只读它、不认类别
+-    @Entry var topTrailingClear: CGFloat = 0
++    var topTrailingClear: CGFloat {
++        get { self[TopTrailingClearKey.self] }
++        set { self[TopTrailingClearKey.self] = newValue }
++    }
+ }
+ 
+ extension DeviceKind {
+--- a/Sources/Snug/Screens/TouchZoomPage.swift
++++ b/Sources/Snug/Screens/TouchZoomPage.swift
+@@ -10,7 +10,7 @@
+     private static let reasons = [
+         Reason(symbol: "terminal", title: ZoomBook.appKinds, detail: "⌘+ / ⌘− 仅改变字号，还原时按相同级数缩回"),
+         Reason(symbol: "safari", title: "浏览器", detail: "缩放按网站记住，会影响同一网站的其他窗口，且无法准确还原"),
+-        Reason(symbol: "keyboard", title: "其他 App", detail: "⌘+ / ⌘− 在各 App 中作用不一，Snug 不代为发送"),
++        Reason(symbol: "keyboard", title: "其他 App", detail: "⌘+ / ⌘− 在各 App 中作用不一，不代为发送"),
+     ]
+ 
+     var body: some View {
+@@ -19,7 +19,7 @@
+             ScrollView {
+                 VStack(alignment: .leading, spacing: TouchTokens.Space.s) {
+                     ListCard(Self.reasons, dividerInset: RowSymbol.textInset) { ReasonRow(reason: $0) }
+-                    Footnote("浏览器与其他 App 可按 ⌘+ / ⌘− 自行缩放；默认级数在 Mac 的「设置 › 触控」中调整")
++                    Footnote("浏览器与其他 App 可按 ⌘+ / ⌘− 自行缩放")
+                 }
+                 .readableColumn()
+             }
+--- a/Sources/Snug/UI/DeviceText.swift
++++ b/Sources/Snug/UI/DeviceText.swift
+@@ -190,3 +190,16 @@
+     /// 读数下面那行的图标：清晰打勾，略软半个圆
+     var symbol: String { isSharp ? "checkmark.circle.fill" : "circle.lefthalf.filled" }
+ }
++
++// 原来写在 ScreenSheets.swift（设置窗口，这里不要）里，屏上的型号页也用它
++extension DeviceCatalog.Brand {
++    /// 品牌分节的名字（屏上的型号页用）：只列一类时就是品牌名；
++    /// 几类混着列时手机以外的写明类别（「Apple · 平板」），手机最常见，不写
++    func label(mixed: Bool) -> String {
++        guard mixed else { return name }
++        switch kind {
++        case .phone: return name
++        case .tablet, .computer: return "\(name) · \(kind.title)"
++        }
++    }
++}
+--- a/Sources/Snug/UI/PermissionName.swift
++++ b/Sources/Snug/UI/PermissionName.swift
+@@ -1,11 +1,9 @@
+ // 权限在系统设置里的叫法：菜单、设置页、欢迎页、屏上的提示都用它，用户照着字面就能在系统设置里找到
+ import Foundation
+-import PermissionFlow
+ 
+ enum PermissionName {
+     /// macOS 27 起叫「设备控制和数据访问」，更早叫「辅助功能」
+-    static let accessibility = PermissionFlowResources.localizedString(
+-        for: PermissionFlowResources.accessibilityName(), localeIdentifier: "zh-Hans")
++    static let accessibility = ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 27 ? "设备控制和数据访问" : "辅助功能"
+     /// macOS 15 起叫「录屏与系统录音」，更早叫「屏幕录制」（PermissionFlow 只有旧叫法）
+     static let screenRecording = ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 15 ? "录屏与系统录音" : "屏幕录制"
+ }
+--- a/Sources/Snug/UI/ResolutionPreview.swift
++++ b/Sources/Snug/UI/ResolutionPreview.swift
+@@ -89,8 +89,8 @@
+     private static let sampleLines = [
+         "$ swift build -c release",
+         "Building for production...",
+-        "[12/36] Compiling SnugCore ScreenFit.swift",
+-        "[27/36] Compiling SnugSystem VirtualDisplayService.swift",
++        "[12/36] Compiling Core ScreenFit.swift",
++        "[27/36] Compiling System VirtualDisplay.swift",
+         "Build complete! (24.71s)",
+         "$ swift test",
+         "Test Suite 'All tests' passed",
+--- a/Sources/Snug/UI/StatusText.swift
++++ b/Sources/Snug/UI/StatusText.swift
+@@ -47,7 +47,7 @@
+         }
+         if states.contains(.preparing) { return "正在准备屏幕" }
+         if states.contains(.failed) { return "有屏幕创建失败" }
+-        if let remote = s.remoteName, states.contains(where: { $0.display != nil }) { return "在 \(remote) 中选择 Snug 的屏" }
++        if let remote = s.remoteName, states.contains(where: { $0.display != nil }) { return "在 \(remote) 中选择「手机屏」" }
+         return s.desks.dismissed.isEmpty ? nil : "本次远程已退出这些屏"
+     }
+ }
+@@ -60,17 +60,6 @@
+         case .connected: return MacTokens.Status.remote
+         case .reconnecting: return MacTokens.Status.reconnecting
+         case .idle: return MacTokens.Status.waiting
+-        }
+-    }
+-}
+-
+-extension LoginItemIssue {
+-    /// 设置页的问题行：出了什么事，去哪里处理
+-    var text: StatusText {
+-        switch self {
+-        case .needsApproval: StatusText(headline: "开机启动待允许", detail: "系统设置 › 通用 › 登录项")
+-        case .notInApplications: StatusText(headline: "开机启动未生效", detail: "需位于「应用程序」")
+-        case .failed: StatusText(headline: "开机启动未生效", detail: "请稍后重试")
+         }
+     }
+ }
+@@ -100,7 +89,7 @@
+     var text: StatusText {
+         switch self {
+         case .cropped: StatusText(headline: "已复制选区", detail: nil)
+-        case .needsPermission: StatusText(headline: "需要\(PermissionName.screenRecording)权限", detail: "请在 Mac 上的 Snug 设置中授权")
++        case .needsPermission: StatusText(headline: "需要\(PermissionName.screenRecording)权限", detail: "请在 Mac 的系统设置中授权")
+         case .windowGone: StatusText(headline: "窗口已关闭", detail: "未截图")
+         case .failed: StatusText(headline: "未能截图", detail: "请稍后再试")
+         case .copyFailed: StatusText(headline: "未能写入剪贴板", detail: "请稍后再试")
+--- a/Sources/SnugSystem/RemoteCheckTools.swift
++++ b/Sources/SnugSystem/RemoteCheckTools.swift
+@@ -7,7 +7,7 @@
+ public enum RemoteCheckTools {
+     /// Snug 日志的原文，滚动过的旧日志在前（见 FileLogSink），读不到的跳过
+     public static func snugLog() -> [Substring] {
+-        let current = SnugPaths.standard.logFile
++        let current = ProcessInfo.processInfo.environment["FESILENT_PHONE_LOG"].map { URL(fileURLWithPath: $0) } ?? SnugPaths.standard.logFile
+         return [FileLogSink.rotatedURL(of: current), current].flatMap { url -> [Substring] in
+             guard let text = try? String(contentsOf: url, encoding: .utf8) else { return [] }
+             return text.split(separator: "\n")

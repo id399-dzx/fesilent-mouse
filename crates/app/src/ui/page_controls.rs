@@ -18,6 +18,11 @@ impl App {
         self.draw_capsule_and_theme_card(ui, cfg, dirty);
         ui.add_space(CARD_GAP);
         self.draw_screen_and_guard_card(ui, cfg, dirty);
+        #[cfg(target_os = "macos")]
+        if self.is_mac_ui() {
+            ui.add_space(CARD_GAP);
+            self.draw_phone_screen_card(ui, cfg, dirty);
+        }
         ui.add_space(CARD_GAP);
         self.draw_startup(ui);
     }

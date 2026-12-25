@@ -1,0 +1,153 @@
+// 组件的一生：等到没有冲突、上一份也收完尾，才开始管屏；主程序让退出、或者主程序没了，先放回窗口再退出。
+// 照上游的 AppDelegate，去掉菜单栏、窗口、更新和登录项，加上和主程序的来往
+import AppKit
+import Observation
+import PhoneScreenCore
+import SnugCore
+
+@MainActor
+final class HelperDelegate: NSObject, NSApplicationDelegate {
+    /// 让位给别的 App 时用这个退出码：主程序马上再启动一份等着，不算出错
+    static let yieldCode: Int32 = 10
+    static let busyCode: Int32 = 4
+    /// 上一份组件最多收尾 15 秒（QuitFlow.userQuitTimeout），多等一倍
+    static let lockTimeout: TimeInterval = 30
+
+    private let controller: AppController
+    private let preview: Bool
+    private let quitFlow: QuitFlow
+    private let lock: InstanceLock
+    private let bridge = Bridge()
+    private let launchedAt = Date()
+    private var panels: ScreenPanels?
+    private var observers: [any NSObjectProtocol] = []
+    private var termSource: (any DispatchSourceSignal)?
+    private var conflict: String?
+    private var started = false
+    private var yielding = false
+
+    init(paths: SnugPaths, preview: Bool) {
+        controller = AppController(paths: paths, preview: preview)
+        self.preview = preview
+        quitFlow = QuitFlow(controller: controller)
+        lock = InstanceLock(url: paths.dataDirectory.appendingPathComponent("lock"))
+        super.init()
+        controller.onQuitRequested = { [weak self] in self?.quitFlow.userQuit() }
+    }
+
+    func applicationDidFinishLaunching(_ note: Notification) {
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "开发版"
+        Log.info("启动手机屏组件 \(version)，辅助功能权限：\(controller.state.accessibilityTrusted ? "已授权" : "未授权")")
+        let controller = controller
+        panels = ScreenPanels(state: controller.state, catalog: controller.catalog) { ScreenIntents(id: $0, app: controller) }
+        handleSIGTERM()
+        observers = Conflicts.observe { [weak self] in self?.conflictsChanged() }
+        bridge.listen { [weak self] in self?.run($0) }
+        startWhenClear()
+        publish()
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        quitFlow.shouldTerminate(sender)
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        guard yielding else { return }
+        Log.flush()
+        exit(Self.yieldCode)
+    }
+
+    private func run(_ command: Command) {
+        switch command {
+        case .quit:
+            quitFlow.userQuit()
+        case .quitConflict:
+            Conflicts.quit()
+        }
+    }
+
+    // MARK: 开始与让位
+
+    private func startWhenClear() {
+        guard !started, !controller.state.quitting else { return }
+        // 自测时手机没连着，Snug 这时不建屏也不管手势，不用等它退出
+        conflict = preview ? nil : Conflicts.running
+        if let conflict {
+            // 它退出时 conflictsChanged 会再来
+            Log.warn("\(conflict) 正在运行，等它退出再开始")
+            return
+        }
+        guard lock.acquire() else {
+            guard Date().timeIntervalSince(launchedAt) < Self.lockTimeout else {
+                Log.error("上一份组件 \(Int(Self.lockTimeout)) 秒还没退出，放弃")
+                Log.flush()
+                exit(Self.busyCode)
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                MainActor.assumeIsolated { self?.startWhenClear() }
+            }
+            return
+        }
+        started = true
+        controller.start()
+        controller.refreshRemoteInstalls()
+    }
+
+    private func conflictsChanged() {
+        guard !preview else { return }
+        if started, let name = Conflicts.running {
+            // 手机屏已经在管了又打开了它：两边会各建各的屏、把一次滑动翻译成两次。放回窗口退出，新的一份等它退出再开始
+            Log.warn("\(name) 开始运行，收尾让位")
+            conflict = name
+            yielding = true
+            quitFlow.userQuit()
+        } else {
+            startWhenClear()
+        }
+        publish()
+    }
+
+    // MARK: 告诉主程序
+
+    /// 状态一变就写一条；读到的每一项都会被盯着
+    private func publish() {
+        withObservationTracking {
+            bridge.send(message)
+        } onChange: { [weak self] in
+            DispatchQueue.main.async { MainActor.assumeIsolated { self?.publish() } }
+        }
+    }
+
+    private var message: StateMessage {
+        let state = controller.state
+        let device = state.config.screens.first?.device
+        let screen: StateMessage.Screen = switch state.desks.desks[.phone]?.screen ?? .off {
+        case .off: .off
+        case .preparing: .preparing
+        case .ready: .ready
+        case .failed: .failed
+        }
+        let phase: StateMessage.Phase = switch state.connection {
+        case .idle: .waiting
+        case .connected: .connected
+        case .reconnecting: .reconnecting
+        }
+        return StateMessage(trusted: state.accessibilityTrusted, phase: phase, device: device?.title ?? "",
+                            zoom: state.config.zoomSteps[device?.kind.zoomGroup ?? .phone], controllers: state.controllers,
+                            remote: state.remoteName, screen: screen, watching: state.watchedScreen != nil, conflict: conflict)
+    }
+
+    /// kill、活动监视器「退出」发的 SIGTERM：照样先收尾
+    private func handleSIGTERM() {
+        signal(SIGTERM, SIG_IGN)
+        let source = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+        source.setEventHandler { [weak self] in
+            MainActor.assumeIsolated {
+                Log.info("收到 SIGTERM，先收尾再退出")
+                self?.quitFlow.userQuit()
+            }
+        }
+        source.resume()
+        termSource = source
+    }
+}

@@ -17,6 +17,9 @@ mod motion;
 mod page_about;
 #[path = "page_controls.rs"]
 mod page_controls;
+#[cfg(target_os = "macos")]
+#[path = "page_phone.rs"]
+mod page_phone;
 #[path = "page_sharing.rs"]
 mod page_sharing;
 #[path = "page_workspace.rs"]
@@ -1029,6 +1032,8 @@ if self.section!=Section::Connection && (self.section!=Section::Sharing){
             cliphist::set_retention(cfg.clip_retention);
             self.sync_capsule_mode_from_config();
             self.sync_theme_from_config();
+            #[cfg(target_os = "macos")]
+            self.sync_phone_screen();
             self.settings_notice = Some(("设置已保存".into(), std::time::Instant::now()));
             true
         } else {

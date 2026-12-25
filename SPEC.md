@@ -99,6 +99,7 @@
 | 日志 | `%LOCALAPPDATA%\MouseShare\logs\` | `~/Library/Logs/MouseShare/` |
 | 私钥/信任列表 | 配置目录文件 `cert.der`/`key.der`/`trust.json` | 同左（`~/Library/Application Support/MouseShare/`） |
 | 文件接收目录（默认） | `%USERPROFILE%\Downloads\MouseShare\` | `~/Downloads/MouseShare/` |
+| 手机屏组件（F-1095） | 无 | 设置在 `~/Library/Application Support/FesilentMouse/phone-screen/`，日志是主程序日志目录里的 `phone-screen.log` |
 
 配置 schema：`config.json` 顶层带 `"config_ver": 1`；新增字段必须有默认值（serde default），保证旧配置可读。
 
@@ -139,6 +140,7 @@ socket2 0.5（QUIC DSCP socket，与 tokio 同版复用）、
 security-framework 3（macOS Keychain）、windows 0.59（DPAPI 等 Win32；qWAVE 需 feature `Win32_NetworkManagement_QoS`/`Win32_Networking_WinSock`）。
 
 - Rust：版本固定在 `rust-toolchain.toml`，本机与 CI 共用，主动升级（2026-12-24 用户确认，F-1094；原为「stable 最新」）；edition 2024；MSRV 不刻意维护（v1.0 前）。
+- 内置的 Swift 组件 `helpers/phone-screen`：源自 Snug v2.16.5（MIT），只在打 macOS 包时编译，不依赖别的第三方包（2026-12-24 用户确认，F-1095）。换上游版本按该目录的 README。
 - 基线之外的依赖：先问人（CLAUDE.md §2）。
 
 > 托盘技术变更（2026-06-14，经用户确认）：原定 tauri 2 做托盘+设置窗口，但 tauri

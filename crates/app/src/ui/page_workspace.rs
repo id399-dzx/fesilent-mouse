@@ -1579,7 +1579,7 @@ pub(super) fn current_step(steps: &[(GuideStep, bool)]) -> Option<GuideStep> {
 }
 
 /// 打开 macOS 的辅助功能设置页。
-fn open_accessibility_settings() {
+pub(super) fn open_accessibility_settings() {
     #[cfg(target_os = "macos")]
     {
         let result = std::process::Command::new("open")

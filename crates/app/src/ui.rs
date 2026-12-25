@@ -548,6 +548,9 @@ struct App {
     display_service: Option<crate::display_settings::DisplayService>,
     #[cfg(target_os = "macos")]
     drop_catcher: Option<drop_catcher::DropCatcher>,
+    /// 手机屏组件（第一次打开开关时创建，F-1095）。
+    #[cfg(target_os = "macos")]
+    phone_screen: Option<crate::phone_screen::PhoneScreen>,
     /// 主窗口自己的下一次唤醒时间：浮层定时器把事件循环叫醒时，主窗口未到期就不重绘。
     main_wake_at: Option<std::time::Instant>,
     gl: Option<Arc<egui_glow::glow::Context>>,
@@ -649,6 +652,13 @@ impl App {
             let _ = cfg
                 .devices
                 .select(&ms_core::topology::DeviceId::from_fingerprint([1; 32]).to_string());
+        }
+        // 预览手机屏卡片时把开关画成开着（FESILENT_UI_PREVIEW_PHONE=waiting 等）。
+        #[cfg(target_os = "macos")]
+        if ui_preview
+            && std::env::var("FESILENT_UI_PREVIEW_PHONE").is_ok_and(|state| state != "unsupported")
+        {
+            cfg.phone_screen = true;
         }
         let peer_ip = cfg.connect.clone().unwrap_or_default();
         let manual_connection = !peer_ip.is_empty();
@@ -820,6 +830,8 @@ impl App {
                     == Some("1"),
             #[cfg(target_os = "macos")]
             drop_catcher: None,
+            #[cfg(target_os = "macos")]
+            phone_screen: None,
             main_wake_at: None,
             gl: None,
             egui_glow: None,
@@ -974,6 +986,11 @@ impl App {
                     accepting.store(false, Ordering::Release);
                 }
                 self.handle.stop();
+                // 组件的输入一断就开始收尾，不用等它
+                #[cfg(target_os = "macos")]
+                {
+                    self.phone_screen = None;
+                }
                 let previous = self.handle.thread.take();
                 let proxy = self.proxy.clone();
                 std::thread::spawn(move || {
@@ -1549,8 +1566,8 @@ impl ApplicationHandler<UserEvent> for App {
         if self.activation_pending && self.ensure_main_window(event_loop) {
             self.activate_window();
         }
-        // args 已用于首启 config，之后不再需要
-        let _ = &self.args;
+        #[cfg(target_os = "macos")]
+        self.sync_phone_screen();
 
         // 任务2：非首启且用户曾启用过 → 打开软件即自动开始互控，免手动点「启用」
         if !self.first_run && !self.ui_preview {

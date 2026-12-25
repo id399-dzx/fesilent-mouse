@@ -67,6 +67,35 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
+### Snug
+
+Mac 端的手机屏组件（`helpers/phone-screen`，打包后是 `Contents/Helpers/PhoneScreen.app`）源自 [zephyr4123/snug](https://github.com/zephyr4123/snug) v2.16.5，该项目以 MIT 许可证发布。上游文件原样放在 `helpers/phone-screen/upstream/`，我们的改动都在 `helpers/phone-screen/snug.patch`。其中虚拟屏接口的声明文件 `CGVirtualDisplay.h` 由 Snug 取自 [huberdf/FreeDisplay](https://github.com/huberdf/FreeDisplay)，其说明写明以 MIT 许可证发布。按其许可要求，原版权与许可声明全文保留如下，并随 App 放在组件的 `Contents/Resources/LICENSES.txt`：
+
+```text
+MIT License
+
+Copyright (c) 2026 AoyamaShou
+Copyright (c) 2026 zephyr4123
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
 ## 演示视频的音频
 
 `docs/media/fesilent-mouse-promo.mp4` 中的背景音乐为 Mixkit 的 House Vibez（Lily J），按 [Mixkit Stock Music Free License](https://mixkit.co/license/#musicFree) 使用，不要求署名；音效 12 段均来自 [Freesound](https://freesound.org)，许可为 CC0。视频画面中的设备名称与 IP 地址为演示数据。

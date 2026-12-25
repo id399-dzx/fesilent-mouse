@@ -40,6 +40,7 @@ check_rust_version() {
 
 step "Rust 版本（与 CI 一致）" check_rust_version
 step "官网（链接、文件、版本、字体）" python3 scripts/site.py check
+step "手机屏组件（源码、补丁、文字）" python3 -B scripts/phone-screen.py check
 step "格式（cargo fmt --check）" cargo fmt --all -- --check
 step "严格 clippy（含测试代码）" cargo clippy --workspace --all-targets --keep-going --locked -- -D warnings
 

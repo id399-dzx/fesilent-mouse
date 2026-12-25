@@ -4,6 +4,7 @@ import hashlib
 import importlib.util
 import os
 from pathlib import Path
+import plistlib
 import struct
 import subprocess
 import sys
@@ -89,6 +90,43 @@ class PackageChecks(unittest.TestCase):
         struct.pack_into("<I", data, 4, 0x01000007)
         with self.assertRaises(package.PackageError):
             package.verify_macho(data)
+
+    def test_mac_phone_screen_component_must_be_complete_and_match_the_app(self):
+        macho = struct.pack("<IIII", 0xFEEDFACF, 0x0100000C, 0, 2) + bytes(16)
+        scratch = Path(__file__).resolve().parents[1] / "target/package-checks"
+        scratch.mkdir(parents=True, exist_ok=True)
+
+        def bundle(folder):
+            app = Path(folder) / "fesilent-mouse.app"
+            helper = app / "Contents/Helpers/PhoneScreen.app/Contents"
+            (helper / "MacOS").mkdir(parents=True)
+            (helper / "Resources").mkdir()
+            binary = helper / "MacOS/fesilent-phone-screen"
+            binary.write_bytes(macho)
+            binary.chmod(0o755)
+            for name in ("device-models.json", "LICENSES.txt"):
+                (helper / "Resources" / name).write_text("x", encoding="utf-8")
+            (app / "Contents/Info.plist").write_bytes(plistlib.dumps({"CFBundleShortVersionString": "1.2.3"}))
+            (helper / "Info.plist").write_bytes(plistlib.dumps({
+                "CFBundleIdentifier": "com.fesilent.mouse.phone-screen", "CFBundleShortVersionString": "1.2.3"}))
+            return app, helper
+
+        breaks = {
+            "缺少手机屏组件": lambda app, helper: (helper / "MacOS/fesilent-phone-screen").unlink(),
+            "没有执行权限": lambda app, helper: (helper / "MacOS/fesilent-phone-screen").chmod(0o644),
+            "LICENSES.txt": lambda app, helper: (helper / "Resources/LICENSES.txt").unlink(),
+            "device-models.json": lambda app, helper: (helper / "Resources/device-models.json").unlink(),
+            "版本": lambda app, helper: (app / "Contents/Info.plist").write_bytes(
+                plistlib.dumps({"CFBundleShortVersionString": "1.2.4"})),
+        }
+        with tempfile.TemporaryDirectory(prefix="phone-", dir=scratch) as folder:
+            package.verify_phone_screen(bundle(folder)[0], smoke=False)
+        for message, damage in breaks.items():
+            with self.subTest(message), tempfile.TemporaryDirectory(prefix="phone-", dir=scratch) as folder:
+                app, helper = bundle(folder)
+                damage(app, helper)
+                with self.assertRaisesRegex(package.PackageError, message):
+                    package.verify_phone_screen(app, smoke=False)
 
     def test_checksum_detects_modified_artifact_and_duplicate_entries(self):
         scratch = Path(__file__).resolve().parents[1] / "target/package-checks"

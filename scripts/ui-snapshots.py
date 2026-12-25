@@ -20,6 +20,7 @@ PAGES = [
     ("workspace", {}),
     ("workspace-empty", {"FESILENT_UI_PREVIEW_STATE": "", "FESILENT_UI_PREVIEW_DEVICES": ""}),
     ("controls", {"FESILENT_UI_PREVIEW_SECTION": "controls"}),
+    ("controls-phone", {"FESILENT_UI_PREVIEW_SECTION": "controls", "FESILENT_UI_PREVIEW_PHONE": "waiting"}),
     ("sharing", {"FESILENT_UI_PREVIEW_SECTION": "sharing"}),
     ("about", {"FESILENT_UI_PREVIEW_SECTION": "about"}),
     ("align-card", {"FESILENT_UI_PREVIEW_ALIGN_CARD": "1"}),

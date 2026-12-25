@@ -1,0 +1,943 @@
+//! 手机屏组件的启动、停止与状态（F-1095，仅 macOS）。
+//!
+//! 组件是包里的 `Contents/Helpers/PhoneScreen.app`，源码在 `helpers/phone-screen`。它由本进程直接启动：
+//! 这样 macOS 把它的辅助功能权限算在本软件头上，不用再授权一次；换成 `open` 启动，它就成了另一个要单独授权的 App。
+//!
+//! 来往都是一行一条 JSON：它往标准输出写状态，本进程往它的标准输入写命令（格式见
+//! `helpers/phone-screen/Core/BridgeMessages.swift`，改字段两边一起改）。标准输入一断——关了开关、本进程退出或崩溃——
+//! 它就把窗口放回原处、撤掉屏再退出。所以本进程退出时不用等它。
+//!
+//! 组件的一切都由一条后台线程管：界面只发消息、读快照，不会被组件卡住。
+
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde::Deserialize;
+
+/// 虚拟屏和界面用到的系统接口从 macOS 14 起才有。
+const MIN_OS: u32 = 14;
+/// 组件让位给别的 App 时的退出码（HelperDelegate.yieldCode）：马上再启动一份等着，不算出错。
+const YIELD_CODE: i32 = 10;
+/// 这段时间内退出太多次就不再重启。
+const RESTART_WINDOW: Duration = Duration::from_secs(120);
+
+/// 等多久的规矩；测试里换成极短或极长的，结果就不看运气。
+#[derive(Debug, Clone, Copy)]
+pub struct Timing {
+    /// 第 1、2、3 次意外退出后各等多久再启动；第 4 次就不再试
+    restart: [Duration; 3],
+    /// 让组件退出后最多等这么久：它自己最多收尾 15 秒，还不走就结束它（窗口由下一次启动放回）
+    quit: Duration,
+}
+
+impl Default for Timing {
+    fn default() -> Self {
+        Self {
+            restart: [2, 5, 10].map(Duration::from_secs),
+            quit: Duration::from_secs(20),
+        }
+    }
+}
+
+/// 组件此刻的状态，界面照着写一行字。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum Phase {
+    /// 开关关着
+    #[default]
+    Off,
+    /// 系统版本太旧
+    Unsupported,
+    Starting,
+    /// 本软件还没有辅助功能权限
+    NeedsPermission,
+    /// 不能一起运行的 App（名字）
+    Conflict(String),
+    /// 等手机连入
+    Waiting,
+    Connected,
+    /// 刚断开，短时间内重新连入屏还在
+    Reconnecting,
+    /// 起不来，附给人看的原因
+    Failed(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Snapshot {
+    pub phase: Phase,
+    /// 型号，如「iPhone 17 Pro Max」
+    pub device: Option<String>,
+    /// 手机从哪家远控连进来的
+    pub remote: Option<String>,
+    /// 手机此刻看的就是手机屏
+    pub watching: bool,
+}
+
+/// 组件在哪、文件放哪。
+#[derive(Debug, Clone)]
+pub struct Spec {
+    /// 组件的可执行文件；`None` 表示不在 App 包里运行（开发时直接跑二进制）
+    pub helper: Option<PathBuf>,
+    pub data: PathBuf,
+    pub log: PathBuf,
+    pub os_major: u32,
+    pub timing: Timing,
+}
+
+impl Spec {
+    /// 按本进程所在的 App 包和日志目录定。
+    pub fn current(log_dir: Option<PathBuf>) -> Option<Self> {
+        let helper = std::env::current_exe()
+            .ok()
+            .and_then(|exe| helper_in_bundle(&exe));
+        Some(Self {
+            helper,
+            data: crate::config::config_path()?.parent()?.join("phone-screen"),
+            log: log_dir
+                .or_else(crate::logging::default_log_dir)?
+                .join("phone-screen.log"),
+            os_major: ms_platform_macos::os_major_version(),
+            timing: Timing::default(),
+        })
+    }
+
+    fn command(&self, helper: &Path) -> Command {
+        let mut command = Command::new(helper);
+        command
+            .env("FESILENT_PHONE_DATA", &self.data)
+            .env("FESILENT_PHONE_LOG", &self.log);
+        command
+    }
+}
+
+/// 这台 Mac 的系统够不够新。
+pub fn supported() -> bool {
+    ms_platform_macos::os_major_version() >= MIN_OS
+}
+
+/// `…/Contents/MacOS/fesilent-mouse` 旁边的组件。
+fn helper_in_bundle(exe: &Path) -> Option<PathBuf> {
+    let helper = exe
+        .parent()?
+        .parent()?
+        .join("Helpers/PhoneScreen.app/Contents/MacOS/fesilent-phone-screen");
+    helper.is_file().then_some(helper)
+}
+
+enum Event {
+    Enable(bool),
+    QuitConflict,
+    /// 第几份组件说的一行
+    Line(u64, String),
+    /// 第几份组件的输出断了，也就是它退出了
+    Closed(u64),
+    Shutdown,
+}
+
+pub struct PhoneScreen {
+    events: Sender<Event>,
+    snapshot: Arc<Mutex<Snapshot>>,
+}
+
+impl PhoneScreen {
+    /// `notify` 在状态变化后调用（后台线程上），用来请界面重画。
+    pub fn new(spec: Spec, notify: impl Fn() + Send + 'static) -> Self {
+        let snapshot = Arc::new(Mutex::new(Snapshot::default()));
+        let (events, inbox) = mpsc::channel();
+        let supervisor = Supervisor {
+            spec,
+            events: events.clone(),
+            snapshot: Arc::clone(&snapshot),
+            notify: Box::new(notify),
+            enabled: false,
+            running: None,
+            exits: Vec::new(),
+            restart_at: None,
+            started: 0,
+        };
+        let spawned = std::thread::Builder::new()
+            .name("phone-screen".into())
+            .spawn(move || supervisor.run(inbox));
+        if let Err(error) = spawned {
+            tracing::error!(target: "mouseshare::phone", %error, "手机屏的后台线程起不来");
+        }
+        Self { events, snapshot }
+    }
+
+    pub fn set_enabled(&self, on: bool) {
+        let _ = self.events.send(Event::Enable(on));
+    }
+
+    /// 请不能一起运行的 App 退出（用户点了「退出 Snug」）。
+    pub fn quit_conflict(&self) {
+        let _ = self.events.send(Event::QuitConflict);
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        self.snapshot.lock().map(|s| s.clone()).unwrap_or_default()
+    }
+}
+
+impl Drop for PhoneScreen {
+    fn drop(&mut self) {
+        let _ = self.events.send(Event::Shutdown);
+    }
+}
+
+/// 正在运行（或正在收尾）的那份组件。
+struct Running {
+    id: u64,
+    child: Child,
+    /// 关掉它就是让组件退出
+    stdin: Option<ChildStdin>,
+    /// 到这时还没退出就结束它
+    kill_at: Option<Instant>,
+}
+
+struct Supervisor {
+    spec: Spec,
+    events: Sender<Event>,
+    snapshot: Arc<Mutex<Snapshot>>,
+    notify: Box<dyn Fn() + Send>,
+    enabled: bool,
+    running: Option<Running>,
+    /// 近来意外退出的时刻
+    exits: Vec<Instant>,
+    restart_at: Option<Instant>,
+    /// 一共启动过几份，用来认出是哪一份说的话
+    started: u64,
+}
+
+impl Supervisor {
+    fn run(mut self, inbox: Receiver<Event>) {
+        loop {
+            let event = match self.next_deadline() {
+                None => inbox.recv().ok(),
+                Some(at) => {
+                    match inbox.recv_timeout(at.saturating_duration_since(Instant::now())) {
+                        Ok(event) => Some(event),
+                        Err(RecvTimeoutError::Timeout) => {
+                            self.deadline_passed();
+                            continue;
+                        }
+                        Err(RecvTimeoutError::Disconnected) => None,
+                    }
+                }
+            };
+            match event {
+                Some(Event::Enable(on)) => self.enable(on),
+                Some(Event::QuitConflict) => self.send_command("quitConflict"),
+                Some(Event::Line(id, line)) => self.line(id, &line),
+                Some(Event::Closed(id)) => self.closed(id),
+                // 丢下 running 就关了它的标准输入，它自己收尾，这里不等
+                Some(Event::Shutdown) | None => return,
+            }
+        }
+    }
+
+    fn next_deadline(&self) -> Option<Instant> {
+        let kill_at = self.running.as_ref().and_then(|r| r.kill_at);
+        [self.restart_at, kill_at].into_iter().flatten().min()
+    }
+
+    fn deadline_passed(&mut self) {
+        let now = Instant::now();
+        if self.restart_at.is_some_and(|at| at <= now) {
+            self.restart_at = None;
+            self.start();
+        }
+        if let Some(running) = &mut self.running
+            && running.kill_at.is_some_and(|at| at <= now)
+        {
+            running.kill_at = None;
+            tracing::warn!(target: "mouseshare::phone", pid = running.child.id(), "手机屏组件没有按时退出，结束它");
+            if let Err(error) = running.child.kill() {
+                tracing::warn!(target: "mouseshare::phone", %error, "结束手机屏组件失败");
+            }
+        }
+    }
+
+    fn enable(&mut self, on: bool) {
+        // 每次保存设置都会来一遍，没变就不动；失败后想重试，关掉再打开就行
+        if on == self.enabled {
+            return;
+        }
+        self.enabled = on;
+        self.exits.clear();
+        self.restart_at = None;
+        if on {
+            // 上一份还在收尾就等它退出，closed 里会接着启动
+            if self.running.is_none() {
+                self.start();
+            } else {
+                self.publish(Phase::Starting);
+            }
+            return;
+        }
+        self.publish(Phase::Off);
+        if let Some(running) = &mut self.running {
+            running.stdin = None;
+            running.kill_at = Some(Instant::now() + self.spec.timing.quit);
+        }
+    }
+
+    fn start(&mut self) {
+        if self.spec.os_major < MIN_OS {
+            return self.publish(Phase::Unsupported);
+        }
+        let Some(helper) = self.spec.helper.clone() else {
+            tracing::warn!(target: "mouseshare::phone", "安装包里没有手机屏组件");
+            return self.fail("安装包里缺少手机屏组件，请重新安装本软件");
+        };
+        self.publish(Phase::Starting);
+        let spawned = self
+            .spec
+            .command(&helper)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn();
+        let mut child = match spawned {
+            Ok(child) => child,
+            Err(error) => {
+                tracing::error!(target: "mouseshare::phone", %error, helper = %helper.display(), "手机屏组件启动失败");
+                return self.fail(&format!("手机屏组件启动失败：{error}"));
+            }
+        };
+        self.started += 1;
+        let id = self.started;
+        tracing::info!(target: "mouseshare::phone", pid = child.id(), log = %self.spec.log.display(), "已启动手机屏组件");
+        if let Some(stdout) = child.stdout.take() {
+            let events = self.events.clone();
+            let reader = move || {
+                for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                    if events.send(Event::Line(id, line)).is_err() {
+                        return;
+                    }
+                }
+                let _ = events.send(Event::Closed(id));
+            };
+            if let Err(error) = std::thread::Builder::new()
+                .name("phone-screen-read".into())
+                .spawn(reader)
+            {
+                tracing::error!(target: "mouseshare::phone", %error, "读手机屏组件状态的线程起不来");
+            }
+        }
+        self.running = Some(Running {
+            id,
+            stdin: child.stdin.take(),
+            child,
+            kill_at: None,
+        });
+    }
+
+    fn send_command(&mut self, command: &str) {
+        let Some(stdin) = self.running.as_mut().and_then(|r| r.stdin.as_mut()) else {
+            return;
+        };
+        if let Err(error) = writeln!(stdin, r#"{{"command":"{command}"}}"#) {
+            tracing::warn!(target: "mouseshare::phone", %error, command, "给手机屏组件发命令失败");
+        }
+    }
+
+    fn line(&mut self, id: u64, line: &str) {
+        // 已经让它退出的那份还会说几句，不理会
+        if !self.enabled || self.running.as_ref().is_none_or(|r| r.id != id) {
+            return;
+        }
+        match serde_json::from_str::<StateLine>(line) {
+            Ok(state) if state.kind == "state" => self.publish_state(state),
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(target: "mouseshare::phone", %error, "手机屏组件的一行状态读不懂");
+            }
+        }
+    }
+
+    fn closed(&mut self, id: u64) {
+        let Some(mut running) = self.running.take_if(|r| r.id == id) else {
+            return;
+        };
+        // 输入已经断了，就是我们让它退出的
+        let asked = running.stdin.take().is_none();
+        let code = match running.child.wait() {
+            Ok(status) => {
+                tracing::info!(target: "mouseshare::phone", %status, "手机屏组件已退出");
+                status.code()
+            }
+            Err(error) => {
+                tracing::warn!(target: "mouseshare::phone", %error, "读不到手机屏组件的退出状态");
+                None
+            }
+        };
+        if !self.enabled {
+            return;
+        }
+        // 关了又马上打开：上一份是按要求退出的，接着启动新的
+        if code == Some(YIELD_CODE) || asked {
+            return self.start();
+        }
+        let now = Instant::now();
+        self.exits.push(now);
+        match restart_after(&self.exits, now, &self.spec.timing.restart) {
+            Some(delay) => {
+                tracing::warn!(target: "mouseshare::phone", ?delay, "手机屏组件意外退出，稍后重启");
+                self.publish(Phase::Starting);
+                self.restart_at = Some(now + delay);
+            }
+            None => {
+                tracing::error!(target: "mouseshare::phone", "手机屏组件反复退出，不再重启");
+                self.fail(match code {
+                    Some(3) => "手机屏的设置文件写不进去，请检查磁盘空间",
+                    Some(4) => "上一份手机屏组件没有退出，请重启电脑再试",
+                    _ => "手机屏组件反复退出，请到「关于与诊断」导出诊断包",
+                });
+            }
+        }
+    }
+
+    fn fail(&self, reason: &str) {
+        self.publish(Phase::Failed(reason.to_owned()));
+    }
+
+    /// 只换阶段：型号留着，手机的情况清掉。
+    fn publish(&self, phase: Phase) {
+        self.store(|s| {
+            s.phase = phase;
+            s.remote = None;
+            s.watching = false;
+        });
+    }
+
+    fn publish_state(&self, state: StateLine) {
+        let phase = match (&state.conflict, state.trusted, state.phase.as_str()) {
+            (Some(name), ..) => Phase::Conflict(name.clone()),
+            (None, false, _) => Phase::NeedsPermission,
+            (None, true, _) if state.screen == "failed" => {
+                Phase::Failed("手机屏没有建成，请断开手机后重新连入".into())
+            }
+            (None, true, "connected") => Phase::Connected,
+            (None, true, "reconnecting") => Phase::Reconnecting,
+            (None, true, _) => Phase::Waiting,
+        };
+        self.store(|s| {
+            *s = Snapshot {
+                phase,
+                device: (!state.device.is_empty()).then_some(state.device),
+                remote: state.remote,
+                watching: state.watching,
+            }
+        });
+    }
+
+    /// 真的变了才通知界面重画。
+    fn store(&self, change: impl FnOnce(&mut Snapshot)) {
+        let changed = self.snapshot.lock().is_ok_and(|mut shared| {
+            let before = shared.clone();
+            change(&mut shared);
+            *shared != before
+        });
+        if changed {
+            (self.notify)();
+        }
+    }
+}
+
+/// 组件写来的一行状态。多出来的字段忽略，少了的按默认：两边版本差一点也能用。
+#[derive(Debug, Deserialize)]
+struct StateLine {
+    kind: String,
+    #[serde(default)]
+    trusted: bool,
+    #[serde(default)]
+    phase: String,
+    #[serde(default)]
+    device: String,
+    #[serde(default)]
+    remote: Option<String>,
+    #[serde(default)]
+    screen: String,
+    #[serde(default)]
+    watching: bool,
+    #[serde(default)]
+    conflict: Option<String>,
+}
+
+/// 意外退出后隔多久重启；近两分钟内退出了四次就返回 `None`，不再试。
+fn restart_after(exits: &[Instant], now: Instant, delays: &[Duration]) -> Option<Duration> {
+    let recent = exits
+        .iter()
+        .filter(|at| now.saturating_duration_since(**at) < RESTART_WINDOW)
+        .count();
+    delays.get(recent.saturating_sub(1)).copied()
+}
+
+/// `--phone-screen-check`：让组件报一次它有没有权限，原样打印。返回是否已授权。
+pub fn run_check(spec: &Spec) -> bool {
+    let Some(helper) = &spec.helper else {
+        eprintln!("安装包里没有手机屏组件（要从 App 包里运行）");
+        return false;
+    };
+    match spec
+        .command(helper)
+        .arg("--check")
+        .stdin(Stdio::null())
+        .output()
+    {
+        Ok(output) => {
+            println!("{}", String::from_utf8_lossy(&output.stdout).trim_end());
+            output.status.success()
+        }
+        Err(error) => {
+            eprintln!("手机屏组件启动失败：{error}");
+            false
+        }
+    }
+}
+
+/// `--phone-screen-preview`：不等手机连入，把屏建出来放 `hold` 这么久再撤掉，组件报的状态原样打印。
+/// 手机上看不到屏时，用它分清是建不出屏，还是没认出手机连入。设置放在临时目录，不碰用户的。
+/// 返回屏建成了、组件也正常退出。
+pub fn run_preview(spec: &Spec, hold: Duration) -> bool {
+    let Some(helper) = &spec.helper else {
+        eprintln!("安装包里没有手机屏组件（要从 App 包里运行）");
+        return false;
+    };
+    let scratch = Spec {
+        data: std::env::temp_dir().join(format!("fesilent-phone-preview-{}", std::process::id())),
+        ..spec.clone()
+    };
+    let spawned = scratch
+        .command(helper)
+        .arg("--preview-screens")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn();
+    let mut child = match spawned {
+        Ok(child) => child,
+        Err(error) => {
+            eprintln!("手机屏组件启动失败：{error}");
+            return false;
+        }
+    };
+    let stdin = child.stdin.take();
+    let timer = std::thread::spawn(move || {
+        std::thread::sleep(hold);
+        drop(stdin);
+    });
+    let mut built = false;
+    if let Some(stdout) = child.stdout.take() {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            built |= serde_json::from_str::<StateLine>(&line).is_ok_and(|s| s.screen == "ready");
+            println!("{line}");
+        }
+    }
+    let _ = timer.join();
+    let exit = child.wait();
+    let _ = std::fs::remove_dir_all(&scratch.data);
+    println!("屏建成了：{built}，组件退出：{exit:?}");
+    built && exit.is_ok_and(|status| status.success())
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+    /// 算成出错就要等一小时才重启，测试必然等不到。
+    const NEVER: Timing = Timing {
+        restart: [Duration::from_secs(3600); 3],
+        quit: Duration::from_secs(3600),
+    };
+    const SOON: Timing = Timing {
+        restart: [Duration::from_millis(10); 3],
+        quit: Duration::from_millis(100),
+    };
+
+    /// 用一段 shell 冒充组件。
+    struct Fake {
+        dir: PathBuf,
+        phone: PhoneScreen,
+        notified: Arc<AtomicUsize>,
+    }
+
+    impl Fake {
+        fn new(script: &str) -> Self {
+            Self::with(script, 26, NEVER)
+        }
+
+        fn with(script: &str, os_major: u32, timing: Timing) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "fm-phone-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let helper = dir.join("helper");
+            std::fs::write(
+                &helper,
+                format!(
+                    "#!/bin/sh\ncd '{}'\necho x >> started\n{script}\n",
+                    dir.display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let notified = Arc::new(AtomicUsize::new(0));
+            let count = Arc::clone(&notified);
+            let phone = PhoneScreen::new(
+                Spec {
+                    helper: Some(helper),
+                    data: dir.join("data"),
+                    log: dir.join("phone-screen.log"),
+                    os_major,
+                    timing,
+                },
+                move || {
+                    count.fetch_add(1, Ordering::Relaxed);
+                },
+            );
+            Self {
+                dir,
+                phone,
+                notified,
+            }
+        }
+
+        fn lines(&self, name: &str) -> usize {
+            std::fs::read_to_string(self.dir.join(name))
+                .map(|s| s.lines().count())
+                .unwrap_or(0)
+        }
+
+        #[track_caller]
+        fn wait(&self, what: &str, ready: impl Fn(&Self) -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while !ready(self) {
+                assert!(
+                    Instant::now() < deadline,
+                    "等不到：{what}；此刻 {:?}",
+                    self.phone.snapshot()
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+
+    impl Drop for Fake {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    const WAITING: &str = r#"echo '{"kind":"state","trusted":true,"phase":"waiting","device":"iPhone 17 Pro Max","zoom":4,"controllers":[],"screen":"off","watching":false}'"#;
+
+    #[test]
+    fn 状态行更新快照并通知界面() {
+        let fake = Fake::new(&format!(
+            r#"{WAITING}
+while [ ! -e next ]; do sleep 0.02; done
+echo '{{"kind":"state","trusted":true,"phase":"connected","device":"iPhone 17 Pro Max","remote":"UU远程","screen":"ready","watching":true}}'
+cat > /dev/null"#
+        ));
+        assert_eq!(fake.phone.snapshot().phase, Phase::Off, "没打开就不启动");
+        assert_eq!(fake.lines("started"), 0);
+        fake.phone.set_enabled(true);
+        fake.wait("等手机连入", |f| {
+            f.phone.snapshot().phase == Phase::Waiting
+        });
+        assert_eq!(
+            fake.phone.snapshot().device.as_deref(),
+            Some("iPhone 17 Pro Max")
+        );
+        let before = fake.notified.load(Ordering::Relaxed);
+        std::fs::write(fake.dir.join("next"), "").unwrap();
+        fake.wait("手机连入", |f| {
+            f.phone.snapshot().phase == Phase::Connected
+        });
+        let snapshot = fake.phone.snapshot();
+        assert_eq!(snapshot.remote.as_deref(), Some("UU远程"));
+        assert!(snapshot.watching);
+        assert!(fake.notified.load(Ordering::Relaxed) > before);
+    }
+
+    #[test]
+    fn 冲突和缺授权优先于连接状态() {
+        for (line, expected) in [
+            (
+                r#"{"kind":"state","trusted":false,"phase":"waiting","conflict":"Snug"}"#,
+                Phase::Conflict("Snug".into()),
+            ),
+            (
+                r#"{"kind":"state","trusted":false,"phase":"connected"}"#,
+                Phase::NeedsPermission,
+            ),
+        ] {
+            let fake = Fake::new(&format!("echo '{line}'\ncat > /dev/null"));
+            fake.phone.set_enabled(true);
+            fake.wait(&format!("{expected:?}"), |f| {
+                f.phone.snapshot().phase == expected
+            });
+        }
+    }
+
+    #[test]
+    fn 坏行和不认识的消息不影响后续() {
+        let fake = Fake::new(&format!(
+            "echo '不是 JSON'\necho '{{\"kind\":\"later\"}}'\necho ''\n{WAITING}\ncat > /dev/null"
+        ));
+        fake.phone.set_enabled(true);
+        fake.wait("等手机连入", |f| {
+            f.phone.snapshot().phase == Phase::Waiting
+        });
+    }
+
+    #[test]
+    fn 关开关就断开输入_组件收尾后退出() {
+        // 收尾时它还会说话，那时开关已经关了
+        let fake = Fake::new(&format!(
+            "{WAITING}\ncat > /dev/null\n{WAITING}\necho x >> cleaned"
+        ));
+        fake.phone.set_enabled(true);
+        fake.wait("启动", |f| f.phone.snapshot().phase == Phase::Waiting);
+        fake.phone.set_enabled(false);
+        fake.wait("收尾", |f| f.lines("cleaned") == 1);
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(fake.phone.snapshot().phase, Phase::Off);
+        assert_eq!(fake.lines("started"), 1, "关掉以后不能再启动");
+    }
+
+    #[test]
+    fn 让它退出却一直不走的就结束掉() {
+        let fake = Fake::with(
+            &format!("{WAITING}\necho $$ > pid\nwhile :; do sleep 0.05; done"),
+            26,
+            SOON,
+        );
+        fake.phone.set_enabled(true);
+        fake.wait("启动", |f| f.lines("pid") == 1);
+        let pid = std::fs::read_to_string(fake.dir.join("pid")).unwrap();
+        let alive = || {
+            Command::new("/bin/kill")
+                .args(["-0", pid.trim()])
+                .stderr(Stdio::null())
+                .status()
+                .unwrap()
+                .success()
+        };
+        assert!(alive());
+        fake.phone.set_enabled(false);
+        fake.wait("被结束", |_| !alive());
+    }
+
+    #[test]
+    fn 关了马上又打开_等上一份收完尾再启动且不算出错() {
+        let fake = Fake::new(&format!(
+            "{WAITING}\ncat > /dev/null\nsleep 0.3\necho x >> cleaned"
+        ));
+        fake.phone.set_enabled(true);
+        fake.wait("启动", |f| f.phone.snapshot().phase == Phase::Waiting);
+        fake.phone.set_enabled(false);
+        fake.phone.set_enabled(true);
+        fake.wait("第二份启动", |f| f.lines("started") == 2);
+        assert_eq!(fake.lines("cleaned"), 1, "两份不能同时在");
+        fake.wait("恢复", |f| f.phone.snapshot().phase == Phase::Waiting);
+    }
+
+    #[test]
+    fn 本软件退出时组件自己收尾() {
+        let fake = Fake::new(&format!("{WAITING}\ncat > /dev/null\necho x >> cleaned"));
+        fake.phone.set_enabled(true);
+        fake.wait("启动", |f| f.phone.snapshot().phase == Phase::Waiting);
+        let _ = fake.phone.events.send(Event::Shutdown);
+        fake.wait("收尾", |f| f.lines("cleaned") == 1);
+    }
+
+    #[test]
+    fn 让位退出马上再启动一份等着() {
+        let fake = Fake::new(&format!(
+            "[ $(wc -l < started) -ge 4 ] || exit 10\n{WAITING}\ncat > /dev/null"
+        ));
+        fake.phone.set_enabled(true);
+        fake.wait("第四份", |f| f.phone.snapshot().phase == Phase::Waiting);
+    }
+
+    #[test]
+    fn 请冲突的app退出() {
+        let fake = Fake::new(&format!(
+            "echo '{{\"kind\":\"state\",\"conflict\":\"Snug\"}}'\nread line\necho \"$line\" > got\n{WAITING}\ncat > /dev/null"
+        ));
+        fake.phone.set_enabled(true);
+        fake.wait("冲突", |f| {
+            f.phone.snapshot().phase == Phase::Conflict("Snug".into())
+        });
+        fake.phone.quit_conflict();
+        fake.wait("冲突解除", |f| {
+            f.phone.snapshot().phase == Phase::Waiting
+        });
+        assert_eq!(
+            std::fs::read_to_string(fake.dir.join("got"))
+                .unwrap()
+                .trim(),
+            r#"{"command":"quitConflict"}"#
+        );
+    }
+
+    #[test]
+    fn 意外退出后会重启() {
+        let fake = Fake::with(
+            &format!("[ $(wc -l < started) -ge 2 ] || exit 1\n{WAITING}\ncat > /dev/null"),
+            26,
+            SOON,
+        );
+        fake.phone.set_enabled(true);
+        fake.wait("重启后恢复", |f| {
+            f.phone.snapshot().phase == Phase::Waiting
+        });
+        assert_eq!(fake.lines("started"), 2);
+    }
+
+    #[test]
+    fn 反复退出就停下说明原因_关了再开重新来过() {
+        let fake = Fake::with("[ -e fixed ] || exit 1\ncat > /dev/null", 26, SOON);
+        fake.phone.set_enabled(true);
+        let failed = |f: &Fake| matches!(f.phone.snapshot().phase, Phase::Failed(_));
+        fake.wait("放弃", failed);
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(fake.lines("started"), 4, "第一次加三次重启");
+        std::fs::write(fake.dir.join("fixed"), "").unwrap();
+        fake.phone.set_enabled(true);
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(fake.lines("started"), 4, "保存别的设置不能让它又试一遍");
+        fake.phone.set_enabled(false);
+        fake.phone.set_enabled(true);
+        fake.wait("重新启动", |f| f.lines("started") == 5);
+    }
+
+    #[test]
+    fn 两分钟内连续退出三次以内才重启() {
+        let start = Instant::now();
+        let restart_after =
+            |exits: &[Instant], now| super::restart_after(exits, now, &Timing::default().restart);
+        let at = |s: u64| start + Duration::from_secs(s);
+        assert_eq!(restart_after(&[at(0)], at(0)), Some(Duration::from_secs(2)));
+        assert_eq!(
+            restart_after(&[at(0), at(3)], at(3)),
+            Some(Duration::from_secs(5))
+        );
+        assert_eq!(
+            restart_after(&[at(0), at(3), at(9)], at(9)),
+            Some(Duration::from_secs(10))
+        );
+        assert_eq!(restart_after(&[at(0), at(3), at(9), at(20)], at(20)), None);
+        assert_eq!(
+            restart_after(&[at(0), at(3), at(9), at(200)], at(200)),
+            Some(Duration::from_secs(2)),
+            "隔了很久的那几次不算"
+        );
+    }
+
+    #[test]
+    fn 旧系统不启动() {
+        let fake = Fake::with(WAITING, 13, NEVER);
+        fake.phone.set_enabled(true);
+        fake.wait("提示版本", |f| {
+            f.phone.snapshot().phase == Phase::Unsupported
+        });
+        assert_eq!(fake.lines("started"), 0);
+    }
+
+    #[test]
+    fn 缺组件时说清原因() {
+        let phone = PhoneScreen::new(
+            Spec {
+                helper: None,
+                data: "/nonexistent".into(),
+                log: "/nonexistent.log".into(),
+                os_major: 26,
+                timing: NEVER,
+            },
+            || {},
+        );
+        phone.set_enabled(true);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !matches!(phone.snapshot().phase, Phase::Failed(_)) {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            matches!(phone.snapshot().phase, Phase::Failed(reason) if reason.contains("重新安装"))
+        );
+    }
+
+    #[test]
+    fn 自测建屏_到点就让它收尾_没建成要如实说() {
+        for (screen, cleanup, expected) in [
+            ("ready", 0, true),
+            ("failed", 0, false),
+            ("ready", 1, false),
+        ] {
+            let dir = std::env::temp_dir().join(format!(
+                "fm-phone-preview-{}-{screen}-{cleanup}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let helper = dir.join("helper");
+            let script = format!(
+                r#"#!/bin/sh
+cd '{}'
+echo "$1" > arg
+echo "$FESILENT_PHONE_DATA" > data
+echo '{{"kind":"state","trusted":true,"screen":"preparing"}}'
+echo '{{"kind":"state","trusted":true,"screen":"{screen}"}}'
+cat > /dev/null
+exit {cleanup}
+"#,
+                dir.display()
+            );
+            std::fs::write(&helper, script).unwrap();
+            std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let spec = Spec {
+                helper: Some(helper),
+                data: dir.join("user-data"),
+                log: dir.join("phone-screen.log"),
+                os_major: 26,
+                timing: NEVER,
+            };
+            let begun = Instant::now();
+            assert_eq!(
+                run_preview(&spec, Duration::from_millis(300)),
+                expected,
+                "屏 {screen}，退出码 {cleanup}"
+            );
+            assert!(begun.elapsed() >= Duration::from_millis(300), "要放够时间");
+            let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
+            assert_eq!(read("arg").trim(), "--preview-screens");
+            let used = PathBuf::from(read("data").trim());
+            assert_ne!(used, spec.data, "不能动用户的设置");
+            assert!(!used.exists(), "临时目录用完要清掉");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn 组件在包里的位置() {
+        let root = std::env::temp_dir().join(format!("fm-phone-bundle-{}", std::process::id()));
+        let exe = root.join("Contents/MacOS/fesilent-mouse");
+        let helper =
+            root.join("Contents/Helpers/PhoneScreen.app/Contents/MacOS/fesilent-phone-screen");
+        assert_eq!(helper_in_bundle(&exe), None, "没有就说没有");
+        std::fs::create_dir_all(helper.parent().unwrap()).unwrap();
+        std::fs::write(&helper, "").unwrap();
+        assert_eq!(helper_in_bundle(&exe), Some(helper));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
