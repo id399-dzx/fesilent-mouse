@@ -6,4 +6,6 @@ dist/
 logs/
 premium/
 *.log
+# Snug 自带的测试样本就是 .log 文件，要一起提交
+!helpers/phone-screen/upstream/**/*.log
 crates/app/icons/windows/*-source.png

@@ -20,6 +20,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -83,7 +84,19 @@ def verify_checksums():
             "helpers/phone-screen/upstream 与 Snug 原版不一致（改动应写进 snug.patch，见 README）：\n  "
             + "\n  ".join(problems[:20])
         )
+    verify_committable()
     return len(actual)
+
+
+def verify_committable():
+    """文件在本机、却被 .gitignore 挡住的，提交后别处就没有：本机样样正常，到 CI 才报「少了」。"""
+    ignored = subprocess.run(
+        ["git", "ls-files", "--others", "--ignored", "--exclude-standard", "--", SRC],
+        cwd=ROOT, capture_output=True, text=True,
+    )
+    names = [name for name in ignored.stdout.splitlines() if not name.endswith(".DS_Store")]
+    if ignored.returncode == 0 and names:
+        raise Failure("这些文件被 .gitignore 挡住了，提交不上去：\n  " + "\n  ".join(names))
 
 
 def patched_copy(target):
@@ -132,16 +145,28 @@ def sync(source, target):
         shutil.copyfile(new, old)
 
 
-def prepare():
+def verified_copy(target):
+    """核对过的源码拷到 target 并打上补丁，返回上游有多少个文件。"""
     count = verify_checksums()
-    fresh = OUT / "next"
-    patched_copy(fresh)
-    leftovers = visible_leftovers(fresh)
+    patched_copy(target)
+    leftovers = visible_leftovers(target)
     if leftovers:
         raise Failure("手机上看得到的文字里还有「Snug」：\n  " + "\n  ".join(leftovers))
+    return count
+
+
+def check():
+    """只核对。用自己的临时目录，不碰编译用的副本：校验和编译常常同时在跑。"""
+    OUT.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="check-", dir=OUT) as folder:
+        return verified_copy(Path(folder) / "pkg")
+
+
+def prepare():
+    fresh = OUT / "next"
+    verified_copy(fresh)
     sync(fresh, PKG)
     shutil.rmtree(fresh)
-    return count
 
 
 def developer_dir():
@@ -205,7 +230,7 @@ def build(version):
 
 def refresh():
     if not PKG.is_dir():
-        raise Failure("还没有编译用的副本：先运行 build 或 check")
+        raise Failure("还没有编译用的副本：先运行 build")
     chunks = []
     for name in upstream_files():
         if not name.endswith((".swift", ".h", ".m")):
@@ -227,7 +252,7 @@ def main():
     options = parser.parse_args()
     try:
         if options.action == "check":
-            print(f"上游 {prepare()} 个文件与原版一致，补丁可用")
+            print(f"上游 {check()} 个文件与原版一致，补丁可用")
         elif options.action == "build":
             build(options.version)
         elif options.action == "test":
