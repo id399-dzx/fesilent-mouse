@@ -372,6 +372,40 @@
          case .windowGone: StatusText(headline: "窗口已关闭", detail: "未截图")
          case .failed: StatusText(headline: "未能截图", detail: "请稍后再试")
          case .copyFailed: StatusText(headline: "未能写入剪贴板", detail: "请稍后再试")
+--- a/Sources/SnugCore/Screens/DeskSet.swift
++++ b/Sources/SnugCore/Screens/DeskSet.swift
+@@ -592,6 +592,12 @@
+         }
+     }
+ 
++    /// 临时动一下别的屏（Fesilent 自动进手机屏）：期间不加撤屏、不挪窗口，手机上点的窗口排在后面；
++    /// 动完把别的屏的模式、位置和被系统挪走的窗口放回
++    public func disturb(_ change: String, _ work: @escaping @MainActor @Sendable () async -> Void) -> Task<Void, Never> {
++        lane.run { await self.screens.disturb(change, work) }
++    }
++
+     /// 定期调用：各块屏上的窗口在 Snug 之外关了、挪走了（见各模式的 verify）
+     public func verifyPlacement() {
+         guard desks.values.contains(where: \.needsVerify) else { return }
+--- a/Sources/SnugCore/Screens/ScreenSet.swift
++++ b/Sources/SnugCore/Screens/ScreenSet.swift
+@@ -243,6 +243,16 @@
+         return Surroundings(windows: await windows.snapshot(), others: others, snug: snug)
+     }
+ 
++    /// 临时动一下别的屏（Fesilent 自动进手机屏），前后照加屏、撤屏的办法记下和放回
++    func disturb(_ change: String, _ work: () async -> Void) async {
++        let before = await surroundings(before: change)
++        onTopologyChange?()
++        await work()
++        // 放回去也会惊动远控的信号，暂缓断开判定的时间从这里重新算
++        onTopologyChange?()
++        await settle(before, after: change, permanently: false)
++    }
++
+     /// 屏幕组合换完（新屏上线、旧屏下线）后放回：先把被关掉的内建屏开回来，再设回被拨动的屏（模式连分辨率一起变时会再挪窗口），再摆回被挪走的屏，
+     /// 等系统挪完，再放回被挪动的窗口。这期间拔掉、新接上的屏不碰
+     private func settle(_ before: Surroundings, after change: String, permanently: Bool) async {
 --- a/Sources/SnugSystem/RemoteCheckTools.swift
 +++ b/Sources/SnugSystem/RemoteCheckTools.swift
 @@ -7,7 +7,7 @@
@@ -383,3 +417,33 @@
          return [FileLogSink.rotatedURL(of: current), current].flatMap { url -> [Substring] in
              guard let text = try? String(contentsOf: url, encoding: .utf8) else { return [] }
              return text.split(separator: "\n")
+--- a/Tests/SnugCoreTests/Screens/ScreenSetModeTests.swift
++++ b/Tests/SnugCoreTests/Screens/ScreenSetModeTests.swift
+@@ -24,6 +24,27 @@
+         await rig.desk.idle()
+         #expect(rig.journal.all == ["snapshot", "retire 101", "mode 1 \(redmi60) 永久", "restore"])
+         #expect(rig.displays.others == [1: redmi60, 3: hp])
++    }
++
++    @Test("临时动别的屏（Fesilent 自动进手机屏）：动之前记下，动完把被拨动的模式、被挪走的窗口放回；手机上这时点的窗口排在后面")
++    func disturbPutsEverythingBack() async throws {
++        let rig = try Rig()
++        rig.displays.others = [1: redmi60, 3: hp]
++        rig.desk.setRemote(true)
++        await rig.ready()
++        rig.set.onTopologyChange = { [journal = rig.journal] in journal.add("暂缓断开判定") }
++        let work = rig.set.disturb("自动进手机屏") { [displays = rig.displays, windows = rig.windows, journal = rig.journal] in
++            journal.add("镜像")
++            displays.others[1] = redmi30
++            windows.setFrame(ghostty.key, CGRect(x: 0, y: 0, width: 540, height: 600))
++        }
++        rig.desk.pull(finder)
++        await work.value
++        #expect(Array(rig.journal.all.prefix(7)) == ["snapshot", "暂缓断开判定", "镜像", "暂缓断开判定", "暂缓断开判定", "mode 1 \(redmi60)", "restore"])
++        #expect(rig.displays.others == [1: redmi60, 3: hp])
++        #expect(rig.windows.window(ghostty.key)?.frame == ghosttyHome)
++        await rig.desk.idle()
++        #expect(rig.desk.state.placed?.window == finder)
+     }
+ 
+     @Test("显示器睡着时（Mac 锁屏）撤的屏要等唤醒才下线：下线前不动，下线那一刻 macOS 才拨动别的屏，这时再设回、放回窗口")

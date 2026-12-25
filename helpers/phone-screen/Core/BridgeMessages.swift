@@ -18,13 +18,15 @@ public struct StateMessage: Codable, Equatable, Sendable {
     /// 从哪家远控连进来的
     public var remote: String?
     public var screen: Screen
+    /// 屏建好了，正在把画面从主屏带过来（F-1101）
+    public var entering: Bool
     /// 手机此刻看的就是手机屏
     public var watching: Bool
     /// 正在运行、不能一起用的 App
     public var conflict: String?
 
     public init(trusted: Bool, phase: Phase, device: String, zoom: Int, controllers: [String], remote: String?,
-                screen: Screen, watching: Bool, conflict: String?) {
+                screen: Screen, entering: Bool, watching: Bool, conflict: String?) {
         self.trusted = trusted
         self.phase = phase
         self.device = device
@@ -32,6 +34,7 @@ public struct StateMessage: Codable, Equatable, Sendable {
         self.controllers = controllers
         self.remote = remote
         self.screen = screen
+        self.entering = entering
         self.watching = watching
         self.conflict = conflict
     }

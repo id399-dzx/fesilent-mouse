@@ -9,8 +9,8 @@
 | `upstream/` | 上游原样的源码和测试，只留用得到的文件。**不要直接改** |
 | `upstream.sha256` | 上游文件的校验和，`check` 据此发现误改 |
 | `snug.patch` | 我们对上游文件的全部改动 |
-| `Sources/` | 我们的启动代码：和主程序来往、让位给 Snug、同一时间只跑一份 |
-| `Core/` | 我们的纯逻辑：照搬设置、消息格式。测试在 `Tests/` |
+| `Sources/` | 我们的启动代码：和主程序来往、让位给 Snug、同一时间只跑一份、手机连上后自动进手机屏（`PhoneEntry`、`ScreenMirror`） |
+| `Core/` | 我们的纯逻辑：照搬设置、消息格式、什么时候自动进手机屏。测试在 `Tests/` |
 | `LICENSES.txt` | 随 App 分发的许可证声明 |
 
 ## 常用命令（在项目根目录）
@@ -31,6 +31,8 @@ python3 scripts/phone-screen.py test      # 跑组件和上游的测试
 open -n -W --stdout /tmp/phone.txt "/Applications/Fesilent Mouse.app" --args --phone-screen-check     # 有没有授权、装了哪些远控
 open -n -W --stdout /tmp/phone.txt "/Applications/Fesilent Mouse.app" --args --phone-screen-preview   # 不等手机，把屏建出来约 10 秒再撤掉
 ```
+
+想连「自动进手机屏」一起走一遍，在第二条的 `-W` 后面加 `--env FESILENT_PHONE_REHEARSE=1`：显示器会显示手机屏约 1 秒再恢复。先确认没人在用这台 Mac，包括从另一台电脑控制它的时候。
 
 手机上看不到屏时先跑第二条：屏建得出来，问题就在「没认出手机连入」，看 `~/Library/Logs/FesilentMouse/phone-screen.log`。
 

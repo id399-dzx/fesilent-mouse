@@ -5,7 +5,7 @@ import Testing
 
 struct BridgeMessageTests {
     private let sample = StateMessage(trusted: true, phase: .connected, device: "iPhone 17 Pro Max", zoom: 4, controllers: ["我的 iPhone"],
-                                      remote: "UU远程", screen: .ready, watching: true, conflict: nil)
+                                      remote: "UU远程", screen: .ready, entering: true, watching: true, conflict: nil)
 
     @Test func 状态写成一行且能读回() throws {
         let line = sample.line
@@ -14,6 +14,7 @@ struct BridgeMessageTests {
         #expect(object["kind"] as? String == "state")
         #expect(object["phase"] as? String == "connected")
         #expect(object["screen"] as? String == "ready")
+        #expect(object["entering"] as? Bool == true)
         #expect(object["watching"] as? Bool == true)
         #expect(object["device"] as? String == "iPhone 17 Pro Max")
         #expect(try JSONDecoder().decode(StateMessage.self, from: Data(line.utf8)) == sample)

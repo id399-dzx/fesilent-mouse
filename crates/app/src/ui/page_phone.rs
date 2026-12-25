@@ -8,6 +8,8 @@ use crate::phone_screen::{self, Phase, PhoneScreen, Snapshot, Spec};
 /// 文字最多放大几级，和组件一致（上游 `ZoomSteps.range`）。
 const MAX_ZOOM: u8 = 4;
 const MODEL_ROW: f32 = 28.0;
+/// 建屏、把画面带过去都要几秒，这时用户等着就好
+const ENTERING: &str = "手机已连入，正在准备手机屏";
 /// 名单一次看得到几行；留半行，看得出下面还有
 const MODELS_SHOWN: f32 = 7.5;
 
@@ -44,6 +46,7 @@ fn status_line(snapshot: &Snapshot) -> Option<StatusLine> {
         Phase::Starting => line(muted(), "正在启动…".into()),
         Phase::Waiting => line(muted(), "等待手机连入".into()),
         Phase::Connected if snapshot.watching => line(GREEN, "手机正在使用".into()),
+        Phase::Connected if snapshot.entering => line(GREEN, ENTERING.into()),
         Phase::Connected => {
             let remote = snapshot.remote.as_deref().unwrap_or("远程软件");
             line(
@@ -87,7 +90,8 @@ pub(in crate::ui) fn capsule_line(snapshot: &Snapshot) -> Option<String> {
         return None;
     }
     if !snapshot.watching {
-        return Some("手机已连入，还没选「手机屏」".into());
+        let entering = snapshot.entering.then_some(ENTERING);
+        return Some(entering.unwrap_or("手机已连入，还没选「手机屏」").into());
     }
     let device = snapshot.device.as_deref().unwrap_or("手机");
     Some(format!("手机屏：{device} 正在使用"))
@@ -129,7 +133,7 @@ fn preview_snapshot() -> Option<Snapshot> {
     let state = std::env::var("FESILENT_UI_PREVIEW_PHONE").ok()?;
     let phase = match state.split(':').next().unwrap_or_default() {
         "waiting" | "models" => Phase::Waiting,
-        "picking" | "connected" => Phase::Connected,
+        "picking" | "entering" | "connected" => Phase::Connected,
         "reconnecting" => Phase::Reconnecting,
         "conflict" => Phase::Conflict("Snug".into()),
         "permission" => Phase::NeedsPermission,
@@ -142,6 +146,7 @@ fn preview_snapshot() -> Option<Snapshot> {
         device: Some("iPhone 17 Pro Max".into()),
         zoom: Some(4),
         remote: Some("UU远程".into()),
+        entering: state == "entering",
         watching: state == "connected",
         ..Snapshot::default()
     })
@@ -536,6 +541,15 @@ mod tests {
             "连入了但看的还是主屏，要告诉用户怎么选过来"
         );
         assert_eq!(text(Phase::Connected, true), "手机正在使用");
+        let entering = Snapshot {
+            entering: true,
+            ..snapshot(Phase::Connected, false)
+        };
+        assert_eq!(
+            status_line(&entering).unwrap().text,
+            "手机已连入，正在准备手机屏",
+            "会自动进去，这时不该让用户去选"
+        );
         assert_eq!(text(Phase::Unsupported, false), "需要 macOS 14 或更新");
         assert_eq!(text(Phase::Failed("原因原文".into()), false), "原因原文");
     }
@@ -738,6 +752,14 @@ mod tests {
             line(Phase::Connected, false).as_deref(),
             Some("手机已连入，还没选「手机屏」"),
             "手机看的还是主屏，不能说正在使用"
+        );
+        let entering = Snapshot {
+            entering: true,
+            ..snapshot(Phase::Connected, false)
+        };
+        assert_eq!(
+            capsule_line(&entering).as_deref(),
+            Some("手机已连入，正在准备手机屏")
         );
         for phase in [Phase::Off, Phase::Waiting, Phase::Reconnecting] {
             assert_eq!(line(phase.clone(), false), None, "{phase:?}");

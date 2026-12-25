@@ -75,6 +75,8 @@ pub struct Snapshot {
     pub zoom: Option<u8>,
     /// 手机从哪家远控连进来的
     pub remote: Option<String>,
+    /// 正在建屏，或正在把画面从主屏带过去：用户等着就好
+    pub entering: bool,
     /// 手机此刻看的就是手机屏
     pub watching: bool,
     /// 手机连着，或手机屏还没撤掉：这段时间 Mac 不向外穿屏
@@ -437,6 +439,7 @@ impl Supervisor {
         self.store(|s| {
             s.phase = phase;
             s.remote = None;
+            s.entering = false;
             s.watching = false;
         });
     }
@@ -460,6 +463,7 @@ impl Supervisor {
                 device: (!state.device.is_empty()).then_some(state.device),
                 zoom: state.zoom,
                 remote: state.remote,
+                entering: state.entering || state.screen == "preparing",
                 watching: state.watching,
                 occupied,
             }
@@ -495,6 +499,8 @@ struct StateLine {
     remote: Option<String>,
     #[serde(default)]
     screen: String,
+    #[serde(default)]
+    entering: bool,
     #[serde(default)]
     watching: bool,
     #[serde(default)]
@@ -703,6 +709,36 @@ cat > /dev/null"#
         assert_eq!(snapshot.remote.as_deref(), Some("UU远程"));
         assert!(snapshot.watching);
         assert!(fake.notified.load(Ordering::Relaxed) > before);
+    }
+
+    #[test]
+    fn 正在建屏和正在切过去都算准备中() {
+        let fake = Fake::new(&format!(
+            r#"{WAITING}
+say() {{ while [ ! -e "$1" ]; do sleep 0.02; done; echo "{{\"kind\":\"state\",\"trusted\":true,\"phase\":\"connected\",$2}}"; }}
+say 1 '"screen":"preparing"'
+say 2 '"screen":"ready","entering":true'
+say 3 '"screen":"ready","watching":true'
+say 4 '"screen":"ready"'
+cat > /dev/null"#
+        ));
+        fake.phone.set_enabled(true);
+        fake.wait("等手机连入", |f| {
+            f.phone.snapshot().phase == Phase::Waiting
+        });
+        let mut seen = vec![fake.phone.snapshot().entering];
+        for step in ["1", "2", "3", "4"] {
+            let before = fake.phone.snapshot();
+            std::fs::write(fake.dir.join(step), "").unwrap();
+            // 第 2 步和第 1 步在界面上看是一回事，不会通知，等组件写完那一行就好
+            if step == "2" {
+                std::thread::sleep(Duration::from_millis(200));
+            } else {
+                fake.wait(step, |f| f.phone.snapshot() != before);
+            }
+            seen.push(fake.phone.snapshot().entering);
+        }
+        assert_eq!(seen, [false, true, true, false, false]);
     }
 
     #[test]

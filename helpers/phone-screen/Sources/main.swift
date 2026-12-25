@@ -4,6 +4,7 @@
 //   --check                           打印一行 JSON：授权没有、和谁冲突、装了哪些远控。已授权时退出码为 0
 //   --check-remote / --dump-remote    上游自带的远控兼容自检
 //   --set-mode / --restore-mode / --turn-on    组件自己拉起的短命帮手（见 LaunchMode）
+//   --mirror-onto                     同上，把别的屏临时镜像到手机屏（见 ScreenMirror）
 import AppKit
 import PhoneScreenCore
 import SnugCore
@@ -32,6 +33,11 @@ if arguments == ["--check"] {
     }
     print(message.line)
     exit(message.trusted ? 0 : 1)
+}
+
+if arguments.first == MirrorOrder.flag {
+    guard let order = MirrorOrder(arguments) else { fail("写错了：\(arguments.joined(separator: " "))", code: 2) }
+    runAsHelper { ScreenMirror.run(order) }
 }
 
 let mode: LaunchMode

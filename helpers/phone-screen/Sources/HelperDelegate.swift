@@ -13,8 +13,13 @@ final class HelperDelegate: NSObject, NSApplicationDelegate {
     /// 上一份组件最多收尾 15 秒（QuitFlow.userQuitTimeout），多等一倍
     static let lockTimeout: TimeInterval = 30
 
+    /// 自测时设了它，屏建好后把「自动进手机屏」也走一遍（显示器会闪一下）
+    static let rehearsalKey = "FESILENT_PHONE_REHEARSE"
+
     private let controller: AppController
+    private let entry: PhoneEntry
     private let preview: Bool
+    private var rehearsal: Bool
     private let quitFlow: QuitFlow
     private let lock: InstanceLock
     private let bridge = Bridge()
@@ -28,7 +33,9 @@ final class HelperDelegate: NSObject, NSApplicationDelegate {
 
     init(paths: SnugPaths, preview: Bool) {
         controller = AppController(paths: paths, preview: preview)
+        entry = PhoneEntry(controller: controller)
         self.preview = preview
+        rehearsal = preview && ProcessInfo.processInfo.environment[Self.rehearsalKey] == "1"
         quitFlow = QuitFlow(controller: controller)
         lock = InstanceLock(url: paths.dataDirectory.appendingPathComponent("lock"))
         super.init()
@@ -127,6 +134,11 @@ final class HelperDelegate: NSObject, NSApplicationDelegate {
         } onChange: { [weak self] in
             DispatchQueue.main.async { MainActor.assumeIsolated { self?.publish() } }
         }
+        if rehearsal, controller.state.desks.desks[.phone]?.display != nil {
+            rehearsal = false
+            entry.rehearse()
+        }
+        entry.look()
     }
 
     private var message: StateMessage {
@@ -145,7 +157,8 @@ final class HelperDelegate: NSObject, NSApplicationDelegate {
         }
         return StateMessage(trusted: state.accessibilityTrusted, phase: phase, device: device?.title ?? "",
                             zoom: state.config.zoomSteps[device?.kind.zoomGroup ?? .phone], controllers: state.controllers,
-                            remote: state.remoteName, screen: screen, watching: state.watchedScreen != nil, conflict: conflict)
+                            remote: state.remoteName, screen: screen, entering: entry.moving, watching: state.watchedScreen != nil,
+                            conflict: conflict)
     }
 
     /// kill、活动监视器「退出」发的 SIGTERM：照样先收尾
