@@ -36,6 +36,8 @@ pub struct Timing {
     quit: Duration,
     /// `--settings` 最多等这么久，平时约 25 毫秒
     answer: Duration,
+    /// 按了「退出 Snug」「打开 UU远程」最多等这么久；还没办成就把按钮还回来，好再按一次
+    patience: Duration,
 }
 
 impl Default for Timing {
@@ -44,6 +46,7 @@ impl Default for Timing {
             restart: [2, 5, 10].map(Duration::from_secs),
             quit: Duration::from_secs(20),
             answer: Duration::from_secs(5),
+            patience: Duration::from_secs(15),
         }
     }
 }
@@ -154,6 +157,8 @@ pub struct Snapshot {
     pub watching: bool,
     /// 手机连着，或手机屏还没撤掉：这段时间 Mac 不向外穿屏
     pub occupied: bool,
+    /// 按了「退出 Snug」「打开 UU远程」，正在办
+    pub asked: bool,
 }
 
 /// 组件在哪、文件放哪。
@@ -217,6 +222,8 @@ enum Event {
     Enable(bool),
     /// 给组件的一条命令；它没在运行就没人收，不攒着
     Tell(serde_json::Value),
+    /// 请组件去办一件要等几秒的事：办成之前，按钮写着正在办
+    Ask(serde_json::Value),
     /// 改一项设置；它没在运行也要存下来
     Change(serde_json::Value),
     /// 第几份组件说的一行
@@ -250,6 +257,7 @@ impl PhoneScreen {
             exits: Vec::new(),
             restart_at: None,
             started: 0,
+            asked_until: None,
         };
         let spawned = std::thread::Builder::new()
             .name("phone-screen".into())
@@ -291,7 +299,7 @@ impl PhoneScreen {
 
     /// 请不能一起运行的 App 退出（用户点了「退出 Snug」）。
     pub fn quit_conflict(&self) {
-        self.tell(json!({"command": "quitConflict"}));
+        self.ask(json!({"command": "quitConflict"}));
     }
 
     /// 文字放大几级（0…4）。
@@ -315,7 +323,7 @@ impl PhoneScreen {
 
     /// 打开手机要用的远控。
     pub fn open_host(&self) {
-        self.tell(json!({"command": "openHost"}));
+        self.ask(json!({"command": "openHost"}));
     }
 
     /// 去要截图用的录屏权限（系统会弹窗或打开设置）。
@@ -325,6 +333,10 @@ impl PhoneScreen {
 
     fn tell(&self, command: serde_json::Value) {
         let _ = self.events.send(Event::Tell(command));
+    }
+
+    fn ask(&self, command: serde_json::Value) {
+        let _ = self.events.send(Event::Ask(command));
     }
 
     fn change(&self, command: serde_json::Value) {
@@ -364,6 +376,8 @@ struct Supervisor {
     restart_at: Option<Instant>,
     /// 一共启动过几份，用来认出是哪一份说的话
     started: u64,
+    /// 请它办的事等到什么时候
+    asked_until: Option<Instant>,
 }
 
 impl Supervisor {
@@ -387,6 +401,7 @@ impl Supervisor {
                 Some(Event::Tell(command)) => {
                     self.send_command(&command);
                 }
+                Some(Event::Ask(command)) => self.ask(&command),
                 Some(Event::Change(command)) => self.change(&command),
                 Some(Event::Line(id, line)) => self.line(id, &line),
                 Some(Event::Peeked(settings)) => self.peeked(settings),
@@ -399,11 +414,18 @@ impl Supervisor {
 
     fn next_deadline(&self) -> Option<Instant> {
         let kill_at = self.running.as_ref().and_then(|r| r.kill_at);
-        [self.restart_at, kill_at].into_iter().flatten().min()
+        [self.restart_at, kill_at, self.asked_until]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     fn deadline_passed(&mut self) {
         let now = Instant::now();
+        if self.asked_until.take_if(|at| *at <= now).is_some() && self.now().asked {
+            tracing::warn!(target: "mouseshare::phone", waited = ?self.spec.timing.patience, "请别的软件退出或打开，等了这么久还没办成");
+            self.store(|s| s.asked = false);
+        }
         if self.restart_at.is_some_and(|at| at <= now) {
             self.restart_at = None;
             self.start();
@@ -508,6 +530,14 @@ impl Supervisor {
         }
     }
 
+    /// 真发到了才算在办。
+    fn ask(&mut self, command: &serde_json::Value) {
+        if self.send_command(command) {
+            self.asked_until = Some(Instant::now() + self.spec.timing.patience);
+            self.store(|s| s.asked = true);
+        }
+    }
+
     /// 没人收就另跑一次存下来。约 25 毫秒，就在这条线程上等：紧接着打开的话，组件启动时读到的已经是改过的。
     fn change(&mut self, command: &serde_json::Value) {
         if self.send_command(command) {
@@ -600,6 +630,7 @@ impl Supervisor {
             s.remote = None;
             s.entering = false;
             s.watching = false;
+            s.asked = false;
         });
     }
 
@@ -617,6 +648,8 @@ impl Supervisor {
             (None, true, _) => Phase::Waiting,
         };
         self.store(|s| {
+            // 它说了别的不算，原来那件事变了才是办完了
+            let asked = s.asked && s.phase == phase && s.host.state == state.host.state;
             *s = Snapshot {
                 phase,
                 settings: Some(state.settings),
@@ -626,8 +659,13 @@ impl Supervisor {
                 entering: state.entering || state.screen == "preparing",
                 watching: state.watching,
                 occupied,
+                asked,
             }
         });
+    }
+
+    fn now(&self) -> Snapshot {
+        self.snapshot.lock().map(|s| s.clone()).unwrap_or_default()
     }
 
     /// 真的变了才通知。
@@ -809,11 +847,13 @@ mod tests {
         restart: [Duration::from_secs(3600); 3],
         quit: Duration::from_secs(3600),
         answer: Duration::from_secs(3600),
+        patience: Duration::from_secs(3600),
     };
     const SOON: Timing = Timing {
         restart: [Duration::from_millis(10); 3],
         quit: Duration::from_millis(100),
         answer: Duration::from_millis(100),
+        patience: Duration::from_millis(100),
     };
 
     /// 用一段 shell 冒充组件。
@@ -1112,6 +1152,7 @@ fi"#
         fake.phone.quit_conflict();
         std::thread::sleep(Duration::from_millis(150));
         assert_eq!(fake.lines("started"), 0);
+        assert!(!fake.phone.snapshot().asked, "没人在办");
     }
 
     #[test]
@@ -1368,25 +1409,112 @@ fi"#
         fake.wait("第四份", |f| f.phone.snapshot().phase == Phase::Waiting);
     }
 
+    /// 报一行「Snug 正在运行」
+    fn conflict(zoom: u8) -> String {
+        format!(
+            r#"echo '{{"kind":"state","trusted":true,"conflict":"Snug","settings":{{"zoom":{zoom}}}}}'"#
+        )
+    }
+
     #[test]
-    fn 请冲突的app退出() {
+    fn 请冲突的app退出_它真退了才算办完() {
         let fake = Fake::new(&format!(
-            "echo '{{\"kind\":\"state\",\"conflict\":\"Snug\"}}'\nread line\necho \"$line\" > got\n{WAITING}\ncat > /dev/null"
+            "{}\nread line\necho \"$line\" > got\n{}\nwhile [ ! -e gone ]; do sleep 0.02; done\n{WAITING}\ncat > /dev/null",
+            conflict(1),
+            conflict(3)
         ));
         fake.phone.set_enabled(true);
         fake.wait("冲突", |f| {
             f.phone.snapshot().phase == Phase::Conflict("Snug".into())
         });
+        assert!(!fake.phone.snapshot().asked, "还没按");
         fake.phone.quit_conflict();
+        fake.wait("正在办", |f| f.told.lock().unwrap().asked);
+        fake.wait("它又说了一句别的", |f| {
+            f.phone.snapshot().settings.is_some_and(|s| s.zoom == 3)
+        });
+        assert!(fake.phone.snapshot().asked, "Snug 还在，就还没办完");
+        std::fs::write(fake.dir.join("gone"), "").unwrap();
         fake.wait("冲突解除", |f| {
             f.phone.snapshot().phase == Phase::Waiting
         });
+        assert!(!fake.phone.snapshot().asked);
         assert_eq!(
-            std::fs::read_to_string(fake.dir.join("got"))
-                .unwrap()
-                .trim(),
-            r#"{"command":"quitConflict"}"#
+            commands(&fake, "got"),
+            [serde_json::json!({"command": "quitConflict"})]
         );
+    }
+
+    #[test]
+    fn 打开远控_它真开了才算办完() {
+        let host = |state| {
+            format!(
+                r#"echo '{{"kind":"state","trusted":true,"phase":"waiting","host":{{"name":"UU远程","state":"{state}"}}}}'"#
+            )
+        };
+        let fake = Fake::new(&format!(
+            "{}\nread line\nwhile [ ! -e up ]; do sleep 0.02; done\n{}\ncat > /dev/null",
+            host("closed"),
+            host("running")
+        ));
+        fake.phone.set_enabled(true);
+        fake.wait("没打开", |f| {
+            f.phone.snapshot().host.state == HostState::Closed
+        });
+        fake.phone.open_host();
+        fake.wait("正在办", |f| f.phone.snapshot().asked);
+        std::fs::write(fake.dir.join("up"), "").unwrap();
+        fake.wait("打开了", |f| {
+            f.phone.snapshot().host.state == HostState::Running
+        });
+        assert!(!fake.phone.snapshot().asked);
+    }
+
+    #[test]
+    fn 一直没办成就能再按一次() {
+        let fake = Fake::with(&format!("{}\ncat >> got", conflict(1)), 26, SOON);
+        fake.phone.set_enabled(true);
+        fake.wait("冲突", |f| {
+            f.phone.snapshot().phase == Phase::Conflict("Snug".into())
+        });
+        for _ in 0..2 {
+            let before = fake.notified.load(Ordering::Relaxed);
+            fake.phone.quit_conflict();
+            // 说一次「正在办」，到点再说一次「没办成」
+            fake.wait("说了两次", |f| {
+                f.notified.load(Ordering::Relaxed) >= before + 2
+            });
+            assert!(!fake.phone.snapshot().asked);
+            assert_eq!(
+                fake.phone.snapshot().phase,
+                Phase::Conflict("Snug".into()),
+                "它还在"
+            );
+        }
+        fake.wait("两次都发到了", |f| f.lines("got") == 2);
+    }
+
+    #[test]
+    fn 要录屏权限_关掉再打开_都不算正在办() {
+        let fake = Fake::new(&format!(
+            "{}\nwhile read -r line; do echo x >> got; done",
+            conflict(1)
+        ));
+        let blocked = |f: &Fake| f.phone.snapshot().phase == Phase::Conflict("Snug".into());
+        fake.phone.set_enabled(true);
+        fake.wait("冲突", blocked);
+        fake.phone.allow_recording();
+        fake.phone.set_zoom(1);
+        fake.wait("两条都收到了", |f| f.lines("got") == 2);
+        assert!(!fake.phone.snapshot().asked, "那个按钮不是它");
+        fake.phone.quit_conflict();
+        fake.wait("正在办", |f| f.phone.snapshot().asked);
+        fake.phone.set_enabled(false);
+        fake.wait("关了", |f| f.phone.snapshot().phase == Phase::Off);
+        assert!(!fake.phone.snapshot().asked, "关了就不用办了");
+        fake.phone.set_enabled(true);
+        fake.wait("又冲突", |f| f.lines("started") == 2 && blocked(f));
+        assert!(!fake.phone.snapshot().asked, "重新来过，要能再按");
     }
 
     #[test]

@@ -7,8 +7,8 @@ use std::sync::Arc;
 use super::super::anim_stats::AnimStats;
 use super::super::lamp_paint::{along, gradient_rect, halo, power_icon, ramp, rgb};
 use super::super::phone_ui::{
-    FieldColors, Glow, MAX_ZOOM, ModelPicker, Mood, PhoneAction, Picked, Status, glow, interact,
-    listening, preview_picker, search_field, semibold_font, status, zoom_text,
+    FieldColors, Fix, Glow, MAX_ZOOM, ModelPicker, Mood, PhoneAction, Picked, Status, glow,
+    interact, listening, preview_picker, search_field, semibold_font, status, zoom_text,
 };
 use super::*;
 use crate::phone_models::Model;
@@ -349,7 +349,7 @@ struct Face {
     mood: Mood,
     name: String,
     hint: String,
-    fix: Option<(PhoneAction, String)>,
+    fix: Option<Fix>,
 }
 
 impl Face {
@@ -709,7 +709,13 @@ fn draw_lamp(
         power_icon(&painter, center, 42.0 * scale, sign);
     };
     let fix = face.fix.as_ref();
-    let label = fix.map(|(_, label)| one_line(ui, label, semibold_font(16.0), NIGHT, 260.0));
+    // 正在办：收成淡淡一块，不再像能点的样子。横着时它在灯里面，跟着灯上的字走
+    let (fill, label_ink) = match fix {
+        Some(Fix { action: None, .. }) if lying => (ink.gamma_multiply(0.14), ink),
+        Some(Fix { action: None, .. }) => (white(36), VALUE),
+        _ => (Color32::WHITE, NIGHT),
+    };
+    let label = fix.map(|fix| one_line(ui, &fix.label, semibold_font(16.0), label_ink, 260.0));
     let button = |width: f32| {
         let text = label.as_ref().map_or(0.0, |label| label.size().x);
         Vec2::new((text + 52.0).max(width), 46.0)
@@ -764,19 +770,23 @@ fn draw_lamp(
         )
     };
     let switched = switched.then_some(PhoneAction::Enable(face.mood == Mood::Off));
-    let (Some((action, _)), Some(label)) = (fix, label) else {
+    let (Some(fix), Some(label)) = (fix, label) else {
         return switched;
     };
-    let resp = interact(ui, button, egui::Id::new("phone_fix"), true);
-    let fill = if resp.hovered() {
+    let mut resp = ui.interact(button, egui::Id::new("phone_fix"), Sense::click());
+    if fix.action.is_some() {
+        resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    }
+    let fill = if resp.hovered() && fix.action.is_some() {
         rgb(0xE6E8F8)
     } else {
-        Color32::WHITE
+        fill
     };
     painter.rect_filled(button, button.height() / 2.0, fill);
-    painter.galley(button.center() - label.size() / 2.0, label, NIGHT);
+    painter.galley(button.center() - label.size() / 2.0, label, label_ink);
+    // 正在办也接住这一下，不能漏到灯上把手机屏关掉
     if resp.clicked() {
-        return Some(action.clone());
+        return fix.action.clone();
     }
     switched
 }
@@ -1467,6 +1477,18 @@ mod tests {
         let mut failed = Page::new(PhonePhase::Failed("组件丢了".into()));
         assert!(failed.screen.shows("组件丢了"));
         assert_eq!(failed.click("没开起来"), Some(PhoneAction::Enable(false)));
+    }
+
+    #[test]
+    fn 点了退出马上变成正在退出_再点也不会把灯关掉() {
+        // 窄的时候按钮叠在躺着的灯上
+        for area in [AREA, Vec2::new(640.0, 430.0)] {
+            let mut page = Page::sized(PhonePhase::Conflict("Snug".into()), area);
+            page.snapshot.asked = true;
+            page.wait(1);
+            assert!(!page.screen.shows("退出 Snug"), "{area}");
+            assert_eq!(page.click("正在退出…"), None, "{area}");
+        }
     }
 
     #[test]

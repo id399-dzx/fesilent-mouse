@@ -48,8 +48,37 @@ pub(super) struct Status {
     pub mood: Mood,
     pub title: &'static str,
     pub detail: String,
-    /// 能由用户解决时，按钮做什么、写什么
-    pub fix: Option<(PhoneAction, String)>,
+    /// 能由用户解决时，该做的那一步
+    pub fix: Option<Fix>,
+}
+
+/// 一个按钮写什么、做什么。
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Fix {
+    pub label: String,
+    /// 按过了、正在办就是 `None`：按钮还在，点不动
+    pub action: Option<PhoneAction>,
+}
+
+impl Fix {
+    fn new(action: PhoneAction, label: impl Into<String>) -> Self {
+        Self {
+            label: label.into(),
+            action: Some(action),
+        }
+    }
+
+    /// 按过了就只写正在办。
+    fn or_doing(self, snapshot: &phone_screen::Snapshot, doing: &str) -> Self {
+        if snapshot.asked {
+            Self {
+                label: doing.into(),
+                action: None,
+            }
+        } else {
+            self
+        }
+    }
 }
 
 pub(super) fn status(snapshot: &phone_screen::Snapshot) -> Status {
@@ -75,7 +104,7 @@ pub(super) fn status(snapshot: &phone_screen::Snapshot) -> Status {
             ..plain("这台 Mac 用不了手机屏", "需要 macOS 14 或更新。")
         },
         PhonePhase::Starting => plain("正在打开…", "几秒就好。"),
-        PhonePhase::Waiting => waiting(&snapshot.host),
+        PhonePhase::Waiting => waiting(snapshot),
         PhonePhase::Connected if snapshot.watching => {
             plain("手机正在使用", "断开后，窗口自动回到原来的位置。")
         }
@@ -90,11 +119,14 @@ pub(super) fn status(snapshot: &phone_screen::Snapshot) -> Status {
         PhonePhase::Reconnecting => plain("手机断开了", "重新连进来，会接着用刚才的手机屏。"),
         PhonePhase::NeedsPermission => todo(
             "需要「辅助功能」权限，才能让窗口铺满手机屏。".into(),
-            Some((PhoneAction::GrantPermission, "去授权".into())),
+            Some(Fix::new(PhoneAction::GrantPermission, "去授权")),
         ),
         PhonePhase::Conflict(name) => todo(
             format!("{name} 正在运行，两个不能一起用。"),
-            Some((PhoneAction::QuitConflict, format!("退出 {name}"))),
+            Some(
+                Fix::new(PhoneAction::QuitConflict, format!("退出 {name}"))
+                    .or_doing(snapshot, "正在退出…"),
+            ),
         ),
         PhonePhase::Failed(reason) => Status {
             title: "手机屏没开起来",
@@ -104,9 +136,9 @@ pub(super) fn status(snapshot: &phone_screen::Snapshot) -> Status {
 }
 
 /// 开好了，在等手机：能不能连进来还要看远控在不在。
-fn waiting(host: &Host) -> Status {
-    let name = &host.name;
-    let (detail, fix) = match host.state {
+fn waiting(snapshot: &phone_screen::Snapshot) -> Status {
+    let name = &snapshot.host.name;
+    let (detail, fix) = match snapshot.host.state {
         HostState::Running => {
             let last = if name == ENTERS_BY_ITSELF {
                 "会自动进到手机屏。"
@@ -122,7 +154,10 @@ fn waiting(host: &Host) -> Status {
         }
         HostState::Closed => (
             format!("{name} 没打开，手机可能连不上这台 Mac。"),
-            Some((PhoneAction::OpenHost, format!("打开 {name}"))),
+            Some(
+                Fix::new(PhoneAction::OpenHost, format!("打开 {name}"))
+                    .or_doing(snapshot, "正在打开…"),
+            ),
         ),
         HostState::Missing => (format!("这台 Mac 没装 {name}，手机连不进来。"), None),
     };
@@ -353,18 +388,18 @@ fn preview_snapshot() -> Option<phone_screen::Snapshot> {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
     let seconds = now.map_or(0, |now| now.as_secs());
     let phase = match state.split(':').next().unwrap_or_default() {
-        "waiting" | "closed" | "missing" | "models" => PhonePhase::Waiting,
+        "waiting" | "closed" | "opening" | "missing" | "models" => PhonePhase::Waiting,
         "blink" if seconds % 2 == 0 => PhonePhase::Waiting,
         "picking" | "entering" | "connected" => PhonePhase::Connected,
         "reconnecting" => PhonePhase::Reconnecting,
-        "conflict" => PhonePhase::Conflict("Snug".into()),
+        "conflict" | "quitting" => PhonePhase::Conflict("Snug".into()),
         "permission" => PhonePhase::NeedsPermission,
         "failed" => PhonePhase::Failed("手机屏组件反复退出，请到「关于与诊断」导出诊断包".into()),
         "unsupported" => PhonePhase::Unsupported,
         _ => PhonePhase::Off,
     };
     let host = match state.as_str() {
-        "closed" => HostState::Closed,
+        "closed" | "opening" => HostState::Closed,
         "missing" => HostState::Missing,
         _ => HostState::Running,
     };
@@ -390,6 +425,7 @@ fn preview_snapshot() -> Option<phone_screen::Snapshot> {
         remote: Some("UU远程".into()),
         entering: state == "entering",
         watching: state == "connected",
+        asked: matches!(state.as_str(), "quitting" | "opening"),
         ..Default::default()
     })
 }
@@ -578,12 +614,12 @@ mod tests {
             fix(&at(PhonePhase::Conflict("Snug".into()))),
             (
                 "Snug 正在运行，两个不能一起用。".into(),
-                Some((PhoneAction::QuitConflict, "退出 Snug".into()))
+                Some(Fix::new(PhoneAction::QuitConflict, "退出 Snug"))
             )
         );
         assert_eq!(
             fix(&at(PhonePhase::NeedsPermission)).1,
-            Some((PhoneAction::GrantPermission, "去授权".into()))
+            Some(Fix::new(PhoneAction::GrantPermission, "去授权"))
         );
         let mut waiting = at(PhonePhase::Waiting);
         waiting.host.state = HostState::Closed;
@@ -591,7 +627,7 @@ mod tests {
             fix(&waiting),
             (
                 "UU远程 没打开，手机可能连不上这台 Mac。".into(),
-                Some((PhoneAction::OpenHost, "打开 UU远程".into()))
+                Some(Fix::new(PhoneAction::OpenHost, "打开 UU远程"))
             )
         );
         waiting.host.state = HostState::Missing;
@@ -603,6 +639,27 @@ mod tests {
         for phase in [PhonePhase::Off, PhonePhase::Waiting, PhonePhase::Connected] {
             assert_eq!(status(&at(phase.clone())).fix, None, "{phase:?}");
         }
+    }
+
+    #[test]
+    fn 按过了就说正在办_不能再按() {
+        let busy = |mut snapshot: Snapshot| {
+            snapshot.asked = true;
+            status(&snapshot).fix
+        };
+        let doing = |label: &str| {
+            Some(Fix {
+                label: label.into(),
+                action: None,
+            })
+        };
+        assert_eq!(
+            busy(at(PhonePhase::Conflict("Snug".into()))),
+            doing("正在退出…")
+        );
+        let mut waiting = at(PhonePhase::Waiting);
+        waiting.host.state = HostState::Closed;
+        assert_eq!(busy(waiting), doing("正在打开…"));
     }
 
     #[test]

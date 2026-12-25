@@ -3,8 +3,8 @@
 
 use super::super::lamp_paint::{along, gradient_rect, halo, power_icon, ramp, rgb};
 use super::super::phone_ui::{
-    FieldColors, Glow, MAX_ZOOM, ModelPicker, Mood, PhoneAction, Picked, Status, glow, interact,
-    label_font, search_field, semibold_font, status, zoom_text,
+    FieldColors, Fix, Glow, MAX_ZOOM, ModelPicker, Mood, PhoneAction, Picked, Status, glow,
+    interact, label_font, search_field, semibold_font, status, zoom_text,
 };
 use super::*;
 use crate::phone_models::Model;
@@ -87,21 +87,28 @@ fn draw_heading(
     let painter = ui.painter().clone();
     let mut did = None;
     let mut right = panel.right() - 26.0;
-    if let Some((action, label)) = &status.fix {
-        let ink = if c_dark() { NIGHT } else { Color32::WHITE };
+    if let Some(Fix { label, action }) = &status.fix {
+        // 正在办：收成淡淡一块，不再像能点的样子
+        let ink = match (action, c_dark()) {
+            (None, _) => c_secondary(),
+            (Some(_), true) => NIGHT,
+            (Some(_), false) => Color32::WHITE,
+        };
         let label = painter.layout_no_wrap(label.clone(), semibold_font(15.0), ink);
         let size = Vec2::new(label.size().x + 44.0, 44.0);
         let button = Rect::from_min_size(
             Pos2::new(panel.right() - 20.0 - size.x, panel.top() + 77.0),
             size,
         );
-        let resp = ui
-            .interact(button, ui.id().with("phone_fix"), Sense::click())
-            .on_hover_cursor(egui::CursorIcon::PointingHand);
-        let fill = c_primary().gamma_multiply(if resp.hovered() { 0.86 } else { 1.0 });
-        painter.rect_filled(button, 22.0, fill);
+        let resp = interact(ui, button, ui.id().with("phone_fix"), action.is_some());
+        let strength = match action {
+            None => 0.1,
+            Some(_) if resp.hovered() => 0.86,
+            Some(_) => 1.0,
+        };
+        painter.rect_filled(button, 22.0, c_primary().gamma_multiply(strength));
         painter.galley(button.center() - label.size() / 2.0, label, ink);
-        did = resp.clicked().then(|| action.clone());
+        did = action.clone().filter(|_| resp.clicked());
         right = button.left() - 16.0;
     } else if let Some(at) = last_connected(status, snapshot) {
         let font = FontId::proportional(13.0);
@@ -840,6 +847,15 @@ mod tests {
             Page::new(Phase::NeedsPermission).click("去授权"),
             Some(PhoneAction::GrantPermission)
         );
+    }
+
+    #[test]
+    fn 点了退出马上变成正在退出_不能再点() {
+        let mut page = Page::new(Phase::Conflict("Snug".into()));
+        page.snapshot.asked = true;
+        page.frame(vec![]);
+        assert!(!page.screen.shows("退出 Snug"));
+        assert_eq!(page.click("正在退出…"), None);
     }
 
     #[test]
