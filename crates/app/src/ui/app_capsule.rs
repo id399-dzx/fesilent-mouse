@@ -224,13 +224,10 @@ impl App {
             .as_ref()
             .map(|s| s.snapshot())
             .unwrap_or_default();
-        #[cfg(target_os = "macos")]
-        let phone = views::page_phone::capsule_line(&self.phone_snapshot());
-        #[cfg(not(target_os = "macos"))]
-        let phone = None;
         status_capsule::CapsuleSnapshot {
             display_modes,
-            phone,
+            #[cfg(target_os = "macos")]
+            phone: self.phone_snapshot(),
             dark,
             mode: cfg.capsule_mode,
             edge: cfg.capsule_edge,
@@ -562,6 +559,8 @@ impl App {
                     crate::brightness::sleep_display();
                 }
             }
+            #[cfg(target_os = "macos")]
+            CapsuleAction::Phone(action) => self.perform_phone_action(action),
         }
     }
 

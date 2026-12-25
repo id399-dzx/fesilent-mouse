@@ -36,14 +36,6 @@ pub(super) fn draw_screen_deck(
             if snap.displays_loading {
                 ui.label(RichText::new("读取中…").size(11.0).color(c_secondary()));
             }
-            if let Some(phone) = &snap.phone {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let text = RichText::new(phone).size(11.5).color(c_secondary());
-                    ui.add(egui::Label::new(text).truncate());
-                    let (dot, _) = ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
-                    ui.painter().circle_filled(dot.center(), 3.2, ACCENT_GREEN);
-                });
-            }
         });
 
         let controllable: Vec<&ms_platform::brightness::DisplayBrightness> = snap

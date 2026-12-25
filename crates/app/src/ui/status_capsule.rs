@@ -19,6 +19,9 @@ use std::time::{Duration, Instant};
 mod capsule_deck;
 #[path = "capsule_display.rs"]
 mod capsule_display;
+#[cfg(target_os = "macos")]
+#[path = "capsule_phone.rs"]
+mod capsule_phone;
 #[path = "capsule_screen.rs"]
 mod capsule_screen;
 #[path = "capsule_widgets.rs"]
@@ -47,9 +50,12 @@ use crate::config::{CapsuleEdge, CapsuleMode, ClipClickAction};
 use crate::status::ConnectionPhase;
 use crate::transfers::{self, Dir, Phase};
 
+use super::anim_stats::AnimStats;
 use super::crossing_overlay::{
     GlWindow, create_capsule_gl_window, hide_native, log_gl_renderer, platform_cursor,
 };
+#[cfg(target_os = "macos")]
+use super::phone_ui::{self, ModelPicker, PhoneAction};
 use super::{blocked_crossing_notice, install_cjk_font};
 
 /// Windows 上 `set_outer_position` / `request_inner_size` 使用物理像素；macOS 使用逻辑点。
@@ -301,8 +307,9 @@ pub(super) struct CapsuleSnapshot {
     pub keep_awake: bool,
     /// 分辨率 / 刷新率 / 方向 / HDR 与待确认的改动。
     pub display_modes: crate::display_settings::DisplayState,
-    /// 手机正在用手机屏时的一句话（只有 Mac 有，F-1096）。
-    pub phone: Option<String>,
+    /// 手机屏的状态与设置（只有 Mac 有，F-1103）。
+    #[cfg(target_os = "macos")]
+    pub phone: crate::phone_screen::Snapshot,
 }
 
 /// 胶囊面板回传给 App 执行的动作。
@@ -375,12 +382,26 @@ pub(super) enum CapsuleAction {
     },
     ToggleKeepAwake,
     SleepDisplay,
+    #[cfg(target_os = "macos")]
+    Phone(PhoneAction),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DeckTab {
     Clipboard,
     Screen,
+    #[cfg(target_os = "macos")]
+    Phone,
+}
+
+impl DeckTab {
+    /// 顶栏上从左到右的页签。
+    const ALL: &'static [(Self, &'static str)] = &[
+        (Self::Clipboard, "剪贴板"),
+        (Self::Screen, "屏幕与外设"),
+        #[cfg(target_os = "macos")]
+        (Self::Phone, "手机屏"),
+    ];
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -495,6 +516,9 @@ pub(super) struct StatusCapsule {
     deck_tab: DeckTab,
     expanded_display_id: Option<String>,
     pending_input_confirm: Option<(String, u16, Instant)>,
+    /// 手机屏页里展开着的型号名单（F-1103）。
+    #[cfg(target_os = "macos")]
+    phone_picker: Option<ModelPicker>,
     expand_spring: Spring,
     appear_spring: Spring,
     /// 正在进行的弹出 / 缩回动画：起点与方向（true = 展开）。
@@ -503,6 +527,8 @@ pub(super) struct StatusCapsule {
     pending_collapse: Option<CapsuleMode>,
     /// 预览「morph」：自动展开 / 收起的计时起点。
     preview_morph_start: Option<Instant>,
+    /// 弹出、缩回和页面里的动画画得顺不顺。
+    anim_stats: AnimStats,
     /// 预览逐帧存图的序号。
     preview_frame: u32,
     last_frame: Instant,
@@ -571,11 +597,14 @@ impl StatusCapsule {
             deck_tab: DeckTab::Clipboard,
             expanded_display_id: None,
             pending_input_confirm: None,
+            #[cfg(target_os = "macos")]
+            phone_picker: None,
             expand_spring: Spring::new(0.0),
             appear_spring: Spring::new(0.0),
             pop_anim: None,
             pending_collapse: None,
             preview_morph_start: None,
+            anim_stats: AnimStats::default(),
             preview_frame: 0,
             last_frame: now,
             next_wake: None,
@@ -605,7 +634,7 @@ impl StatusCapsule {
         self.window.id()
     }
 
-    /// 预览模式专用初始化（`FESILENT_UI_PREVIEW_CAPSULE=expanded|screen|toast|compact`）。
+    /// 预览模式专用初始化（`FESILENT_UI_PREVIEW_CAPSULE=expanded|screen|phone|toast|compact`）。
     pub(super) fn apply_preview_override(&mut self, value: &str) {
         match value {
             "expanded" => {
@@ -617,6 +646,14 @@ impl StatusCapsule {
                 self.preview_locked = true;
                 self.deck_tab = DeckTab::Screen;
                 self.expanded_display_id = Some("a".into());
+                self.enter_expanded(false);
+            }
+            // 手机屏页，样子由 FESILENT_UI_PREVIEW_PHONE 定。
+            #[cfg(target_os = "macos")]
+            "phone" => {
+                self.preview_locked = true;
+                self.deck_tab = DeckTab::Phone;
+                self.phone_picker = phone_ui::preview_picker();
                 self.enter_expanded(false);
             }
             "toast" => {
@@ -657,6 +694,21 @@ impl StatusCapsule {
             }
             _ => {}
         }
+    }
+
+    /// 正在写东西：光标移开也不自动收起，免得写了一半没了。
+    fn typing(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        let searching = self
+            .phone_picker
+            .as_ref()
+            .is_some_and(|picker| !picker.query.is_empty());
+        #[cfg(not(target_os = "macos"))]
+        let searching = false;
+        searching
+            || self.adding_phrase
+            || self.editing_note.is_some()
+            || !self.search_query.is_empty()
     }
 
     fn compact_corner_radius(&self) -> f64 {
@@ -786,6 +838,10 @@ impl StatusCapsule {
         self.editing_note = None;
         self.search_open = false;
         self.search_query.clear();
+        #[cfg(target_os = "macos")]
+        {
+            self.phone_picker = None;
+        }
         let was_focused = self.focused;
         self.focused = false;
         if restore_focus || was_focused {
@@ -817,6 +873,7 @@ impl StatusCapsule {
 
     fn collapse_to_hidden(&mut self, restore_focus: bool) {
         self.stage = Stage::Hidden;
+        self.anim_stats.drop_run();
         self.visible = false;
         self.focused = false;
         self.pointer_inside = false;
@@ -1180,10 +1237,7 @@ impl StatusCapsule {
                 if self.drag_origin.is_some() {
                     return;
                 }
-                let should_auto_close = (self.stage == Stage::Expanded
-                    && !self.adding_phrase
-                    && self.editing_note.is_none()
-                    && self.search_query.is_empty())
+                let should_auto_close = (self.stage == Stage::Expanded && !self.typing())
                     || (self.stage == Stage::Compact && mode == CapsuleMode::EdgePeek);
                 if should_auto_close && !self.preview_locked {
                     let due = Instant::now() + HOVER_CLOSE_DELAY;
@@ -1292,11 +1346,7 @@ impl StatusCapsule {
         {
             self.hover_leave_at = None;
             if !self.pointer_inside && self.drag_origin.is_none() && !self.preview_locked {
-                if self.stage == Stage::Expanded
-                    && !self.adding_phrase
-                    && self.editing_note.is_none()
-                    && self.search_query.is_empty()
-                {
+                if self.stage == Stage::Expanded && !self.typing() {
                     self.collapse(mode, false);
                 } else if self.stage == Stage::Compact && mode == CapsuleMode::EdgePeek {
                     self.collapse_to_hidden(false);
@@ -1427,6 +1477,7 @@ impl StatusCapsule {
         let mut request_expand = false;
         let mut request_collapse = false;
         let mut request_focus = false;
+        let mut animating = false;
         let mut drag_started = false;
         let mut drag_active = false;
         let mut drag_stopped = false;
@@ -1475,6 +1526,8 @@ impl StatusCapsule {
         let deck_tab = &mut self.deck_tab;
         let expanded_display_id = &mut self.expanded_display_id;
         let pending_input_confirm = &mut self.pending_input_confirm;
+        #[cfg(target_os = "macos")]
+        let phone_picker = &mut self.phone_picker;
         if pending_input_confirm
             .as_ref()
             .is_some_and(|(_, _, due)| now >= *due)
@@ -1574,6 +1627,8 @@ impl StatusCapsule {
                                 deck_tab,
                                 expanded_display_id,
                                 pending_input_confirm,
+                                #[cfg(target_os = "macos")]
+                                phone_picker,
                                 now,
                                 search_open,
                                 search_query,
@@ -1589,6 +1644,7 @@ impl StatusCapsule {
                             action = out.action;
                             request_collapse = out.collapse;
                             request_focus = out.focus_input;
+                            animating = out.animating;
                             drag_started |= out.drag_started;
                             drag_active |= out.dragged;
                             drag_stopped |= out.drag_stopped;
@@ -1615,6 +1671,12 @@ impl StatusCapsule {
             let path = PathBuf::from(dir).join(format!("frame-{:03}.png", self.preview_frame));
             self.preview_frame += 1;
             capture_capsule_png(&self.gl, &self.window, path);
+        }
+        if let Some(report) = self
+            .anim_stats
+            .frame(now, now.elapsed(), popping || animating)
+        {
+            report.log("胶囊");
         }
         let _ = self.gl_surface.swap_buffers(&self.gl_context);
 
@@ -1648,6 +1710,7 @@ impl StatusCapsule {
 
         let needs_anim = moving_expand
             || moving_appear
+            || animating
             || popping
             || self.pop_anim.is_some()
             || self.drag_origin.is_some()

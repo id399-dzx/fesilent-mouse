@@ -32,6 +32,7 @@ use crate::status::{ConnStatus, ConnectionPhase};
 use crate::transfers::{self, Dir, Phase};
 
 mod align_guide;
+mod anim_stats;
 mod app_capsule;
 mod crossing_overlay;
 mod drag_badge;
@@ -39,6 +40,12 @@ mod drag_badge;
 mod drop_catcher;
 mod fonts;
 mod gl_context;
+#[cfg(all(test, target_os = "macos"))]
+mod headless;
+#[cfg(target_os = "macos")]
+mod lamp_paint;
+#[cfg(target_os = "macos")]
+mod phone_ui;
 mod status_capsule;
 mod tray;
 mod views;
@@ -554,7 +561,7 @@ struct App {
     phone_screen: Option<crate::phone_screen::PhoneScreen>,
     /// 手机屏卡片里展开着的型号名单（F-1096）。
     #[cfg(target_os = "macos")]
-    phone_picker: Option<views::page_phone::ModelPicker>,
+    phone_picker: Option<phone_ui::ModelPicker>,
     /// 主窗口自己的下一次唤醒时间：浮层定时器把事件循环叫醒时，主窗口未到期就不重绘。
     main_wake_at: Option<std::time::Instant>,
     gl: Option<Arc<egui_glow::glow::Context>>,
@@ -657,12 +664,9 @@ impl App {
                 .devices
                 .select(&ms_core::topology::DeviceId::from_fingerprint([1; 32]).to_string());
         }
-        // 预览手机屏卡片时把开关画成开着（FESILENT_UI_PREVIEW_PHONE=waiting 等）。
         #[cfg(target_os = "macos")]
-        if ui_preview
-            && std::env::var("FESILENT_UI_PREVIEW_PHONE").is_ok_and(|state| state != "unsupported")
-        {
-            cfg.phone_screen = true;
+        if ui_preview {
+            cfg.phone_screen = phone_ui::preview_enabled();
         }
         let peer_ip = cfg.connect.clone().unwrap_or_default();
         let manual_connection = !peer_ip.is_empty();

@@ -264,7 +264,6 @@ impl PhoneScreen {
 
     /// 开关关着时组件没在运行，页面上要显示的设置就另跑一次 `--settings` 问来（只读不写）。
     /// 每画一帧都可以来说一声，只会问一次。
-    #[cfg_attr(not(test), expect(dead_code, reason = "页面在 F-1103 接上"))]
     pub fn peek(&self) {
         if self.asked.swap(true, Ordering::Relaxed) || self.spec.os_major < MIN_OS {
             return;
@@ -327,7 +326,6 @@ impl PhoneScreen {
     }
 
     /// 打开手机要用的远控。
-    #[cfg_attr(not(test), expect(dead_code, reason = "页面在 F-1103 接上"))]
     pub fn open_host(&self) {
         self.tell(json!({"command": "openHost"}));
     }

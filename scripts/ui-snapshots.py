@@ -2,7 +2,7 @@
 """界面截图回归（F-1072）：用预览模式截下各页面，与上一次的截图逐像素比较。
 
 用法：
-  python3 scripts/ui-snapshots.py capture 标签      # 截图到 dist/ui-snapshots/标签/
+  python3 scripts/ui-snapshots.py capture 标签 [页名…]  # 截图到 dist/ui-snapshots/标签/，不写页名就截全部
   python3 scripts/ui-snapshots.py compare 旧标签 新标签  # 逐页报告变化像素比例，并输出差异图
 
 只依赖 Python 标准库；需要在 macOS 本机运行（预览窗口要真的画出来），不进 CI。
@@ -32,6 +32,12 @@ PAGES = [
     ("capsule-clipboard", {"FESILENT_UI_PREVIEW_CAPSULE": "expanded"}),
     ("capsule-screen-locked", {"FESILENT_UI_PREVIEW_CAPSULE": "screen", "FESILENT_UI_PREVIEW_PHONE": "connected"}),
     ("capsule-toast", {"FESILENT_UI_PREVIEW_CAPSULE": "toast-phone"}),
+    ("capsule-phone", {"FESILENT_UI_PREVIEW_CAPSULE": "phone", "FESILENT_UI_PREVIEW_PHONE": "waiting"}),
+    ("capsule-phone-off", {"FESILENT_UI_PREVIEW_CAPSULE": "phone", "FESILENT_UI_PREVIEW_PHONE": "off"}),
+    ("capsule-phone-todo", {"FESILENT_UI_PREVIEW_CAPSULE": "phone", "FESILENT_UI_PREVIEW_PHONE": "closed"}),
+    ("capsule-phone-models", {"FESILENT_UI_PREVIEW_CAPSULE": "phone", "FESILENT_UI_PREVIEW_PHONE": "models"}),
+    ("capsule-phone-dark", {"FESILENT_UI_PREVIEW_CAPSULE": "phone", "FESILENT_UI_PREVIEW_PHONE": "waiting",
+                            "FESILENT_UI_PREVIEW_THEME": "dark"}),
 ]
 BATCH = 5  # 同时开几个预览：再多会抢显卡，画面还没稳定就截了
 THRESHOLD = 0.002  # 变化像素超过 0.2% 才算「变化」（抗锯齿与动画残影会有零星差异）
@@ -90,14 +96,18 @@ def start(name, work, extra):
     return subprocess.Popen([BIN, "--log-dir", os.path.join(work, "logs")], env=env, stdout=log, stderr=log)
 
 
-def capture(label):
+def capture(label, only=()):
     if not os.path.exists(BIN):
         sys.exit("先 cargo build -p ms-app")
+    unknown = set(only) - {name for name, _ in PAGES}
+    if unknown:
+        sys.exit(f"没有这些页：{'、'.join(sorted(unknown))}")
+    pages = [page for page in PAGES if not only or page[0] in only]
     out = os.path.join(OUT, label)
     failed = 0
-    for i in range(0, len(PAGES), BATCH):
+    for i in range(0, len(pages), BATCH):
         # 每页各用各的目录收截图请求，几个预览才不会抢同一个
-        jobs = [(name, os.path.join(out, "work", name), extra) for name, extra in PAGES[i:i + BATCH]]
+        jobs = [(name, os.path.join(out, "work", name), extra) for name, extra in pages[i:i + BATCH]]
         procs = [start(*job) for job in jobs]
         time.sleep(7)
         for name, work, extra in jobs:
@@ -146,8 +156,8 @@ def compare(a, b):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 3 and sys.argv[1] == "capture":
-        capture(sys.argv[2])
+    if len(sys.argv) >= 3 and sys.argv[1] == "capture":
+        capture(sys.argv[2], sys.argv[3:])
     elif len(sys.argv) == 4 and sys.argv[1] == "compare":
         compare(sys.argv[2], sys.argv[3])
     else:

@@ -1,12 +1,11 @@
 //! 使用偏好里的「手机屏」卡片（F-1095、F-1096，仅 macOS）：开关，型号、文字大小、此刻的状态，
-//! 以及该由用户做的下一步。胶囊里那一句也在这里写。
+//! 以及该由用户做的下一步。
 
 use super::*;
-use crate::phone_models::{Models, Row};
-use crate::phone_screen::{self, Phase, PhoneScreen, Snapshot, Spec};
+use crate::phone_models::Row;
+use crate::phone_screen::{Phase, Snapshot};
+use crate::ui::phone_ui::{MAX_ZOOM, ModelPicker, PhoneAction, preview_picker, zoom_text};
 
-/// 文字最多放大几级，和组件一致（上游 `ZoomSteps.range`）。
-const MAX_ZOOM: u8 = 4;
 const MODEL_ROW: f32 = 28.0;
 /// 建屏、把画面带过去都要几秒，这时用户等着就好
 const ENTERING: &str = "手机已连入，正在准备手机屏";
@@ -78,124 +77,7 @@ fn adjustable(snapshot: &Snapshot) -> Option<(&str, u8)> {
     }
 }
 
-fn zoom_text(steps: u8) -> String {
-    match steps {
-        0 => "不放大".into(),
-        n => format!("放大 {n} 级"),
-    }
-}
-
-/// 胶囊「屏幕与外设」页的一句话；手机没连着就不说。
-pub(in crate::ui) fn capsule_line(snapshot: &Snapshot) -> Option<String> {
-    if snapshot.phase != Phase::Connected {
-        return None;
-    }
-    if !snapshot.watching {
-        let entering = snapshot.entering.then_some(ENTERING);
-        return Some(entering.unwrap_or("手机已连入，还没选「手机屏」").into());
-    }
-    let device = snapshot.settings.as_ref().map_or("手机", |s| &s.device);
-    Some(format!("手机屏：{device} 正在使用"))
-}
-
-/// 展开着的型号名单。
-pub(in crate::ui) struct ModelPicker {
-    models: Result<Models, &'static str>,
-    query: String,
-    /// 刚展开：光标放进搜索框，名单滚到现在这一台
-    fresh: bool,
-}
-
-impl ModelPicker {
-    fn open() -> Self {
-        Self {
-            models: models_path()
-                .ok_or(crate::phone_models::UNREADABLE)
-                .and_then(|path| Models::load(&path)),
-            query: String::new(),
-            fresh: true,
-        }
-    }
-}
-
-fn models_path() -> Option<PathBuf> {
-    let bundled = Spec::current(None).and_then(|spec| spec.models());
-    // 开发时直接跑二进制，没有组件包：用仓库里的那份
-    #[cfg(debug_assertions)]
-    let bundled = bundled.or_else(|| {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        Some(root.join("../../helpers/phone-screen/upstream/Assets/device-models.json"))
-    });
-    bundled
-}
-
-/// 预览用的假状态（`FESILENT_UI_PREVIEW_PHONE=waiting` 等；`models:mate` 是展开名单并搜 mate）。
-fn preview_snapshot() -> Option<Snapshot> {
-    let state = std::env::var("FESILENT_UI_PREVIEW_PHONE").ok()?;
-    let phase = match state.split(':').next().unwrap_or_default() {
-        "waiting" | "models" => Phase::Waiting,
-        "picking" | "entering" | "connected" => Phase::Connected,
-        "reconnecting" => Phase::Reconnecting,
-        "conflict" => Phase::Conflict("Snug".into()),
-        "permission" => Phase::NeedsPermission,
-        "failed" => Phase::Failed("手机屏组件反复退出，请到「关于与诊断」导出诊断包".into()),
-        "unsupported" => Phase::Unsupported,
-        _ => Phase::Off,
-    };
-    Some(Snapshot {
-        phase,
-        settings: Some(phone_screen::Settings {
-            device: "iPhone 17 Pro Max".into(),
-            zoom: 4,
-            ..Default::default()
-        }),
-        remote: Some("UU远程".into()),
-        entering: state == "entering",
-        watching: state == "connected",
-        ..Snapshot::default()
-    })
-}
-
 impl App {
-    /// 让组件跟上设置：开着就启动，关掉就让它收尾退出。从没打开过就连后台线程也不建。
-    pub(in crate::ui) fn sync_phone_screen(&mut self) {
-        if self.ui_preview {
-            return;
-        }
-        let on = self.config.lock().map(|c| c.phone_screen).unwrap_or(false);
-        if on && self.phone_screen.is_none() {
-            let Some(spec) = Spec::current(self.args.log_dir.clone()) else {
-                tracing::warn!(target: "mouseshare::phone", "找不到用户目录，手机屏无法启动");
-                return;
-            };
-            let proxy = self.proxy.clone();
-            let status = Arc::clone(&self.handle.status);
-            self.phone_screen = Some(PhoneScreen::new(spec, move |snapshot| {
-                // 会话据此暂停、恢复穿屏；主窗口没开着也要说
-                status.set_phone_remote(snapshot.occupied);
-                let _ = proxy.send_event(UserEvent::PanelRepaint);
-            }));
-        }
-        if let Some(phone) = &self.phone_screen {
-            phone.set_enabled(on);
-        }
-    }
-
-    /// 手机屏此刻的状态；预览时是假的。
-    pub(in crate::ui) fn phone_snapshot(&self) -> Snapshot {
-        if self.ui_preview {
-            return preview_snapshot().unwrap_or_default();
-        }
-        match &self.phone_screen {
-            Some(phone) => phone.snapshot(),
-            None if phone_screen::supported() => Snapshot::default(),
-            None => Snapshot {
-                phase: Phase::Unsupported,
-                ..Snapshot::default()
-            },
-        }
-    }
-
     pub(super) fn draw_phone_screen_card(
         &mut self,
         ui: &mut egui::Ui,
@@ -203,17 +85,9 @@ impl App {
         dirty: &mut bool,
     ) {
         let snapshot = self.phone_snapshot();
-        let preview = self
-            .ui_preview
-            .then(|| std::env::var("FESILENT_UI_PREVIEW_PHONE").ok())
-            .flatten();
-        if let Some(query) = preview.as_deref().and_then(|p| p.strip_prefix("models"))
-            && self.phone_picker.is_none()
-        {
-            self.phone_picker = Some(ModelPicker {
-                query: query.trim_start_matches(':').to_owned(),
-                ..ModelPicker::open()
-            });
+        let preview = self.ui_preview && std::env::var_os("FESILENT_UI_PREVIEW_PHONE").is_some();
+        if preview && self.phone_picker.is_none() {
+            self.phone_picker = preview_picker();
         }
         let top = ui.cursor().min;
         card(ui, "", "", |ui| {
@@ -243,43 +117,35 @@ impl App {
             if let Some(line) = status_line(&snapshot) {
                 ui.add_space(8.0);
                 if let Some(action) = draw_details(ui, &snapshot, &line, &mut self.phone_picker) {
-                    self.perform_phone_action(action);
+                    self.perform_card_action(action);
                 }
             }
         });
-        if preview.is_some() {
+        if preview {
             // 卡片在页面下半截，截图时滚到它
             let bottom = egui::pos2(ui.max_rect().right(), ui.cursor().top());
             ui.scroll_to_rect(egui::Rect::from_min_max(top, bottom), Some(Align::Center));
         }
     }
 
-    fn perform_phone_action(&mut self, action: Action) {
-        match action {
-            Action::GrantPermission => page_workspace::open_accessibility_settings(),
+    fn perform_card_action(&mut self, action: Action) {
+        let action = match action {
             Action::TogglePicker => {
                 self.phone_picker = match self.phone_picker.take() {
                     Some(_) => None,
                     None => Some(ModelPicker::open()),
                 };
+                return;
             }
-            Action::QuitConflict => {
-                if let Some(phone) = &self.phone_screen {
-                    phone.quit_conflict();
-                }
-            }
-            Action::SetZoom(steps) => {
-                if let Some(phone) = &self.phone_screen {
-                    phone.set_zoom(steps);
-                }
-            }
+            Action::GrantPermission => PhoneAction::GrantPermission,
+            Action::QuitConflict => PhoneAction::QuitConflict,
+            Action::SetZoom(steps) => PhoneAction::SetZoom(steps),
             Action::SetModel(full) => {
                 self.phone_picker = None;
-                if let Some(phone) = &self.phone_screen {
-                    phone.set_model(&full);
-                }
+                PhoneAction::SetModel(full)
             }
-        }
+        };
+        self.perform_phone_action(action);
     }
 }
 
@@ -518,6 +384,7 @@ fn draw_model_row(ui: &mut egui::Ui, name: &str, current: bool) -> bool {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+    use crate::phone_screen;
 
     fn settings(zoom: u8) -> Option<phone_screen::Settings> {
         Some(phone_screen::Settings {
@@ -739,36 +606,5 @@ mod tests {
         );
         screen.search("mate");
         assert_eq!(screen.key(egui::Key::Escape), Some(Action::TogglePicker));
-    }
-
-    #[test]
-    fn 字号说成人话() {
-        assert_eq!(zoom_text(0), "不放大");
-        assert_eq!(zoom_text(4), "放大 4 级");
-    }
-
-    #[test]
-    fn 胶囊只在手机连着时说一句() {
-        let line = |phase, watching| capsule_line(&snapshot(phase, watching));
-        assert_eq!(
-            line(Phase::Connected, true).as_deref(),
-            Some("手机屏：iPhone 17 Pro Max 正在使用")
-        );
-        assert_eq!(
-            line(Phase::Connected, false).as_deref(),
-            Some("手机已连入，还没选「手机屏」"),
-            "手机看的还是主屏，不能说正在使用"
-        );
-        let entering = Snapshot {
-            entering: true,
-            ..snapshot(Phase::Connected, false)
-        };
-        assert_eq!(
-            capsule_line(&entering).as_deref(),
-            Some("手机已连入，正在准备手机屏")
-        );
-        for phase in [Phase::Off, Phase::Waiting, Phase::Reconnecting] {
-            assert_eq!(line(phase.clone(), false), None, "{phase:?}");
-        }
     }
 }

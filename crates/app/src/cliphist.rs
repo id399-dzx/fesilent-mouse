@@ -551,6 +551,12 @@ fn build_entry(c: &ClipboardContent, from_peer: bool, created_unix_ms: u64) -> E
     }
 }
 
+/// 一条文字记录，给别处的测试用。
+#[cfg(all(test, target_os = "macos"))]
+pub fn test_entry(text: &str) -> Entry {
+    build_entry(&ClipboardContent::Text(text.into()), false, 0)
+}
+
 /// 核心记录逻辑（与单例解耦，可单测）：新在前、连续重复及 2 秒内截图双写去重、按 cap 截断非收藏项。
 /// 返回 `true` 表示新增了一条记录。
 fn record_into(

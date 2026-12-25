@@ -205,6 +205,26 @@ pub(super) fn install_cjk_font(ctx: &egui::Context) {
         break;
     }
 
+    // 手机屏的界面用的两种字重。系统西文字体的粗细 egui 调不了，所以这里西文也用苹方的，同一行里粗细才一样
+    #[cfg(target_os = "macos")]
+    {
+        // PingFang.ttc: [7]=PingFangSC-Medium，[11]=PingFangSC-Semibold
+        let pingfang = find_macos_pingfang();
+        for (family, index) in [("label", 7), ("semibold", 11)] {
+            let mut list = medium_list.clone();
+            let font = pingfang
+                .as_deref()
+                .and_then(|path| shared_font(path.to_str()?, index));
+            if let Some(font) = font {
+                let name = format!("cjk-{family}");
+                fonts.font_data.insert(name.clone(), font);
+                list.insert(0, name);
+            }
+            let family = egui::FontFamily::Name(family.into());
+            fonts.families.insert(family, list);
+        }
+    }
+
     fonts.families.insert(medium_family, medium_list);
     ctx.set_fonts(fonts);
     if let Some((path, index)) = loaded_path {
@@ -222,6 +242,24 @@ pub(super) fn install_cjk_font(ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 用到没登记的字体族，egui 会直接崩。
+    #[test]
+    fn 界面用到的字重都登记了() {
+        let ctx = egui::Context::default();
+        install_cjk_font(&ctx);
+        let _ = ctx.run(egui::RawInput::default(), |_| {});
+        let families = ctx.fonts(|fonts| fonts.families());
+        let needed: &[&str] = if cfg!(target_os = "macos") {
+            &["medium", "label", "semibold"]
+        } else {
+            &["medium"]
+        };
+        for name in needed {
+            let family = egui::FontFamily::Name((*name).into());
+            assert!(families.contains(&family), "少了 {name}");
+        }
+    }
 
     #[test]
     #[allow(clippy::unwrap_used)]

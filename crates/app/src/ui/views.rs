@@ -19,7 +19,7 @@ mod page_about;
 mod page_controls;
 #[cfg(target_os = "macos")]
 #[path = "page_phone.rs"]
-pub(super) mod page_phone;
+mod page_phone;
 #[path = "page_sharing.rs"]
 mod page_sharing;
 #[path = "page_workspace.rs"]
@@ -29,6 +29,8 @@ mod theme;
 #[path = "workspace.rs"]
 mod workspace;
 pub(super) use motion::MotionState;
+#[cfg(target_os = "macos")]
+pub(super) use page_workspace::open_accessibility_settings;
 use theme::*;
 use workspace::Side;
 

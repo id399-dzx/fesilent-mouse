@@ -77,6 +77,7 @@ fn main() -> ExitCode {
     if ui::ui_preview_enabled() {
         // 预览只把日志打到标准错误，不写日志文件，便于单机查看渲染帧统计等诊断信息。
         let _ = tracing_subscriber::fmt()
+            .with_env_filter(logging::filter())
             .with_writer(std::io::stderr)
             .with_ansi(false)
             .try_init();
