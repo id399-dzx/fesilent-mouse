@@ -138,7 +138,7 @@ sha2 0.10、bytes 1（quinn datagram API）、rustls-pki-types 1、futures-util 
 socket2 0.5（QUIC DSCP socket，与 tokio 同版复用）、
 security-framework 3（macOS Keychain）、windows 0.59（DPAPI 等 Win32；qWAVE 需 feature `Win32_NetworkManagement_QoS`/`Win32_Networking_WinSock`）。
 
-- Rust：stable 最新，edition 2024；MSRV 不刻意维护（v1.0 前）。
+- Rust：版本固定在 `rust-toolchain.toml`，本机与 CI 共用，主动升级（2026-12-24 用户确认，F-1094；原为「stable 最新」）；edition 2024；MSRV 不刻意维护（v1.0 前）。
 - 基线之外的依赖：先问人（CLAUDE.md §2）。
 
 > 托盘技术变更（2026-06-14，经用户确认）：原定 tauri 2 做托盘+设置窗口，但 tauri

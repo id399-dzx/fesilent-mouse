@@ -80,7 +80,7 @@ Mac 默认只接收控制；要用 Mac 的键鼠控制另一台，在「使用�
 
 ## 从源码构建
 
-需要 Rust stable（edition 2024）及对应平台的 C 工具链。
+先装 [rustup](https://rustup.rs) 和对应平台的 C 工具链。Rust 版本写在 `rust-toolchain.toml` 里，第一次编译时会自动下载。
 
 ```bash
 # Apple Silicon Mac：生成 .app

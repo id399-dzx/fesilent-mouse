@@ -257,3 +257,4 @@
 | F-1091 | 官网：按选定的方向一「边界」做成静态网页 site/（左黑右白两台电脑，首屏可把分界线推弯、光标过到另一边；手机与窄屏改成上下；键盘、减少动态效果、关掉脚本都能用；字体子集随站自带）；scripts/site.py 检查链接、文件、下载版本与缺字并接入 verify.sh。正式公开前要办的事见 site/README.md | 已完成 |
 | F-1092 | 官网放到 Vercel，网址 mouse.fesilent.com：页面改用新网址（canonical、og:url、完整的分享图地址），site/vercel.json 设缓存并暂不让搜索引擎收录，.vercelignore 排除说明文件；site.py 检查分享图是完整网址且文件在 | 已完成（2026-12-23 上线，暂不让搜索引擎收录；国内网络的打开速度待用户实测） |
 | F-1093 | 适配 Rust 1.101.0 的新检查：CI 每次装最新稳定版，2026-12-24 起 clippy 要求 transfers.rs 的下载进度改用 then_some，main 和所有 PR 的 Windows 检查都会失败。只改一行写法，行为不变 | 已完成 |
+| F-1094 | 固定 Rust 版本（用户确认）：新增 rust-toolchain.toml 固定 1.101.0，本机和 CI 都按它安装，CI 不再自动换最新版；verify.sh 第一步核对实际用的版本，不一致就停；SPEC §6「stable 最新」改为固定版本 | 已完成 |

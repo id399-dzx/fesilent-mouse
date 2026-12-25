@@ -1,0 +1,7 @@
+# 本机和 CI 都用这里写的 Rust 版本，装了 rustup 就会自动下载。
+# 升级：改 channel，跑 bash scripts/verify.sh，把新版多报的问题一起改完再提交。
+[toolchain]
+channel = "1.101.0"
+profile = "minimal"
+components = ["rustfmt", "clippy"]
+targets = ["x86_64-pc-windows-gnu"] # 在 Mac 上检查 Windows 代码要用
