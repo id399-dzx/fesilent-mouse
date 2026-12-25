@@ -1,5 +1,6 @@
 // 不能和手机屏一起运行的 App：它们也会在手机连入时建屏、翻译手势，两边一起来，手机上会多出一块屏、滑一次动两次
 import AppKit
+import PhoneScreenCore
 import SnugCore
 
 @MainActor
@@ -18,19 +19,12 @@ enum Conflicts {
     }
 
     /// 其中哪个启动、退出时回调
-    static func observe(_ onChange: @escaping @MainActor () -> Void) -> [any NSObjectProtocol] {
-        let center = NSWorkspace.shared.notificationCenter
-        return [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification].map { name in
-            center.addObserver(forName: name, object: nil, queue: .main) { note in
-                let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
-                guard let id = app?.bundleIdentifier, names[id] != nil else { return }
-                MainActor.assumeIsolated { onChange() }
-            }
-        }
+    static func watch(_ onChange: @escaping @MainActor () -> Void) -> AppWatch {
+        AppWatch(Set(names.keys), onChange: onChange)
     }
 
     private static var apps: [NSRunningApplication] {
-        names.keys.sorted(by: >).flatMap(NSRunningApplication.runningApplications(withBundleIdentifier:)).filter { !$0.isTerminated }
+        AppWatch.running(Set(names.keys)).sorted { ($0.bundleIdentifier ?? "") > ($1.bundleIdentifier ?? "") }
     }
 }
 

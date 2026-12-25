@@ -176,6 +176,12 @@
 - **规则**：常驻的浮层要自己核对位置。胶囊每秒算一次该在哪，和 `outer_position()` 差 2 个点以上就摆回去；日志「胶囊被挪走了，摆回原位」。临时浮层每次显示都重新摆，不受影响。
 - **怎么验证**：自动测试量不到系统挪窗口。用 `CGVirtualDisplay` 建一块独立的虚拟屏（切它的分辨率要在另一个进程里做），让预览里的胶囊停上去，用 `CGWindowListCopyWindowInfo` 看真实位置，不用动用户的主屏。
 
+### B-27 只在菜单栏的应用启动、退出时，系统不发通知（2026-12-25，F-1100，已落地）
+
+- **问题**：手机屏组件靠 `NSWorkspace` 的 `didLaunchApplicationNotification` / `didTerminateApplicationNotification` 得知 Snug 走了。真机上 Snug 2 秒就退了，组件等了 21 秒没动。苹果文档写明：纯后台应用和 Info.plist 里有 `LSUIElement` 的应用，这两个通知都不发。同一个空应用实测：普通的启动、退出都收到，菜单栏的一次都没有。
+- **规则**：要知道别的应用启动、退出，用 `AppWatch`（对 `NSWorkspace.runningApplications` 做键值观察），两种应用都收得到，退出后 0.05 秒内就知道。上游盯 UU远程 也是这么做的；它的 `AppActivityWatch` 用通知，只管有窗口的普通应用，不受影响。
+- **怎么验证**：`AppWatchTests` 真的启动、退出一个菜单栏应用（测试自带的 `MenuBarStub`），撤掉修复就失败。
+
 ---
 
 ## C. 低危问题与确认项

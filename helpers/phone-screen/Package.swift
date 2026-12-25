@@ -45,7 +45,8 @@ let package = Package(
             ],
             sources: ["Sources", "upstream/Sources/Snug"]
         ),
-        .testTarget(name: "PhoneScreenCoreTests", dependencies: ["PhoneScreenCore", "SnugCore"], path: "Tests/PhoneScreenCoreTests"),
+        .executableTarget(name: "MenuBarStub", path: "Tests/MenuBarStub"),
+        .testTarget(name: "PhoneScreenCoreTests", dependencies: ["PhoneScreenCore", "SnugCore", "MenuBarStub"], path: "Tests/PhoneScreenCoreTests"),
         .testTarget(name: "SnugCoreTests", dependencies: ["SnugCore"], path: "\(tests)/SnugCoreTests"),
         .testTarget(name: "SnugSystemTests", dependencies: ["SnugSystem", "SnugCore"], path: "\(tests)/SnugSystemTests"),
         .testTarget(name: "DockTests", dependencies: ["Dock", "SnugCore"], path: "\(tests)/Dock"),

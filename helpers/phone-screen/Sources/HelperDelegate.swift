@@ -20,7 +20,7 @@ final class HelperDelegate: NSObject, NSApplicationDelegate {
     private let bridge = Bridge()
     private let launchedAt = Date()
     private var panels: ScreenPanels?
-    private var observers: [any NSObjectProtocol] = []
+    private var conflictWatch: AppWatch?
     private var termSource: (any DispatchSourceSignal)?
     private var conflict: String?
     private var started = false
@@ -41,7 +41,7 @@ final class HelperDelegate: NSObject, NSApplicationDelegate {
         let controller = controller
         panels = ScreenPanels(state: controller.state, catalog: controller.catalog) { ScreenIntents(id: $0, app: controller) }
         handleSIGTERM()
-        observers = Conflicts.observe { [weak self] in self?.conflictsChanged() }
+        conflictWatch = Conflicts.watch { [weak self] in self?.conflictsChanged() }
         bridge.listen { [weak self] in self?.run($0) }
         startWhenClear()
         publish()
