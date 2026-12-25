@@ -12,6 +12,7 @@
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -66,13 +67,83 @@ pub enum Phase {
     Failed(String),
 }
 
+/// 「手机屏」页上的设置，每一项的意思见 `helpers/phone-screen/Core/PhoneSettings.swift`。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Settings {
+    /// 型号，如「iPhone 17 Pro Max」
+    pub device: String,
+    /// 文字放大几级
+    pub zoom: u8,
+    pub resolution: Option<Resolution>,
+    pub gestures: bool,
+    pub screenshot: bool,
+    /// 截图要的录屏权限给了没有；开着截图时才准
+    pub recording_allowed: bool,
+    /// 给远控的工具栏留位置；有的机型用不着，就没有这一项
+    pub toolbar_room: Option<bool>,
+    pub dock_off: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Resolution {
+    /// 现在用的宽度（点）
+    pub width: u32,
+    /// 能选的各档（宽，高），从默认的排到装得最多的
+    pub stops: Vec<(u32, u32)>,
+    /// 和手机屏幕一样清晰的那一档
+    #[serde(default)]
+    pub sharpest: Option<u32>,
+}
+
+/// 能开关的几项。
+#[cfg_attr(not(test), expect(dead_code, reason = "页面在 F-1104 接上"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Toggle {
+    Gestures,
+    Screenshot,
+    ToolbarRoom,
+    DockOff,
+}
+
+impl Toggle {
+    /// 命令里的名字，和组件的 `Command.Option` 一致。
+    fn name(self) -> &'static str {
+        match self {
+            Self::Gestures => "gestures",
+            Self::Screenshot => "screenshot",
+            Self::ToolbarRoom => "toolbarRoom",
+            Self::DockOff => "dockOff",
+        }
+    }
+}
+
+/// 手机靠哪家远控连进来，它此刻在不在。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+pub struct Host {
+    pub name: String,
+    pub state: HostState,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HostState {
+    #[default]
+    Running,
+    /// 装了，没打开
+    Closed,
+    /// 一家都没装
+    Missing,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Snapshot {
     pub phase: Phase,
-    /// 型号，如「iPhone 17 Pro Max」
-    pub device: Option<String>,
-    /// 文字放大几级；组件太旧、没报就是 `None`
-    pub zoom: Option<u8>,
+    /// 还没问到就是 `None`；关掉以后留着最后的样子
+    pub settings: Option<Settings>,
+    pub host: Host,
+    /// 上次手机连进来的时间（Unix 秒）
+    pub last_connected: Option<u64>,
     /// 手机从哪家远控连进来的
     pub remote: Option<String>,
     /// 正在建屏，或正在把画面从主屏带过去：用户等着就好
@@ -146,6 +217,8 @@ enum Event {
     Tell(serde_json::Value),
     /// 第几份组件说的一行
     Line(u64, String),
+    /// `--settings` 印的一行
+    Peeked(String),
     /// 第几份组件的输出断了，也就是它退出了
     Closed(u64),
     Shutdown,
@@ -154,6 +227,9 @@ enum Event {
 pub struct PhoneScreen {
     events: Sender<Event>,
     snapshot: Arc<Mutex<Snapshot>>,
+    spec: Spec,
+    /// 已经去问过现在的设置
+    asked: AtomicBool,
 }
 
 impl PhoneScreen {
@@ -162,7 +238,7 @@ impl PhoneScreen {
         let snapshot = Arc::new(Mutex::new(Snapshot::default()));
         let (events, inbox) = mpsc::channel();
         let supervisor = Supervisor {
-            spec,
+            spec: spec.clone(),
             events: events.clone(),
             snapshot: Arc::clone(&snapshot),
             notify: Box::new(notify),
@@ -178,7 +254,46 @@ impl PhoneScreen {
         if let Err(error) = spawned {
             tracing::error!(target: "mouseshare::phone", %error, "手机屏的后台线程起不来");
         }
-        Self { events, snapshot }
+        Self {
+            events,
+            snapshot,
+            spec,
+            asked: AtomicBool::new(false),
+        }
+    }
+
+    /// 开关关着时组件没在运行，页面上要显示的设置就另跑一次 `--settings` 问来（只读不写）。
+    /// 每画一帧都可以来说一声，只会问一次。
+    #[cfg_attr(not(test), expect(dead_code, reason = "页面在 F-1103 接上"))]
+    pub fn peek(&self) {
+        if self.asked.swap(true, Ordering::Relaxed) || self.spec.os_major < MIN_OS {
+            return;
+        }
+        let (spec, events) = (self.spec.clone(), self.events.clone());
+        let ask = move || {
+            let Some(helper) = &spec.helper else { return };
+            let output = spec
+                .command(helper)
+                .arg("--settings")
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output();
+            match output {
+                Ok(output) => {
+                    let line = String::from_utf8_lossy(&output.stdout).into_owned();
+                    let _ = events.send(Event::Peeked(line));
+                }
+                Err(error) => {
+                    tracing::warn!(target: "mouseshare::phone", %error, "读不到手机屏现在的设置");
+                }
+            }
+        };
+        if let Err(error) = std::thread::Builder::new()
+            .name("phone-screen-peek".into())
+            .spawn(ask)
+        {
+            tracing::warn!(target: "mouseshare::phone", %error, "读手机屏设置的线程起不来");
+        }
     }
 
     pub fn set_enabled(&self, on: bool) {
@@ -198,6 +313,29 @@ impl PhoneScreen {
     /// 换型号，`full` 是「品牌 型号」（见 `phone_models`）。
     pub fn set_model(&self, full: &str) {
         self.tell(json!({"command": "setDevice", "model": full}));
+    }
+
+    /// 分辨率：`width` 是 `Resolution::stops` 里的一档。
+    #[cfg_attr(not(test), expect(dead_code, reason = "页面在 F-1104 接上"))]
+    pub fn set_resolution(&self, width: u32) {
+        self.tell(json!({"command": "setResolution", "value": width}));
+    }
+
+    #[cfg_attr(not(test), expect(dead_code, reason = "页面在 F-1104 接上"))]
+    pub fn set_option(&self, option: Toggle, on: bool) {
+        self.tell(json!({"command": "setOption", "option": option.name(), "on": on}));
+    }
+
+    /// 打开手机要用的远控。
+    #[cfg_attr(not(test), expect(dead_code, reason = "页面在 F-1103 接上"))]
+    pub fn open_host(&self) {
+        self.tell(json!({"command": "openHost"}));
+    }
+
+    /// 去要截图用的录屏权限（系统会弹窗或打开设置）。
+    #[cfg_attr(not(test), expect(dead_code, reason = "页面在 F-1104 接上"))]
+    pub fn allow_recording(&self) {
+        self.tell(json!({"command": "allowRecording"}));
     }
 
     fn tell(&self, command: serde_json::Value) {
@@ -259,6 +397,7 @@ impl Supervisor {
                 Some(Event::Enable(on)) => self.enable(on),
                 Some(Event::Tell(command)) => self.send_command(&command),
                 Some(Event::Line(id, line)) => self.line(id, &line),
+                Some(Event::Peeked(line)) => self.peeked(&line),
                 Some(Event::Closed(id)) => self.closed(id),
                 // 丢下 running 就关了它的标准输入，它自己收尾，这里不等
                 Some(Event::Shutdown) | None => return,
@@ -386,6 +525,21 @@ impl Supervisor {
         }
     }
 
+    fn peeked(&self, line: &str) {
+        match serde_json::from_str::<SettingsLine>(line) {
+            // 这期间打开了开关，组件自己报过，以它说的为准
+            Ok(peeked) => self.store(|s| {
+                if s.settings.is_none() {
+                    s.settings = Some(peeked.settings);
+                    s.last_connected = peeked.last_connected;
+                }
+            }),
+            Err(error) => {
+                tracing::warn!(target: "mouseshare::phone", %error, "手机屏现在的设置读不懂");
+            }
+        }
+    }
+
     fn closed(&mut self, id: u64) {
         let Some(mut running) = self.running.take_if(|r| r.id == id) else {
             return;
@@ -434,7 +588,7 @@ impl Supervisor {
         self.publish(Phase::Failed(reason.to_owned()));
     }
 
-    /// 只换阶段：型号留着，手机的情况清掉。手机占没占着不动：关了开关，屏也要等它收完尾才撤。
+    /// 只换阶段：设置留着，手机的情况清掉。手机占没占着不动：关了开关，屏也要等它收完尾才撤。
     fn publish(&self, phase: Phase) {
         self.store(|s| {
             s.phase = phase;
@@ -460,8 +614,9 @@ impl Supervisor {
         self.store(|s| {
             *s = Snapshot {
                 phase,
-                device: (!state.device.is_empty()).then_some(state.device),
-                zoom: state.zoom,
+                settings: Some(state.settings),
+                host: state.host,
+                last_connected: state.last_connected,
                 remote: state.remote,
                 entering: state.entering || state.screen == "preparing",
                 watching: state.watching,
@@ -484,27 +639,29 @@ impl Supervisor {
 }
 
 /// 组件写来的一行状态。多出来的字段忽略，少了的按默认：两边版本差一点也能用。
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 struct StateLine {
     kind: String,
-    #[serde(default)]
     trusted: bool,
-    #[serde(default)]
     phase: String,
-    #[serde(default)]
-    device: String,
-    #[serde(default)]
-    zoom: Option<u8>,
-    #[serde(default)]
+    settings: Settings,
+    host: Host,
+    last_connected: Option<u64>,
     remote: Option<String>,
-    #[serde(default)]
     screen: String,
-    #[serde(default)]
     entering: bool,
-    #[serde(default)]
     watching: bool,
-    #[serde(default)]
     conflict: Option<String>,
+}
+
+/// `--settings` 印的一行。
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SettingsLine {
+    settings: Settings,
+    #[serde(default)]
+    last_connected: Option<u64>,
 }
 
 /// 意外退出后隔多久重启；近两分钟内退出了四次就返回 `None`，不再试。
@@ -587,7 +744,7 @@ pub fn run_preview(spec: &Spec, hold: Duration) -> bool {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
 
     static NEXT: AtomicUsize = AtomicUsize::new(0);
 
@@ -680,14 +837,18 @@ mod tests {
         }
     }
 
-    const WAITING: &str = r#"echo '{"kind":"state","trusted":true,"phase":"waiting","device":"iPhone 17 Pro Max","zoom":4,"controllers":[],"screen":"off","watching":false}'"#;
+    const WAITING: &str = r#"echo '{"kind":"state","trusted":true,"phase":"waiting","settings":{"device":"iPhone 17 Pro Max","zoom":4},"controllers":[],"screen":"off","watching":false}'"#;
+
+    fn device(phone: &PhoneScreen) -> Option<String> {
+        phone.snapshot().settings.map(|s| s.device)
+    }
 
     #[test]
     fn 状态行更新快照并通知界面() {
         let fake = Fake::new(&format!(
             r#"{WAITING}
 while [ ! -e next ]; do sleep 0.02; done
-echo '{{"kind":"state","trusted":true,"phase":"connected","device":"iPhone 17 Pro Max","remote":"UU远程","screen":"ready","watching":true}}'
+echo '{{"kind":"state","trusted":true,"phase":"connected","settings":{{"device":"iPhone 17 Pro Max"}},"remote":"UU远程","screen":"ready","watching":true}}'
 cat > /dev/null"#
         ));
         assert_eq!(fake.phone.snapshot().phase, Phase::Off, "没打开就不启动");
@@ -696,10 +857,7 @@ cat > /dev/null"#
         fake.wait("等手机连入", |f| {
             f.phone.snapshot().phase == Phase::Waiting
         });
-        assert_eq!(
-            fake.phone.snapshot().device.as_deref(),
-            Some("iPhone 17 Pro Max")
-        );
+        assert_eq!(device(&fake.phone).as_deref(), Some("iPhone 17 Pro Max"));
         let before = fake.notified.load(Ordering::Relaxed);
         std::fs::write(fake.dir.join("next"), "").unwrap();
         fake.wait("手机连入", |f| {
@@ -741,21 +899,108 @@ cat > /dev/null"#
         assert_eq!(seen, [false, true, true, false, false]);
     }
 
+    /// 组件真的会写的一整份（由 `--settings` 打印出来的删短而成）
+    const SETTINGS: &str = r#"{"device":"iPhone 17 Pro Max","dockOff":true,"gestures":true,"recordingAllowed":false,"resolution":{"sharpest":660,"stops":[[540,950],[660,1161],[1080,1900]],"width":660},"screenshot":true,"toolbarRoom":false,"zoom":2}"#;
+
     #[test]
-    fn 状态里带字号_旧组件没报就当不知道() {
+    fn 设置远控和上次连接都读得出来() {
         let fake = Fake::new(&format!(
-            r#"{WAITING}
-while [ ! -e next ]; do sleep 0.02; done
-echo '{{"kind":"state","trusted":true,"phase":"waiting","device":"iPhone Air"}}'
+            r#"echo '{{"kind":"state","trusted":true,"phase":"waiting","settings":{SETTINGS},"host":{{"name":"UU远程","state":"closed"}},"lastConnected":1798200389}}'
 cat > /dev/null"#
         ));
         fake.phone.set_enabled(true);
-        fake.wait("带字号的状态", |f| f.phone.snapshot().zoom == Some(4));
-        std::fs::write(fake.dir.join("next"), "").unwrap();
-        fake.wait("没带字号的状态", |f| {
-            f.phone.snapshot().device.as_deref() == Some("iPhone Air")
+        fake.wait("等手机连入", |f| {
+            f.phone.snapshot().phase == Phase::Waiting
         });
-        assert_eq!(fake.phone.snapshot().zoom, None);
+        let snapshot = fake.phone.snapshot();
+        assert_eq!(
+            snapshot.settings,
+            Some(Settings {
+                device: "iPhone 17 Pro Max".into(),
+                zoom: 2,
+                resolution: Some(Resolution {
+                    width: 660,
+                    stops: vec![(540, 950), (660, 1161), (1080, 1900)],
+                    sharpest: Some(660),
+                }),
+                gestures: true,
+                screenshot: true,
+                recording_allowed: false,
+                toolbar_room: Some(false),
+                dock_off: true,
+            })
+        );
+        assert_eq!(
+            snapshot.host,
+            Host {
+                name: "UU远程".into(),
+                state: HostState::Closed
+            }
+        );
+        assert_eq!(snapshot.last_connected, Some(1_798_200_389));
+        fake.phone.set_enabled(false);
+        fake.wait("开关关上", |f| f.phone.snapshot().phase == Phase::Off);
+        assert_eq!(
+            fake.phone.snapshot().settings,
+            snapshot.settings,
+            "关掉以后页面上还要看得到设置"
+        );
+    }
+
+    /// 冒充 `--settings`：印一行就退出，并记下被问过几次
+    fn answering(settings: &str) -> String {
+        format!(
+            r#"if [ "$1" = --settings ]; then echo x >> asked; echo '{{"kind":"settings","settings":{settings},"lastConnected":7}}'; exit; fi"#
+        )
+    }
+
+    #[test]
+    fn 开关关着也读得到设置_只问一次() {
+        let fake = Fake::new(&format!(
+            "{}\n{WAITING}\ncat > /dev/null",
+            answering(SETTINGS)
+        ));
+        assert_eq!(fake.phone.snapshot().settings, None);
+        fake.phone.peek();
+        fake.phone.peek();
+        fake.wait("设置", |f| f.phone.snapshot().settings.is_some());
+        let snapshot = fake.phone.snapshot();
+        assert_eq!(snapshot.settings.unwrap().zoom, 2);
+        assert_eq!(snapshot.last_connected, Some(7));
+        assert_eq!(snapshot.phase, Phase::Off, "看一眼不等于打开");
+        fake.phone.peek();
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(fake.lines("asked"), 1, "页面每画一帧都会问");
+        fake.phone.set_enabled(true);
+        fake.wait("打开后以组件说的为准", |f| {
+            f.phone
+                .snapshot()
+                .settings
+                .is_some_and(|s| s.zoom == 4 && f.phone.snapshot().phase == Phase::Waiting)
+        });
+    }
+
+    #[test]
+    fn 问得慢了不盖掉组件说的() {
+        let fake = Fake::new(&format!(
+            "[ \"$1\" = --settings ] && while [ ! -e answer ]; do sleep 0.02; done\n{}\n{WAITING}\ncat > /dev/null",
+            answering(SETTINGS)
+        ));
+        fake.phone.peek();
+        fake.phone.set_enabled(true);
+        fake.wait("打开", |f| f.phone.snapshot().phase == Phase::Waiting);
+        std::fs::write(fake.dir.join("answer"), "").unwrap();
+        fake.wait("问到了", |f| f.lines("asked") == 1);
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(fake.phone.snapshot().settings.unwrap().zoom, 4);
+    }
+
+    #[test]
+    fn 旧系统上不去问() {
+        let fake = Fake::with(&answering(SETTINGS), 13, NEVER);
+        fake.phone.peek();
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(fake.lines("asked"), 0);
     }
 
     #[test]
@@ -775,7 +1020,7 @@ cat > /dev/null"#
             .enumerate()
             .map(|(i, (phase, screen, _))| {
                 format!(
-                    "while [ ! -e {i} ]; do sleep 0.02; done\necho '{{\"kind\":\"state\",\"trusted\":true,\"phase\":\"{phase}\",\"device\":\"第 {i} 条\",\"screen\":\"{screen}\"}}'\n"
+                    "while [ ! -e {i} ]; do sleep 0.02; done\necho '{{\"kind\":\"state\",\"trusted\":true,\"phase\":\"{phase}\",\"settings\":{{\"device\":\"第 {i} 条\"}},\"screen\":\"{screen}\"}}'\n"
                 )
             })
             .collect();
@@ -784,7 +1029,7 @@ cat > /dev/null"#
         for (i, (phase, screen, expected)) in states.iter().enumerate() {
             std::fs::write(fake.dir.join(i.to_string()), "").unwrap();
             fake.wait("下一条状态", |f| {
-                f.phone.snapshot().device == Some(format!("第 {i} 条"))
+                device(&f.phone) == Some(format!("第 {i} 条"))
             });
             assert_eq!(
                 fake.phone.snapshot().occupied,
@@ -825,16 +1070,23 @@ cat > /dev/null"#
     }
 
     #[test]
-    fn 改字号和型号写成命令() {
+    fn 每项设置写成一条命令() {
         let fake = Fake::new(&format!(
-            "{WAITING}\nread -r a; printf '%s\\n' \"$a\" >> got; read -r b; printf '%s\\n' \"$b\" >> got\ncat > /dev/null"
+            "{WAITING}\nwhile read -r line; do printf '%s\\n' \"$line\" >> got; done"
         ));
         fake.phone.set_zoom(1);
         fake.phone.set_enabled(true);
         fake.wait("启动", |f| f.phone.snapshot().phase == Phase::Waiting);
         fake.phone.set_zoom(3);
         fake.phone.set_model("品牌 \"引号\" 型号");
-        fake.wait("两条命令", |f| f.lines("got") == 2);
+        fake.phone.set_resolution(660);
+        fake.phone.set_option(Toggle::Gestures, false);
+        fake.phone.set_option(Toggle::Screenshot, true);
+        fake.phone.set_option(Toggle::ToolbarRoom, true);
+        fake.phone.set_option(Toggle::DockOff, true);
+        fake.phone.open_host();
+        fake.phone.allow_recording();
+        fake.wait("九条命令", |f| f.lines("got") == 9);
         let got: Vec<serde_json::Value> = std::fs::read_to_string(fake.dir.join("got"))
             .unwrap()
             .lines()
@@ -845,6 +1097,13 @@ cat > /dev/null"#
             [
                 serde_json::json!({"command": "setZoom", "value": 3}),
                 serde_json::json!({"command": "setDevice", "model": "品牌 \"引号\" 型号"}),
+                serde_json::json!({"command": "setResolution", "value": 660}),
+                serde_json::json!({"command": "setOption", "option": "gestures", "on": false}),
+                serde_json::json!({"command": "setOption", "option": "screenshot", "on": true}),
+                serde_json::json!({"command": "setOption", "option": "toolbarRoom", "on": true}),
+                serde_json::json!({"command": "setOption", "option": "dockOff", "on": true}),
+                serde_json::json!({"command": "openHost"}),
+                serde_json::json!({"command": "allowRecording"}),
             ],
             "组件还没启动时发的那条没人收，不能攒着"
         );

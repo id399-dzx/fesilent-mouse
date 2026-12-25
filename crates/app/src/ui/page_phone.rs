@@ -71,7 +71,8 @@ fn status_line(snapshot: &Snapshot) -> Option<StatusLine> {
 fn adjustable(snapshot: &Snapshot) -> Option<(&str, u8)> {
     match snapshot.phase {
         Phase::Waiting | Phase::Connected | Phase::Reconnecting => {
-            Some((snapshot.device.as_deref()?, snapshot.zoom?))
+            let settings = snapshot.settings.as_ref()?;
+            Some((&settings.device, settings.zoom))
         }
         _ => None,
     }
@@ -93,7 +94,7 @@ pub(in crate::ui) fn capsule_line(snapshot: &Snapshot) -> Option<String> {
         let entering = snapshot.entering.then_some(ENTERING);
         return Some(entering.unwrap_or("手机已连入，还没选「手机屏」").into());
     }
-    let device = snapshot.device.as_deref().unwrap_or("手机");
+    let device = snapshot.settings.as_ref().map_or("手机", |s| &s.device);
     Some(format!("手机屏：{device} 正在使用"))
 }
 
@@ -143,8 +144,11 @@ fn preview_snapshot() -> Option<Snapshot> {
     };
     Some(Snapshot {
         phase,
-        device: Some("iPhone 17 Pro Max".into()),
-        zoom: Some(4),
+        settings: Some(phone_screen::Settings {
+            device: "iPhone 17 Pro Max".into(),
+            zoom: 4,
+            ..Default::default()
+        }),
         remote: Some("UU远程".into()),
         entering: state == "entering",
         watching: state == "connected",
@@ -515,11 +519,18 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
 
+    fn settings(zoom: u8) -> Option<phone_screen::Settings> {
+        Some(phone_screen::Settings {
+            device: "iPhone 17 Pro Max".into(),
+            zoom,
+            ..Default::default()
+        })
+    }
+
     fn snapshot(phase: Phase, watching: bool) -> Snapshot {
         Snapshot {
             phase,
-            device: Some("iPhone 17 Pro Max".into()),
-            zoom: Some(4),
+            settings: settings(4),
             remote: Some("UU远程".into()),
             watching,
             ..Snapshot::default()
@@ -592,11 +603,6 @@ mod tests {
                 "{phase:?} 时只留该做的那一件事"
             );
         }
-        let old = Snapshot {
-            zoom: None,
-            ..snapshot(Phase::Waiting, false)
-        };
-        assert_eq!(adjustable(&old), None, "组件没报字号就没法加减");
     }
 
     /// 不开窗口跑这几行：按画出来的字找到位置点下去，看发出什么命令。
@@ -619,7 +625,7 @@ mod tests {
             let mut screen = Self {
                 ctx,
                 snapshot: Snapshot {
-                    zoom: Some(zoom),
+                    settings: settings(zoom),
                     ..snapshot(Phase::Waiting, false)
                 },
                 picker: None,

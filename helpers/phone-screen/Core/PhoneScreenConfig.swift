@@ -1,5 +1,5 @@
-// 组件自己的设置（config.json，沿用上游的格式）：只有一块触摸屏，这里没有开关的几项都固定。
-// 第一次运行时照搬 Snug 的型号、分辨率、字号和置顶，那边的文件只读不写
+// 组件自己的设置（config.json，沿用上游的格式）：只有一块触摸屏，主程序里没有开关的几项都固定。
+// 第一次运行时照搬 Snug 的型号、分辨率、字号、置顶和几个开关，那边的文件只读不写
 import Foundation
 import SnugCore
 
@@ -30,6 +30,12 @@ public enum PhoneScreenConfig {
         return .imported
     }
 
+    /// 现在的设置；还没有自己的，就是打开以后会照搬的。只看不写，坏文件留给 prepare 处理
+    public static func peek(_ own: URL, importing source: URL) -> AppConfig {
+        if case .loaded(let config) = JSONFile<AppConfig>(url: own).load() { return normalized(config) }
+        return imported(from: try? Data(contentsOf: source))
+    }
+
     /// 别处的设置里能沿用的部分；没有、读不懂时就是默认的手机屏
     public static func imported(from data: Data?) -> AppConfig {
         normalized(decoded(data) ?? AppConfig())
@@ -43,6 +49,9 @@ public enum PhoneScreenConfig {
                                        enabled: true, name: screenName, serials: serials, baseWidth: best?.baseWidth, fitRemote: best?.fitRemote)]
         result.zoomSteps = config.zoomSteps
         result.pinnedApps = config.pinnedApps
+        result.gestures = config.gestures
+        result.screenshot = config.screenshot
+        result.keepDockOff = config.keepDockOff
         return result
     }
 
@@ -76,6 +85,9 @@ public enum PhoneScreenPaths {
         return SnugPaths(dataDirectory: data ?? library.appendingPathComponent("Application Support/FesilentMouse/phone-screen", isDirectory: true),
                          logFile: log ?? library.appendingPathComponent("Logs/FesilentMouse/phone-screen.log"))
     }
+
+    /// 上次手机连进来的时间
+    public static func lastConnection(_ paths: SnugPaths) -> URL { paths.dataDirectory.appendingPathComponent("last-connection.json") }
 
     /// Snug 的设置，只读
     public static var snugConfig: URL { SnugPaths.standard.config }

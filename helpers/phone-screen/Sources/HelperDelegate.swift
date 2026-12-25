@@ -18,6 +18,7 @@ final class HelperDelegate: NSObject, NSApplicationDelegate {
 
     private let controller: AppController
     private let entry: PhoneEntry
+    private let own: HelperState
     private let preview: Bool
     private var rehearsal: Bool
     private let quitFlow: QuitFlow
@@ -27,13 +28,13 @@ final class HelperDelegate: NSObject, NSApplicationDelegate {
     private var panels: ScreenPanels?
     private var conflictWatch: AppWatch?
     private var termSource: (any DispatchSourceSignal)?
-    private var conflict: String?
     private var started = false
     private var yielding = false
 
     init(paths: SnugPaths, preview: Bool) {
         controller = AppController(paths: paths, preview: preview)
         entry = PhoneEntry(controller: controller)
+        own = HelperState(paths: paths)
         self.preview = preview
         rehearsal = preview && ProcessInfo.processInfo.environment[Self.rehearsalKey] == "1"
         quitFlow = QuitFlow(controller: controller)
@@ -78,6 +79,29 @@ final class HelperDelegate: NSObject, NSApplicationDelegate {
                 return
             }
             controller.setScreenDevice(phone.id, DeviceChoice(model))
+        case .setResolution(let width):
+            guard let phone else { return }
+            controller.setScreenResolution(phone.id, PhoneSettings.stored(width: width, phone, remotes: controller.state.fitRemotes))
+        case .setOption(let option, let on):
+            set(option, on)
+        case .openHost:
+            Hosts.open()
+        case .allowRecording:
+            // 第一次要时系统自己弹窗、把本软件列进名单；要过了就不再弹，得把人带到那一页
+            if !CGRequestScreenCaptureAccess(), let page = Self.recordingPage { NSWorkspace.shared.open(page) }
+        }
+    }
+
+    private static let recordingPage = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
+
+    private func set(_ option: Command.Option, _ on: Bool) {
+        switch option {
+        case .gestures: controller.setGestures(on)
+        case .screenshot: controller.setScreenshot(on)
+        case .dockOff: controller.setKeepDockOff(on)
+        case .toolbarRoom:
+            guard let phone else { return }
+            controller.setScreenFitRemote(phone.id, on ? .remote(controller.state.fitRemotes.fallback) : .fullScreen)
         }
     }
 
@@ -89,8 +113,8 @@ final class HelperDelegate: NSObject, NSApplicationDelegate {
     private func startWhenClear() {
         guard !started, !controller.state.quitting else { return }
         // 自测时手机没连着，Snug 这时不建屏也不管手势，不用等它退出
-        conflict = preview ? nil : Conflicts.running
-        if let conflict {
+        own.conflict = preview ? nil : Conflicts.running
+        if let conflict = own.conflict {
             // 它退出时 conflictsChanged 会再来
             Log.warn("\(conflict) 正在运行，等它退出再开始")
             return
@@ -116,13 +140,12 @@ final class HelperDelegate: NSObject, NSApplicationDelegate {
         if started, let name = Conflicts.running {
             // 手机屏已经在管了又打开了它：两边会各建各的屏、把一次滑动翻译成两次。放回窗口退出，新的一份等它退出再开始
             Log.warn("\(name) 开始运行，收尾让位")
-            conflict = name
+            own.conflict = name
             yielding = true
             quitFlow.userQuit()
         } else {
             startWhenClear()
         }
-        publish()
     }
 
     // MARK: 告诉主程序
@@ -139,11 +162,11 @@ final class HelperDelegate: NSObject, NSApplicationDelegate {
             entry.rehearse()
         }
         entry.look()
+        own.note(connected: controller.state.connection != .idle)
     }
 
     private var message: StateMessage {
         let state = controller.state
-        let device = phone?.device
         let screen: StateMessage.Screen = switch state.desks.desks[.phone]?.screen ?? .off {
         case .off: .off
         case .preparing: .preparing
@@ -155,10 +178,10 @@ final class HelperDelegate: NSObject, NSApplicationDelegate {
         case .connected: .connected
         case .reconnecting: .reconnecting
         }
-        return StateMessage(trusted: state.accessibilityTrusted, phase: phase, device: device?.title ?? "",
-                            zoom: state.config.zoomSteps[device?.kind.zoomGroup ?? .phone], controllers: state.controllers,
-                            remote: state.remoteName, screen: screen, entering: entry.moving, watching: state.watchedScreen != nil,
-                            conflict: conflict)
+        return StateMessage(trusted: state.accessibilityTrusted, phase: phase, controllers: state.controllers, remote: state.remoteName,
+                            screen: screen, entering: entry.moving, watching: state.watchedScreen != nil, conflict: own.conflict,
+                            host: own.host, lastConnected: own.lastConnected.map { Int($0.timeIntervalSince1970) },
+                            settings: PhoneSettings(state.config, remotes: state.fitRemotes, recordingAllowed: state.screenRecordingTrusted))
     }
 
     /// kill、活动监视器「退出」发的 SIGTERM：照样先收尾

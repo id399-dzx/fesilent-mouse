@@ -92,21 +92,30 @@ struct PhoneScreenConfigTests {
         #expect(try expectOneTouchScreen(config).device == .standard)
     }
 
-    @Test func 不带主屏常驻截图和程序坞设置且手势总开着() throws {
+    @Test func 不带主屏和常驻() throws {
         let data = try snug {
             $0.screens = [screen("phone", phone)]
             $0.mainScreen = ScreenID("phone")
             $0.keepScreensReady = true
-            $0.keepDockOff = true
-            $0.screenshot = true
-            $0.gestures = false
         }
         let config = PhoneScreenConfig.imported(from: data)
         #expect(config.mainScreen == nil)
         #expect(!config.keepScreensReady)
-        #expect(!config.keepDockOff)
-        #expect(!config.screenshot)
-        #expect(config.gestures)
+    }
+
+    /// 「手机屏」页里有这几个开关：照搬过来，之后每次启动整理设置时也不能丢
+    @Test(arguments: [true, false]) func 手势截图和程序坞的开关留得住(on: Bool) throws {
+        let data = try snug {
+            $0.screens = [screen("phone", phone)]
+            $0.gestures = on
+            $0.screenshot = on
+            $0.keepDockOff = on
+        }
+        let config = PhoneScreenConfig.imported(from: data)
+        #expect(config.gestures == on)
+        #expect(config.screenshot == on)
+        #expect(config.keepDockOff == on)
+        #expect(PhoneScreenConfig.normalized(config) == config)
     }
 
     @Test func 自己的设置再整理一遍不变() throws {
@@ -146,6 +155,24 @@ struct PrepareTests {
         try JSONEncoder().encode(ours).write(to: own)
         #expect(try PhoneScreenConfig.prepare(own, importing: source) == .kept)
         #expect(try load(own).zoomSteps[.phone] == 2)
+    }
+
+    /// 开关关着时主程序也要显示设置：只看，不写
+    @Test func 只看不写() throws {
+        let root = try folder(); defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("snug.json"), own = root.appendingPathComponent("own/config.json")
+        var theirs = AppConfig(), ours = PhoneScreenConfig.imported(from: nil)
+        theirs.zoomSteps[.phone] = 3
+        ours.zoomSteps[.phone] = 1
+        try JSONEncoder().encode(theirs).write(to: source)
+        #expect(PhoneScreenConfig.peek(own, importing: source).zoomSteps[.phone] == 3, "还没有自己的，说的是打开以后会照搬的")
+        #expect(!FileManager.default.fileExists(atPath: own.path))
+        try FileManager.default.createDirectory(at: own.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try JSONEncoder().encode(ours).write(to: own)
+        #expect(PhoneScreenConfig.peek(own, importing: source).zoomSteps[.phone] == 1)
+        try Data("{坏".utf8).write(to: own)
+        #expect(PhoneScreenConfig.peek(own, importing: source).zoomSteps[.phone] == 3)
+        #expect(try Data(contentsOf: own) == Data("{坏".utf8), "坏文件留给真正启动时处理")
     }
 
     @Test func 没有原来的设置时用默认() throws {

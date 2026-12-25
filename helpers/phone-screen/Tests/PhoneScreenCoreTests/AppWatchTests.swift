@@ -9,17 +9,23 @@ struct AppWatchTests {
         let stub = try MenuBarStub()
         defer { stub.delete() }
         let calls = Counter()
+        let named = Counter()
         let others = Counter()
         let watch = AppWatch([MenuBarStub.id]) { calls.count += 1 }
+        // UU远程 的后台进程没有 bundle ID，只能按可执行文件名认
+        let byName = AppWatch([], executables: ["MenuBarStub"]) { named.count += 1 }
         let unrelated = AppWatch(["com.fesilent.mouse.test.none"]) { others.count += 1 }
 
         let app = try await stub.launch()
         await expect(calls, 1, "启动")
+        await expect(named, 1, "启动（按文件名）")
+        #expect(AppWatch.running([], executables: ["MenuBarStub"]).map(\.processIdentifier) == [app.processIdentifier])
         #expect(app.terminate())
         await expect(calls, 2, "退出")
+        await expect(named, 2, "退出（按文件名）")
 
         #expect(others.count == 0, "不相干的应用不该打扰")
-        withExtendedLifetime((watch, unrelated)) {}
+        withExtendedLifetime((watch, byName, unrelated)) {}
     }
 
     /// 最多等 10 秒
