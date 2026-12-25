@@ -29,6 +29,8 @@ mod capsule_widgets;
 use capsule_deck::*;
 use capsule_display::*;
 use capsule_screen::*;
+#[cfg(target_os = "macos")]
+pub(super) use capsule_widgets::draw_search_icon;
 pub(super) use capsule_widgets::truncate_chars;
 use capsule_widgets::*;
 
@@ -56,7 +58,7 @@ use super::crossing_overlay::{
 };
 #[cfg(target_os = "macos")]
 use super::phone_ui::{self, ModelPicker, PhoneAction};
-use super::{blocked_crossing_notice, install_cjk_font};
+use super::{blocked_crossing_notice, capturing, install_cjk_font, quiet_corner};
 
 /// Windows 上 `set_outer_position` / `request_inner_size` 使用物理像素；macOS 使用逻辑点。
 const PHYSICAL_COORDS: bool = cfg!(target_os = "windows");
@@ -568,6 +570,9 @@ impl StatusCapsule {
             gl,
         } = unsafe { create_capsule_gl_window(event_loop, "Fesilent Capsule", COMPACT_WIN)? };
         log_gl_renderer(&gl, "状态胶囊");
+        if capturing() {
+            let _ = window.set_cursor_hittest(false);
+        }
         let gl = Arc::new(gl);
         let egui_glow = egui_glow::EguiGlow::new(event_loop, Arc::clone(&gl), None, None, true);
         install_cjk_font(&egui_glow.egui_ctx);
@@ -993,6 +998,17 @@ impl StatusCapsule {
             BOTTOM_MARGIN,
             PHYSICAL_COORDS,
         );
+        if capturing() {
+            let unit = if PHYSICAL_COORDS { 1.0 } else { scale };
+            let (x, y) = quiet_corner(
+                (f64::from(mpos.x) / unit, f64::from(mpos.y) / unit),
+                (
+                    f64::from(msize.width) / unit,
+                    f64::from(msize.height) / unit,
+                ),
+            );
+            return Some(((x, y, frame.2, frame.3), scale));
+        }
         Some((frame, scale))
     }
 
@@ -2209,6 +2225,7 @@ fn draw_compact_pill_vertical(
             pct,
             charging,
             c_secondary(),
+            c_dark(),
             alpha,
         );
         painter.text(

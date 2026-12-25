@@ -46,9 +46,10 @@ impl Headless {
             .shapes
             .iter()
             .filter_map(|clipped| match &clipped.shape {
+                // 居中的字从中线往两边排，位置要按排好的样子算
                 egui::Shape::Text(text) => Some((
                     text.galley.job.text.clone(),
-                    Rect::from_min_size(text.pos, text.galley.size()),
+                    text.galley.rect.translate(text.pos.to_vec2()),
                 )),
                 _ => None,
             })
@@ -64,6 +65,17 @@ impl Headless {
 
     pub(super) fn shows(&self, text: &str) -> bool {
         !self.all(text).is_empty()
+    }
+
+    /// 上一帧画出来的所有字。
+    pub(super) fn texts(&self) -> &[(String, Rect)] {
+        &self.texts
+    }
+
+    /// 上一帧里这个控件能点的地方。
+    pub(super) fn widget(&self, id: egui::Id) -> Rect {
+        let response = self.ctx.read_response(id);
+        response.unwrap_or_else(|| panic!("没有 {id:?}")).rect
     }
 
     pub(super) fn find(&self, text: &str) -> Rect {
@@ -87,6 +99,13 @@ pub(super) fn click(pos: Pos2) -> [Vec<Event>; 3] {
         vec![button(true)],
         vec![button(false)],
     ]
+}
+
+/// 按住从一处拖到另一处要的四帧，最后一帧才松手。
+pub(super) fn drag(from: Pos2, to: Pos2) -> [Vec<Event>; 4] {
+    let [hover, press, _] = click(from);
+    let [slide, _, release] = click(to);
+    [hover, press, slide, release]
 }
 
 pub(super) fn key(key: egui::Key) -> Vec<Event> {

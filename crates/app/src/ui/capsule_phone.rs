@@ -1,10 +1,10 @@
 //! 胶囊「手机屏」页（F-1103，仅 macOS）：一个大开关、文字大小、手机型号，上面一行说此刻怎样、下一步做什么。
 //! 尺寸都照设计稿，从面板左上角算起。
 
-use super::super::lamp_paint::{along, gradient_rect, halo, power_icon, ramp};
+use super::super::lamp_paint::{along, gradient_rect, halo, power_icon, ramp, rgb};
 use super::super::phone_ui::{
-    MAX_ZOOM, ModelPicker, Mood, PhoneAction, Status, adjustable, label_font, semibold_font,
-    status, zoom_text,
+    FieldColors, Glow, MAX_ZOOM, ModelPicker, Mood, PhoneAction, Picked, Status, adjustable, glow,
+    interact, label_font, search_field, semibold_font, status, zoom_text,
 };
 use super::*;
 use crate::phone_models::Model;
@@ -203,10 +203,6 @@ impl Touch {
     }
 }
 
-const fn rgb(hex: u32) -> Color32 {
-    Color32::from_rgb((hex >> 16) as u8, (hex >> 8) as u8, hex as u8)
-}
-
 /// 浅色界面上的字，也是深色界面上按钮里的字。
 const NIGHT: Color32 = rgb(0x12151F);
 
@@ -260,27 +256,6 @@ const WARM: Light = Light {
     hint: rgb(0x4A2D0C),
 };
 
-/// 灯此刻有多亮、有多暖（都是 0 到 1）。没走完时让 `out` 接着画。
-fn lamp_level(ctx: &egui::Context, id: egui::Id, mood: Mood, out: &mut ExpandedOut) -> (f32, f32) {
-    let on = mood != Mood::Off;
-    let lit = ctx.animate_bool_with_time(id, on, LAMP_TIME);
-    // 关灯时照关之前的颜色暗下去，不在半路变色；开灯时颜色一步到位
-    let warm_id = id.with("warm");
-    let before = ctx.data(|data| data.get_temp::<bool>(warm_id));
-    let warm = if on {
-        mood == Mood::Todo
-    } else {
-        before.unwrap_or(false)
-    };
-    ctx.data_mut(|data| data.insert_temp(warm_id, warm));
-    let time = if lit < 0.25 { 0.0 } else { LAMP_TIME };
-    let warmth = ctx.animate_bool_with_time(warm_id, warm, time);
-    let moving = |level: f32, goal: bool| level != f32::from(u8::from(goal));
-    out.animating |= moving(lit, on) || moving(warmth, warm);
-    let ease = |t: f32| t * t * (3.0 - 2.0 * t);
-    (ease(lit), ease(warmth))
-}
-
 /// 大开关：一盏手机形状的灯，开着时把整块照亮。
 fn draw_key(
     ui: &mut egui::Ui,
@@ -291,7 +266,8 @@ fn draw_key(
 ) -> bool {
     let id = ui.id().with("phone_key");
     let resp = interact(ui, rect, id, can_switch);
-    let (lit, warm) = lamp_level(ui.ctx(), id, status.mood, out);
+    let Glow { lit, warm, moving } = glow(ui.ctx(), id, status.mood, LAMP_TIME);
+    out.animating |= moving;
     let painter = ui.painter();
     let mix = |pick: fn(&Light) -> Color32| pick(&COOL).lerp_to_gamma(pick(&WARM), warm);
     let lamp = Rect::from_center_size(
@@ -356,15 +332,6 @@ fn draw_key(
         painter.text(center(169.0), Align2::CENTER_CENTER, hint, font, ink);
     }
     resp.clicked()
-}
-
-fn interact(ui: &egui::Ui, rect: Rect, id: egui::Id, active: bool) -> egui::Response {
-    if active {
-        ui.interact(rect, id, Sense::click())
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
-    } else {
-        ui.interact(rect, id, Sense::hover())
-    }
 }
 
 fn tile_fill(hovered: bool) -> Color32 {
@@ -500,13 +467,6 @@ fn draw_model(ui: &egui::Ui, rect: Rect, device: Option<&str>, touch: Touch) -> 
     resp.clicked()
 }
 
-/// 名单上做完了什么。
-enum Picked {
-    Model(String),
-    /// 不选了，收起
-    Nothing,
-}
-
 /// 型号名单：盖住三块方片，上面搜索，下面三个一排。
 fn draw_picker(
     ui: &mut egui::Ui,
@@ -543,29 +503,13 @@ fn draw_picker(
 
     let inner = card.shrink(12.0);
     let field = Rect::from_min_size(inner.min, Vec2::new(inner.width(), 42.0));
-    painter.rect(
-        field,
-        14.0,
-        Color32::TRANSPARENT,
-        Stroke::new(1.0_f32, field_line),
-        inside,
-    );
-    let icon = field.left_center() + Vec2::new(23.0, 0.0);
-    draw_search_icon(&painter, icon, c_secondary());
-    let hint = RichText::new("搜索型号").color(c_muted());
-    let edit = egui::TextEdit::singleline(&mut picker.query)
-        .id(ui.id().with("phone_search"))
-        .frame(false)
-        .margin(egui::Margin::ZERO)
-        .vertical_align(Align::Center)
-        .font(FontId::proportional(15.0))
-        .text_color(c_primary())
-        .hint_text(hint);
-    let room = Rect::from_min_max(
-        field.min + Vec2::new(41.0, 4.0),
-        field.max - Vec2::new(44.0, 4.0),
-    );
-    let edited = ui.put(room, edit);
+    let colors = FieldColors {
+        ink: c_primary(),
+        icon: c_secondary(),
+        hint: c_muted(),
+        line: field_line,
+    };
+    let (edited, done) = search_field(ui, field, 44.0, picker, &colors);
     let close = Rect::from_center_size(
         field.right_center() - Vec2::new(23.0, 0.0),
         Vec2::splat(28.0),
@@ -575,26 +519,9 @@ fn draw_picker(
         painter.circle_filled(close.center(), 14.0, chip_fill(true));
     }
     draw_close_icon(&painter, close.center(), c_secondary());
-    if resp.clicked() {
-        return Some(Picked::Nothing);
-    }
-
-    let (enter, escape) = ui.input(|input| {
-        let pressed = |key| input.key_pressed(key);
-        (pressed(egui::Key::Enter), pressed(egui::Key::Escape))
-    });
-    if enter && let Some(model) = picker.first() {
-        return Some(Picked::Model(model.full.clone()));
-    }
-    if escape {
-        if picker.query.is_empty() {
-            return Some(Picked::Nothing);
-        }
-        picker.query.clear();
-    }
-    // 这两个键会让搜索框丢掉光标，还没选完就放回去
-    if std::mem::take(&mut picker.focus) || enter || escape {
-        edited.request_focus();
+    let done = done.or(resp.clicked().then_some(Picked::Nothing));
+    if done.is_some() {
+        return done;
     }
     out.focus_input |= edited.clicked();
 

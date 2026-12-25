@@ -15,8 +15,6 @@ pub const UNREADABLE: &str = "型号名单读不出来，请重新安装本软�
 pub struct Model {
     /// 「品牌 型号」，让组件换型号时用它
     pub full: String,
-    /// 型号名，如「iPhone 17 Pro Max」
-    pub name: String,
     /// 品牌的每个叫法各接上型号名，去掉空格、转成小写，搜索时比对
     haystack: String,
 }
@@ -28,17 +26,8 @@ impl Model {
     }
 }
 
-/// 名单里的一行。
-#[derive(Debug, PartialEq, Eq)]
-pub enum Row<'a> {
-    Brand(&'a str),
-    Model(&'a Model),
-}
-
-pub struct Models {
-    /// 按文件里的顺序：品牌名和它的型号，新的在前
-    brands: Vec<(String, Vec<Model>)>,
-}
+/// 按文件里的顺序：一个品牌接一个品牌，新的在前。
+pub struct Models(Vec<Model>);
 
 impl Models {
     /// 出错时返回给人看的原因。
@@ -53,40 +42,23 @@ impl Models {
         if file.phone.is_empty() {
             return Err(UNREADABLE);
         }
-        let brands = file.phone.into_iter().map(|brand| {
-            let models = brand.models.into_iter().map(|model| Model {
+        let models = file.phone.iter().flat_map(|brand| {
+            brand.models.iter().map(|model| Model {
                 full: format!("{} {}", brand.name, model.name),
                 haystack: std::iter::once(&brand.name)
                     .chain(&brand.aliases)
                     .map(|alias| normalized(alias) + &normalized(&model.name) + "\n")
                     .collect(),
-                name: model.name,
-            });
-            (brand.name.clone(), models.collect())
+            })
         });
-        Ok(Self {
-            brands: brands.collect(),
-        })
+        Ok(Self(models.collect()))
     }
 
     /// 按品牌、别名和型号找，不分大小写、不看空格；每个词都要对得上。空着就列出全部。
-    pub fn search(&self, query: &str) -> Vec<Row<'_>> {
+    pub fn search(&self, query: &str) -> Vec<&Model> {
         let words: Vec<String> = query.split_whitespace().map(normalized).collect();
-        let mut rows = Vec::new();
-        for (brand, models) in &self.brands {
-            let title = rows.len();
-            rows.push(Row::Brand(brand));
-            rows.extend(
-                models
-                    .iter()
-                    .filter(|model| words.iter().all(|word| model.haystack.contains(word)))
-                    .map(Row::Model),
-            );
-            if rows.len() == title + 1 {
-                rows.pop();
-            }
-        }
-        rows
+        let hit = |model: &&Model| words.iter().all(|word| model.haystack.contains(word));
+        self.0.iter().filter(hit).collect()
     }
 }
 
@@ -129,14 +101,8 @@ mod tests {
     }
 
     fn found(models: &Models, query: &str) -> Vec<String> {
-        models
-            .search(query)
-            .into_iter()
-            .filter_map(|row| match row {
-                Row::Model(model) => Some(model.full.clone()),
-                Row::Brand(_) => None,
-            })
-            .collect()
+        let hits = models.search(query).into_iter();
+        hits.map(|model| model.full.clone()).collect()
     }
 
     fn write(name: &str, text: &str) -> PathBuf {
@@ -181,7 +147,7 @@ mod tests {
     }
 
     #[test]
-    fn 每个品牌一行标题_后面是它的型号() {
+    fn 照文件里的先后列_品牌命中就列出它的全部() {
         let path = write(
             "small.json",
             r#"{"phone":[
@@ -190,24 +156,10 @@ mod tests {
               "tablet":[{"name":"甲","models":[{"name":"平板","screen":[1,2]}]}]}"#,
         );
         let models = Models::load(&path).unwrap();
-        let rows = |query: &str| -> Vec<String> {
-            models
-                .search(query)
-                .iter()
-                .map(|row| match row {
-                    Row::Brand(name) => format!("[{name}]"),
-                    Row::Model(model) => model.name.clone(),
-                })
-                .collect()
-        };
-        assert_eq!(rows(""), ["[甲]", "一号", "二号", "[乙]", "一号"]);
-        assert_eq!(
-            rows("jia"),
-            ["[甲]", "一号", "二号"],
-            "品牌命中就列出它的全部"
-        );
-        assert_eq!(rows("二"), ["[甲]", "二号"], "没有命中的品牌不留空标题");
-        assert_eq!(rows("甲乙"), [""; 0]);
+        assert_eq!(found(&models, ""), ["甲 一号", "甲 二号", "乙 一号"]);
+        assert_eq!(found(&models, "jia"), ["甲 一号", "甲 二号"]);
+        assert_eq!(found(&models, "二"), ["甲 二号"]);
+        assert_eq!(found(&models, "甲乙"), [""; 0]);
         let _ = std::fs::remove_file(path);
     }
 
@@ -219,14 +171,8 @@ mod tests {
                          {"name":"华为","models":[{"name":"Mate 70","screen":[1,2]}]}]}"#,
         );
         let models = Models::load(&path).unwrap();
-        let titles: Vec<_> = models
-            .search("")
-            .iter()
-            .filter_map(|row| match row {
-                Row::Model(model) => Some(model.title().to_owned()),
-                Row::Brand(_) => None,
-            })
-            .collect();
+        let all = models.search("");
+        let titles: Vec<_> = all.iter().map(|model| model.title()).collect();
         assert_eq!(titles, ["iPhone 17", "华为 Mate 70"]);
         let _ = std::fs::remove_file(path);
     }

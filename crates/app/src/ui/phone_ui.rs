@@ -2,10 +2,12 @@
 //! 画在哪里由各处自己定，胶囊里的是 `capsule_phone`。
 
 use super::*;
-use crate::phone_models::{Model, Models, Row, UNREADABLE};
+use crate::phone_models::{Model, Models, UNREADABLE};
 use crate::phone_screen::{
-    self, Host, HostState, Phase as PhonePhase, PhoneScreen, Settings, Spec,
+    self, Host, HostState, Phase as PhonePhase, PhoneScreen, Settings, Spec, Toggle,
 };
+use egui::{Color32, Rect, Sense, Vec2};
+use status_capsule::draw_search_icon;
 
 /// 文字最多放大几级，和组件一致（上游 `ZoomSteps.range`）。
 pub(super) const MAX_ZOOM: u8 = 4;
@@ -21,8 +23,13 @@ pub(super) enum PhoneAction {
     SetZoom(u8),
     /// 换型号，「品牌 型号」
     SetModel(String),
+    /// 分辨率换成这么宽的那一档，见 `Resolution::stops`
+    SetResolution(u32),
+    SetOption(Toggle, bool),
     QuitConflict,
     GrantPermission,
+    /// 去给截图要的录屏权限
+    AllowRecording,
     OpenHost,
 }
 
@@ -159,6 +166,16 @@ pub(super) fn semibold_font(size: f32) -> egui::FontId {
     egui::FontId::new(size, egui::FontFamily::Name("semibold".into()))
 }
 
+/// 一块能点的地方；`active` 为假时只看得见。
+pub(super) fn interact(ui: &egui::Ui, rect: Rect, id: egui::Id, active: bool) -> egui::Response {
+    if active {
+        ui.interact(rect, id, Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        ui.interact(rect, id, Sense::hover())
+    }
+}
+
 /// 展开着的型号名单。
 pub(super) struct ModelPicker {
     pub models: Result<Models, &'static str>,
@@ -183,14 +200,8 @@ impl ModelPicker {
 
     /// 搜到的型号，按名单的先后，没搜就是全部；名单读不出来时是原因。
     pub fn found(&self) -> Result<Vec<&Model>, &'static str> {
-        let rows = self.models.as_ref().map_err(|reason| *reason)?;
-        let rows = rows.search(&self.query).into_iter();
-        Ok(rows
-            .filter_map(|row| match row {
-                Row::Model(model) => Some(model),
-                Row::Brand(_) => None,
-            })
-            .collect())
+        let models = self.models.as_ref().map_err(|reason| *reason)?;
+        Ok(models.search(&self.query))
     }
 
     /// 搜了东西的话，排第一的那台。
@@ -205,6 +216,104 @@ impl ModelPicker {
     pub fn not_found(&self) -> String {
         let query = self.query.trim();
         format!("名单里没有「{query}」，可以先选一台屏幕比例接近的。")
+    }
+}
+
+/// 名单上做完了什么。
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Picked {
+    /// 换成这台，「品牌 型号」
+    Model(String),
+    /// 不选了，收起
+    Nothing,
+}
+
+/// 搜索框的几个颜色：打的字、图标、没打字时的提示、边框。
+pub(super) struct FieldColors {
+    pub ink: Color32,
+    pub icon: Color32,
+    pub hint: Color32,
+    pub line: Color32,
+}
+
+/// 名单上面的搜索框，`tail` 是右边让出多宽。回车选第一个；退出键先清掉搜的字，没字了就收起。
+pub(super) fn search_field(
+    ui: &mut egui::Ui,
+    field: Rect,
+    tail: f32,
+    picker: &mut ModelPicker,
+    colors: &FieldColors,
+) -> (egui::Response, Option<Picked>) {
+    let line = egui::Stroke::new(1.0_f32, colors.line);
+    ui.painter()
+        .rect_stroke(field, 14.0, line, egui::StrokeKind::Inside);
+    let icon = field.left_center() + Vec2::new(23.0, 0.0);
+    draw_search_icon(ui.painter(), icon, colors.icon);
+    let edit = egui::TextEdit::singleline(&mut picker.query)
+        .id(ui.id().with("phone_search"))
+        .frame(false)
+        .margin(egui::Margin::ZERO)
+        .vertical_align(egui::Align::Center)
+        .font(egui::FontId::proportional(15.0))
+        .text_color(colors.ink)
+        .hint_text(egui::RichText::new("搜索型号").color(colors.hint));
+    let room = Rect::from_min_max(
+        field.min + Vec2::new(41.0, 4.0),
+        field.max - Vec2::new(tail, 4.0),
+    );
+    let edited = ui.put(room, edit);
+    let (enter, escape) = ui.input(|input| {
+        let pressed = |key| input.key_pressed(key);
+        (pressed(egui::Key::Enter), pressed(egui::Key::Escape))
+    });
+    if enter && let Some(model) = picker.first() {
+        return (edited, Some(Picked::Model(model.full.clone())));
+    }
+    if escape {
+        if picker.query.is_empty() {
+            return (edited, Some(Picked::Nothing));
+        }
+        picker.query.clear();
+    }
+    // 这两个键会让搜索框丢掉光标，还没选完就放回去
+    if std::mem::take(&mut picker.focus) || enter || escape {
+        edited.request_focus();
+    }
+    (edited, None)
+}
+
+/// 灯此刻的样子。
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(super) struct Glow {
+    /// 有多亮（0 到 1）
+    pub lit: f32,
+    /// 有多暖（0 到 1），有事要用户做时是暖的
+    pub warm: f32,
+    /// 还在变
+    pub moving: bool,
+}
+
+/// 开灯、关灯、换色都用 `time` 秒。
+pub(super) fn glow(ctx: &egui::Context, id: egui::Id, mood: Mood, time: f32) -> Glow {
+    let on = mood != Mood::Off;
+    let lit = ctx.animate_bool_with_time(id, on, time);
+    // 关灯时照关之前的颜色暗下去，不在半路变色；开灯时颜色一步到位
+    let warm_id = id.with("warm");
+    let before = ctx.data(|data| data.get_temp::<bool>(warm_id));
+    let warm = if on {
+        mood == Mood::Todo
+    } else {
+        before.unwrap_or(false)
+    };
+    ctx.data_mut(|data| data.insert_temp(warm_id, warm));
+    let time = if lit < 0.25 { 0.0 } else { time };
+    let warmth = ctx.animate_bool_with_time(warm_id, warm, time);
+    let moving = |level: f32, goal: bool| level != f32::from(u8::from(goal));
+    let ease = |t: f32| t * t * (3.0 - 2.0 * t);
+    Glow {
+        lit: ease(lit),
+        warm: ease(warmth),
+        moving: moving(lit, on) || moving(warmth, warm),
     }
 }
 
@@ -355,6 +464,9 @@ impl App {
             }
             PhoneAction::SetZoom(steps) => phone.set_zoom(steps),
             PhoneAction::SetModel(full) => phone.set_model(&full),
+            PhoneAction::SetResolution(width) => phone.set_resolution(width),
+            PhoneAction::SetOption(option, on) => phone.set_option(option, on),
+            PhoneAction::AllowRecording => phone.allow_recording(),
             PhoneAction::QuitConflict => phone.quit_conflict(),
             PhoneAction::OpenHost => phone.open_host(),
             PhoneAction::Enable(_) | PhoneAction::GrantPermission => {}

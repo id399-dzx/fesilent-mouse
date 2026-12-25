@@ -125,7 +125,7 @@ pub(super) fn paint_status_dot(
     }
 }
 
-pub(super) fn draw_search_icon(p: &egui::Painter, c: Pos2, col: Color32) {
+pub(in crate::ui) fn draw_search_icon(p: &egui::Painter, c: Pos2, col: Color32) {
     let lens = Pos2::new(c.x - 1.5, c.y - 1.5);
     p.circle_stroke(lens, 4.5, Stroke::new(1.5_f32, col));
     p.line_segment(

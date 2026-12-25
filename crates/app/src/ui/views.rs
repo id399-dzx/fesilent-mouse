@@ -30,44 +30,61 @@ mod theme;
 mod workspace;
 pub(super) use motion::MotionState;
 #[cfg(target_os = "macos")]
+pub(super) use page_phone::PhonePage;
+#[cfg(target_os = "macos")]
 pub(super) use page_workspace::open_accessibility_settings;
 use theme::*;
 use workspace::Side;
 
+/// 主窗口的几页，先后就是导航里从左到右的先后。
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Section {
     Connection,
-    Controls,
     Sharing,
+    #[cfg(target_os = "macos")]
+    Phone,
+    Controls,
     About,
 }
 
 impl Section {
-    /// 预览模式下按 FESILENT_UI_PREVIEW_SECTION 选择首屏（connection/sharing/controls/about）。
+    /// 预览模式下按 FESILENT_UI_PREVIEW_SECTION 选择首屏（connection/sharing/phone/controls/about），
+    /// switch 是来回切，见 `App::draw`。
     pub(super) fn from_preview_env() -> Self {
         match std::env::var("FESILENT_UI_PREVIEW_SECTION").ok().as_deref() {
             Some("files") => Self::Sharing,
             Some("sharing") => Self::Sharing,
+            #[cfg(target_os = "macos")]
+            Some("phone") => Self::Phone,
             Some("controls") => Self::Controls,
             Some("about") => Self::About,
             _ => Self::Connection,
         }
     }
 
-    const NAV_ITEMS: [(Self, &'static str); 4] = [
-        (Self::Connection, "工作空间"),
-        (Self::Sharing, "共享记录"),
-        (Self::Controls, "使用偏好"),
-        (Self::About, "关于与诊断"),
-    ];
+    /// 导航里的几项。手机屏只有 Mac 上有，在 Mac 上预览 Windows 的界面时也不列。
+    fn nav_items(mac: bool) -> impl Iterator<Item = (Self, &'static str)> {
+        [
+            (Self::Connection, "工作空间"),
+            (Self::Sharing, "共享记录"),
+            #[cfg(target_os = "macos")]
+            (Self::Phone, "手机屏"),
+            (Self::Controls, "使用偏好"),
+            (Self::About, "关于与诊断"),
+        ]
+        .into_iter()
+        .filter(move |(section, _)| mac || !section.is_phone())
+    }
 
     fn nav_index(self) -> usize {
-        match self {
-            Self::Connection => 0,
-            Self::Sharing => 1,
-            Self::Controls => 2,
-            Self::About => 3,
-        }
+        self as usize
+    }
+
+    pub(super) fn is_phone(self) -> bool {
+        #[cfg(target_os = "macos")]
+        return self == Self::Phone;
+        #[cfg(not(target_os = "macos"))]
+        false
     }
 }
 
@@ -89,9 +106,10 @@ pub(super) fn paint_battery_icon(
     percent: u8,
     charging: bool,
     outline: Color32,
+    dark: bool,
     alpha: f32,
 ) {
-    theme::paint_battery_icon(painter, rect, percent, charging, outline, alpha);
+    theme::paint_battery_icon(painter, rect, percent, charging, outline, dark, alpha);
 }
 
 /// 模式 g × Liquid Glass (`GlassTabs` / `GlassLens`)：
@@ -356,6 +374,21 @@ fn paint_logo_glyph(painter: &egui::Painter, plate: egui::Rect, color: Color32) 
     }
 }
 
+/// 顶栏、底栏的底和描边。`shade` 是手机屏那面墙盖住了多少，全盖住时栏上只剩一层薄薄的白。
+fn bar_frame(shade: f32, margin: i8) -> egui::Frame {
+    let line = if is_dark() {
+        border_subtle()
+    } else {
+        Color32::from_rgba_unmultiplied(226, 231, 242, 235)
+    };
+    let fill = bar_fill().lerp_to_gamma(Color32::from_white_alpha(15), shade);
+    let line = line.lerp_to_gamma(Color32::from_white_alpha(26), shade);
+    egui::Frame::new()
+        .fill(fill)
+        .stroke(Stroke::new(1.0_f32, line))
+        .inner_margin(egui::Margin::symmetric(0, margin))
+}
+
 fn brand(ui: &mut egui::Ui, with_name: bool) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 9.0;
@@ -374,6 +407,19 @@ impl App {
         // 预览素材采集模式下保持低频重绘，让采集请求能在下一帧被处理。
         if self.ui_preview && std::env::var_os("FESILENT_UI_CAPTURE_DIR").is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(150));
+        }
+        // 动画检查：FESILENT_UI_PREVIEW_SECTION=switch 每秒在工作空间和手机屏之间换一次
+        #[cfg(target_os = "macos")]
+        if self.ui_preview
+            && std::env::var("FESILENT_UI_PREVIEW_SECTION").as_deref() == Ok("switch")
+        {
+            let phone = ctx.input(|input| input.time) as u64 % 2 == 1;
+            self.section = if phone {
+                Section::Phone
+            } else {
+                Section::Connection
+            };
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
         if self.quitting || self.pending_forget_device.is_some() || self.forget_all_pending {
             egui::CentralPanel::default().show(ctx, |ui| {
@@ -447,25 +493,29 @@ impl App {
         if let Ok(mut glass) = self.motion.glass.lock() {
             glass.begin_frame(ctx, now, reduced_motion);
         }
-        paint_window_backdrop(ctx);
+        #[cfg(target_os = "macos")]
+        let shade = self.phone_shade(ctx, reduced_motion);
+        #[cfg(not(target_os = "macos"))]
+        let shade = 0.0;
+        // 手机屏那一页总是深色，别的跟着设置和系统走；换了当场就换
+        let dark = shade > 0.5 || effective_dark_mode(cfg.theme_mode);
+        if dark != is_dark() {
+            set_dark_mode(dark);
+            install(ctx);
+        }
+        if shade < 1.0 {
+            paint_window_backdrop(ctx);
+        }
+        #[cfg(target_os = "macos")]
+        let wall = ctx
+            .layer_painter(egui::LayerId::background())
+            .add(egui::Shape::Noop);
         let nav_axis = motion::Axis::Horizontal;
         let mut animating = false;
 
-        self.draw_footer(ctx, &cfg);
+        self.draw_footer(ctx, &cfg, shade);
         egui::TopBottomPanel::top("workspace_header")
-            .frame(
-                egui::Frame::new()
-                    .fill(bar_fill())
-                    .stroke(Stroke::new(
-                        1.0_f32,
-                        if is_dark() {
-                            border_subtle()
-                        } else {
-                            Color32::from_rgba_unmultiplied(226, 231, 242, 235)
-                        },
-                    ))
-                    .inner_margin(egui::Margin::symmetric(0, 10)),
-            )
+            .frame(bar_frame(shade, 10))
             .show(ctx, |ui| {
                 let (pad, span) = content_span(ui.available_width());
                 ui.horizontal(|ui| {
@@ -478,7 +528,7 @@ impl App {
                             // 窄窗口只留品牌图标，给导航标签让出空间。
                             brand(ui, span >= 720.0);
                             ui.add_space(4.0);
-                            animating |= self.draw_navigation(ui, now, reduced_motion);
+                            animating |= self.draw_navigation(ui, shade, now, reduced_motion);
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 self.draw_header_status_pill(ui);
                             });
@@ -506,6 +556,10 @@ impl App {
             )
             .show(ctx, |ui| {
                 page_background(ui);
+                #[cfg(target_os = "macos")]
+                if self.section == Section::Phone {
+                    return self.draw_phone_page(ui, &section_frame);
+                }
                 egui::ScrollArea::vertical()
                     .id_salt(("workspace_scroll", self.section as u8))
                     .auto_shrink([false, false])
@@ -541,6 +595,8 @@ if self.section!=Section::Connection && (self.section!=Section::Sharing){
                                                 "运行状态概览、日志诊断导出与应用版本信息。",
                                             ),
                                             Section::Connection => ("", ""),
+                                            #[cfg(target_os = "macos")]
+                                            Section::Phone => ("", ""),
                                         };
                                         ui.allocate_ui_with_layout(
                                             Vec2::new(ui.available_width(), 28.0),
@@ -584,6 +640,8 @@ if self.section!=Section::Connection && (self.section!=Section::Sharing){
                                         Section::About => {
                                             self.draw_about(ui, &mut cfg, &mut dirty)
                                         }
+                                        #[cfg(target_os = "macos")]
+                                        Section::Phone => {}
                                     }
                                     ui.add_space(10.0);
                                 });
@@ -591,6 +649,9 @@ if self.section!=Section::Connection && (self.section!=Section::Sharing){
                         });
                     });
             });
+
+        #[cfg(target_os = "macos")]
+        self.paint_phone_wall(ctx, wall, shade);
 
         self.draw_align_card(ctx, &mut cfg, &mut dirty);
 
@@ -620,6 +681,10 @@ if self.section!=Section::Connection && (self.section!=Section::Sharing){
     }
 
     fn draw_header_status_pill(&mut self, ui: &mut egui::Ui) {
+        #[cfg(target_os = "macos")]
+        if self.section == Section::Phone {
+            return page_phone::draw_pill(ui, &self.phone_snapshot());
+        }
         let running = self.handle.is_running();
         let phase = self.handle.status.displayed_phase();
         // F-1085：3 秒内恢复的重连不打扰用户，仍显示已连接。
@@ -636,6 +701,8 @@ if self.section!=Section::Connection && (self.section!=Section::Sharing){
                 // F-1082：延迟正常时只写「已连接」，偏高才显示数字。
                 .filter(|&rtt| rtt >= 30)
                 .map(|rtt| format!(" · 延迟 {rtt} ms"))
+                // 窗口窄、导航项多时放不下，压到导航上不如不写
+                .filter(|_| ui.available_width() > 165.0)
                 .unwrap_or_default();
             (GREEN, format!("已连接{suffix}"))
         } else if running {
@@ -721,14 +788,24 @@ if self.section!=Section::Connection && (self.section!=Section::Sharing){
         }
     }
 
-    fn draw_navigation(&mut self, ui: &mut egui::Ui, now: f64, reduced_motion: bool) -> bool {
+    fn draw_navigation(
+        &mut self,
+        ui: &mut egui::Ui,
+        shade: f32,
+        now: f64,
+        reduced_motion: bool,
+    ) -> bool {
         let mut animating = false;
         let nav_id = ui.make_persistent_id("glass_top_navigation_lens");
+        // 手机屏那面墙上，选中的这一项和浅色主题一样是白的
+        let dark_lens = is_dark() && shade <= 0.5;
+        let active_ink = if dark_lens { ink() } else { INK };
+        let idle_ink = muted().lerp_to_gamma(Color32::from_rgb(0xD6, 0xD9, 0xF2), shade);
         egui::Frame::new()
             .fill(track())
             .stroke(Stroke::new(
                 1.0_f32,
-                Color32::from_rgba_unmultiplied(255, 255, 255, 190),
+                Color32::from_white_alpha(190).lerp_to_gamma(Color32::from_white_alpha(30), shade),
             ))
             .corner_radius(20)
             .inner_margin(egui::Margin::same(3))
@@ -740,14 +817,14 @@ if self.section!=Section::Connection && (self.section!=Section::Sharing){
                     let idle_font = FontId::proportional(13.5);
                     let active_font = medium_font(13.5);
 
-                    let mut items = Vec::with_capacity(Section::NAV_ITEMS.len());
+                    let mut items = Vec::new();
                     let mut selected_rect = egui::Rect::NOTHING;
                     let mut hovered_rect = None;
                     let mut pointer_held = false;
 
-                    for (index, (section, label)) in Section::NAV_ITEMS.iter().enumerate() {
+                    for (section, label) in Section::nav_items(self.is_mac_ui()) {
                         let galley = ui.painter().layout_no_wrap(
-                            (*label).to_owned(),
+                            label.to_owned(),
                             active_font.clone(),
                             ink(),
                         );
@@ -759,16 +836,15 @@ if self.section!=Section::Connection && (self.section!=Section::Sharing){
                             pointer_held = true;
                         }
                         if response.clicked() {
-                            self.section = *section;
+                            self.section = section;
                         }
-                        if self.section != *section && (response.hovered() || response.has_focus())
-                        {
+                        if self.section != section && (response.hovered() || response.has_focus()) {
                             hovered_rect = Some(rect);
                         }
-                        if self.section == *section {
+                        if self.section == section {
                             selected_rect = rect;
                         }
-                        items.push((index, *section, *label, rect, response.hovered()));
+                        items.push((section, label, rect, response.hovered()));
                     }
 
                     if let Some(rect) = hovered_rect {
@@ -777,7 +853,11 @@ if self.section!=Section::Connection && (self.section!=Section::Sharing){
                             egui::Shape::rect_filled(
                                 rect,
                                 18.0,
-                                Color32::from_rgba_unmultiplied(20, 21, 25, 11),
+                                if is_dark() {
+                                    Color32::from_white_alpha(16)
+                                } else {
+                                    Color32::from_rgba_unmultiplied(20, 21, 25, 11)
+                                },
                             ),
                         );
                     }
@@ -792,8 +872,8 @@ if self.section!=Section::Connection && (self.section!=Section::Sharing){
                     );
 
                     // 第 1 层：绘制轨道底层全部导航标签，供滑行中的清澈凸透镜实时放大折射
-                    for (_, _, label, rect, hovered) in &items {
-                        let idle_color = if *hovered { ink() } else { muted() };
+                    for (_, label, rect, hovered) in &items {
+                        let idle_color = if *hovered { ink() } else { idle_ink };
                         ui.painter().text(
                             rect.center(),
                             egui::Align2::CENTER_CENTER,
@@ -812,7 +892,7 @@ if self.section!=Section::Connection && (self.section!=Section::Sharing){
                                 pill.rect,
                                 pill.animating,
                                 pointer_held,
-                                is_dark(),
+                                dark_lens,
                                 pill.alpha,
                             );
                             travel = t;
@@ -821,7 +901,7 @@ if self.section!=Section::Connection && (self.section!=Section::Sharing){
                             ui.painter().rect_filled(
                                 pill.rect,
                                 18.0,
-                                (if is_dark() { track() } else { Color32::WHITE })
+                                (if dark_lens { track() } else { Color32::WHITE })
                                     .gamma_multiply(pill.alpha),
                             );
                         }
@@ -830,7 +910,7 @@ if self.section!=Section::Connection && (self.section!=Section::Sharing){
                     // 第 3 层：静止落稳后的锐利表层中粗体导航文字
                     let resting_alpha = ((1.0 - travel).powi(2) * pill.alpha).clamp(0.0, 1.0);
                     if resting_alpha > 0.01 {
-                        for (_, section, label, rect, _) in &items {
+                        for (section, label, rect, _) in &items {
                             let overlap = if pill.rect.is_finite() && rect.area() > 0.0 {
                                 (pill.rect.intersect(*rect).area() / rect.area()).clamp(0.0, 1.0)
                             } else if self.section == *section {
@@ -844,7 +924,7 @@ if self.section!=Section::Connection && (self.section!=Section::Sharing){
                                     egui::Align2::CENTER_CENTER,
                                     *label,
                                     active_font.clone(),
-                                    ink().gamma_multiply(resting_alpha * overlap),
+                                    active_ink.gamma_multiply(resting_alpha * overlap),
                                 );
                             }
                         }
@@ -856,24 +936,12 @@ if self.section!=Section::Connection && (self.section!=Section::Sharing){
         animating
     }
 
-    fn draw_footer(&mut self, ctx: &egui::Context, cfg: &Config) {
+    fn draw_footer(&mut self, ctx: &egui::Context, cfg: &Config, shade: f32) {
         let now = ctx.input(|input| input.time);
         let reduced_motion = self.motion.prefers_reduced_motion(now);
         let mut footer_animating = false;
         egui::TopBottomPanel::bottom("workspace_footer")
-            .frame(
-                egui::Frame::new()
-                    .fill(bar_fill())
-                    .stroke(Stroke::new(
-                        1.0_f32,
-                        if is_dark() {
-                            border_subtle()
-                        } else {
-                            Color32::from_rgba_unmultiplied(226, 231, 242, 235)
-                        },
-                    ))
-                    .inner_margin(egui::Margin::symmetric(0, 8)),
-            )
+            .frame(bar_frame(shade, 8))
             .show(ctx, |ui| {
                 let items = transfers::center().snapshot();
                 let active: Vec<_> = items
@@ -1304,7 +1372,7 @@ fn draw_screen(
             egui::pos2(text_pos.x - icon_w - 3.5, top_y + 1.2),
             Vec2::new(icon_w, icon_h),
         );
-        paint_battery_icon(painter, icon_rect, pct, charging, muted(), 0.92);
+        paint_battery_icon(painter, icon_rect, pct, charging, muted(), is_dark(), 0.92);
         painter.galley(text_pos, text_galley, pct_col);
     }
     let idle_stroke = if dark {
@@ -1416,5 +1484,32 @@ mod permission_tests {
         ] {
             assert!(!permission_ready_to_retry(true, true, false, phase));
         }
+    }
+}
+
+#[cfg(test)]
+mod nav_tests {
+    use super::*;
+
+    fn names(mac: bool) -> Vec<&'static str> {
+        Section::nav_items(mac).map(|(_, name)| name).collect()
+    }
+
+    #[test]
+    fn 手机屏只在_mac_界面的导航里() {
+        let others = ["工作空间", "共享记录", "使用偏好", "关于与诊断"];
+        assert_eq!(names(false), others);
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            names(true),
+            ["工作空间", "共享记录", "手机屏", "使用偏好", "关于与诊断"]
+        );
+    }
+
+    #[test]
+    fn 编号跟着导航里的先后() {
+        // 选中的白块往哪边滑、页面从哪边进来，都看编号
+        let order = Section::nav_items(true).map(|(section, _)| section.nav_index());
+        assert!(order.is_sorted());
     }
 }

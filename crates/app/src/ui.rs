@@ -221,6 +221,21 @@ pub(crate) fn ui_preview_enabled() -> bool {
     preview_platform(std::env::var("FESILENT_UI_PREVIEW").ok().as_deref()).is_some()
 }
 
+/// 截图用的预览（设了 FESILENT_UI_CAPTURE_DIR）：窗口缩在屏幕右下角只露一条边，不抢焦点，
+/// 鼠标也点不到。这样不打扰正在用电脑的人，别人的鼠标也不会改到截图。
+fn capturing() -> bool {
+    ui_preview_enabled() && std::env::var_os("FESILENT_UI_CAPTURE_DIR").is_some()
+}
+
+/// 上面说的右下角。完全藏到屏幕外不行，看不见的窗口系统不让画。
+fn quiet_corner(screen_pos: (f64, f64), screen_size: (f64, f64)) -> (f64, f64) {
+    const PEEK: f64 = 24.0;
+    (
+        screen_pos.0 + screen_size.0 - PEEK,
+        screen_pos.1 + screen_size.1 - PEEK,
+    )
+}
+
 /// 用系统文件管理器打开已存在的本地目录，不把路径交给 shell 解释。
 fn open_path(path: &Path) -> Result<(), String> {
     if ui_preview_enabled() {
@@ -559,9 +574,9 @@ struct App {
     /// 手机屏组件（第一次打开开关时创建，F-1095）。
     #[cfg(target_os = "macos")]
     phone_screen: Option<crate::phone_screen::PhoneScreen>,
-    /// 手机屏卡片里展开着的型号名单（F-1096）。
+    /// 主窗口「手机屏」页（F-1104）。
     #[cfg(target_os = "macos")]
-    phone_picker: Option<phone_ui::ModelPicker>,
+    phone_page: views::PhonePage,
     /// 主窗口自己的下一次唤醒时间：浮层定时器把事件循环叫醒时，主窗口未到期就不重绘。
     main_wake_at: Option<std::time::Instant>,
     gl: Option<Arc<egui_glow::glow::Context>>,
@@ -846,7 +861,7 @@ impl App {
             #[cfg(target_os = "macos")]
             phone_screen: None,
             #[cfg(target_os = "macos")]
-            phone_picker: None,
+            phone_page: views::PhonePage::new(ui_preview),
             main_wake_at: None,
             gl: None,
             egui_glow: None,
@@ -1082,6 +1097,8 @@ impl App {
         if !self.window_visible || self.window_occluded {
             // 窗口隐藏或被完全遮挡：只同步托盘菜单与后台操作结果，不跑布局、不拷贝帧缓冲。
             self.set_toggle_text(self.handle.is_running());
+            #[cfg(target_os = "macos")]
+            self.phone_page.hidden();
             return;
         }
         let (Some(mut egui_glow), Some(gl_window)) = (self.egui_glow.take(), self.gl_window.take())
@@ -1092,7 +1109,15 @@ impl App {
             gl_window.make_current();
             self.current_overlay = None;
         }
+        #[cfg(target_os = "macos")]
+        let started = std::time::Instant::now();
+        let was_dark = views::is_dark_theme();
         egui_glow.run(gl_window.window(), |ctx| self.draw(ctx));
+        let dark = views::is_dark_theme();
+        if dark != was_dark {
+            // 标题栏和窗口背后的材质跟着换
+            apply_main_window_dark_native(gl_window.window(), dark);
+        }
         if let Some(gl) = &self.gl {
             use egui_glow::glow::HasContext as _;
             // SAFETY: gl 由 resumed 初始化，当前上下文有效
@@ -1111,6 +1136,8 @@ impl App {
         if self.ui_preview {
             capture_frame_if_requested(self.gl.as_deref(), gl_window.window());
         }
+        #[cfg(target_os = "macos")]
+        self.phone_page.frame_done(started);
         gl_window.swap_buffers();
         if self.hide_requested {
             self.hide_requested = false;
@@ -1133,12 +1160,7 @@ impl App {
         if self.main_window_failed {
             return false;
         }
-        let dark = effective_dark_mode(
-            self.config
-                .lock()
-                .map(|c| c.theme_mode)
-                .unwrap_or(config::ThemeMode::System),
-        );
+        let dark = self.main_window_dark();
         // SAFETY: 在活跃事件循环回调（主线程）中创建主窗口 GL 上下文。
         match unsafe { GlutinWindowContext::new(event_loop, dark) } {
             Ok(gl_window) => {
@@ -1231,12 +1253,7 @@ impl App {
         {
             egui_glow.egui_ctx.set_zoom_factor(zoom);
         }
-        let dark = effective_dark_mode(
-            self.config
-                .lock()
-                .map(|c| c.theme_mode)
-                .unwrap_or(config::ThemeMode::System),
-        );
+        let dark = self.main_window_dark();
         apply_main_window_dark_native(gl_window.window(), dark);
         views::install_theme(&egui_glow.egui_ctx, gl_window.native_material, dark);
 
@@ -1298,13 +1315,15 @@ impl App {
         }
     }
 
+    /// 主窗口此刻该是深色还是浅色：手机屏那一页总是深色，别的跟着设置和系统走。
+    fn main_window_dark(&self) -> bool {
+        let mode = self.config.lock().map(|c| c.theme_mode);
+        self.section.is_phone() || effective_dark_mode(mode.unwrap_or(config::ThemeMode::System))
+    }
+
+    /// 设置在主窗口以外改了时，先换好再重画；主窗口自己画的时候每帧都会核对。
     pub(super) fn sync_theme_from_config(&mut self) {
-        let mode = self
-            .config
-            .lock()
-            .map(|c| c.theme_mode)
-            .unwrap_or(config::ThemeMode::System);
-        let dark = effective_dark_mode(mode);
+        let dark = self.main_window_dark();
         if let (Some(egui_glow), Some(gl_window)) = (&self.egui_glow, &self.gl_window) {
             apply_main_window_dark_native(gl_window.window(), dark);
             views::install_theme(&egui_glow.egui_ctx, gl_window.native_material, dark);
@@ -2127,7 +2146,15 @@ pub fn run(
 ) -> bool {
     let first_run =
         ui_preview_enabled() || config::config_path().map(|p| !p.exists()).unwrap_or(true);
-    let event_loop = match EventLoop::<UserEvent>::with_user_event().build() {
+    let mut builder = EventLoop::<UserEvent>::with_user_event();
+    #[cfg(target_os = "macos")]
+    if capturing() {
+        use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS as _};
+        builder
+            .with_activation_policy(ActivationPolicy::Accessory)
+            .with_activate_ignoring_other_apps(false);
+    }
+    let event_loop = match builder.build() {
         Ok(e) => e,
         Err(e) => {
             eprintln!("创建事件循环失败: {e}");

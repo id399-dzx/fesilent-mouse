@@ -97,7 +97,6 @@ pub struct Resolution {
 }
 
 /// 能开关的几项。
-#[cfg_attr(not(test), expect(dead_code, reason = "页面在 F-1104 接上"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Toggle {
     Gestures,
@@ -315,12 +314,10 @@ impl PhoneScreen {
     }
 
     /// 分辨率：`width` 是 `Resolution::stops` 里的一档。
-    #[cfg_attr(not(test), expect(dead_code, reason = "页面在 F-1104 接上"))]
     pub fn set_resolution(&self, width: u32) {
         self.tell(json!({"command": "setResolution", "value": width}));
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "页面在 F-1104 接上"))]
     pub fn set_option(&self, option: Toggle, on: bool) {
         self.tell(json!({"command": "setOption", "option": option.name(), "on": on}));
     }
@@ -331,7 +328,6 @@ impl PhoneScreen {
     }
 
     /// 去要截图用的录屏权限（系统会弹窗或打开设置）。
-    #[cfg_attr(not(test), expect(dead_code, reason = "页面在 F-1104 接上"))]
     pub fn allow_recording(&self) {
         self.tell(json!({"command": "allowRecording"}));
     }

@@ -6,6 +6,7 @@
   python3 scripts/ui-snapshots.py compare 旧标签 新标签  # 逐页报告变化像素比例，并输出差异图
 
 只依赖 Python 标准库；需要在 macOS 本机运行（预览窗口要真的画出来），不进 CI。
+截图时窗口缩在屏幕右下角，不抢焦点也点不到，不耽误别人用这台电脑。
 改了界面以后：先在改动前 capture 一次作基线，改完再 capture，compare 看哪些页面变了、
 变化是否符合预期。变化超过阈值的页面以「变化」标出，差异图把变化的像素涂成品红。
 """
@@ -15,14 +16,21 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(ROOT, "dist", "ui-snapshots")
 BIN = os.path.join(ROOT, "target", "debug", "fesilent-mouse")
 BASE = {"FESILENT_UI_PREVIEW": "mac", "FESILENT_UI_PREVIEW_STATE": "connected",
-        "FESILENT_UI_PREVIEW_DEVICES": "1"}
+        "FESILENT_UI_PREVIEW_DEVICES": "1", "MS_UI_SIZE": "1180,820"}
 PAGES = [
     ("workspace", {}),
     ("workspace-empty", {"FESILENT_UI_PREVIEW_STATE": "", "FESILENT_UI_PREVIEW_DEVICES": ""}),
     ("controls", {"FESILENT_UI_PREVIEW_SECTION": "controls"}),
-    ("controls-phone", {"FESILENT_UI_PREVIEW_SECTION": "controls", "FESILENT_UI_PREVIEW_PHONE": "waiting"}),
     ("sharing", {"FESILENT_UI_PREVIEW_SECTION": "sharing"}),
     ("about", {"FESILENT_UI_PREVIEW_SECTION": "about"}),
+    ("phone", {"FESILENT_UI_PREVIEW_SECTION": "phone", "FESILENT_UI_PREVIEW_PHONE": "waiting"}),
+    ("phone-off", {"FESILENT_UI_PREVIEW_SECTION": "phone", "FESILENT_UI_PREVIEW_PHONE": "off"}),
+    ("phone-todo", {"FESILENT_UI_PREVIEW_SECTION": "phone", "FESILENT_UI_PREVIEW_PHONE": "conflict"}),
+    ("phone-models", {"FESILENT_UI_PREVIEW_SECTION": "phone", "FESILENT_UI_PREVIEW_PHONE": "models"}),
+    ("phone-default-size", {"FESILENT_UI_PREVIEW_SECTION": "phone", "FESILENT_UI_PREVIEW_PHONE": "conflict",
+                            "MS_UI_SIZE": "920,700"}),
+    ("phone-smallest", {"FESILENT_UI_PREVIEW_SECTION": "phone", "FESILENT_UI_PREVIEW_PHONE": "conflict",
+                        "MS_UI_SIZE": "640,540"}),
     ("align-card", {"FESILENT_UI_PREVIEW_ALIGN_CARD": "1"}),
     ("workspace-dark", {"FESILENT_UI_PREVIEW_THEME": "dark"}),
     ("controls-dark", {"FESILENT_UI_PREVIEW_THEME": "dark", "FESILENT_UI_PREVIEW_SECTION": "controls"}),
@@ -88,7 +96,7 @@ def start(name, work, extra):
     shot = os.path.join(work, "shot.png")
     if os.path.exists(shot):
         os.remove(shot)
-    env = {**os.environ, **BASE, **extra, "MS_UI_SIZE": "1180,820", "FESILENT_UI_CAPTURE_DIR": work}
+    env = {**os.environ, **BASE, **extra, "FESILENT_UI_CAPTURE_DIR": work}
     if "FESILENT_UI_PREVIEW_CAPSULE" in extra:
         env["FESILENT_CAPSULE_CAPTURE_PATH"] = shot
     env = {k: v for k, v in env.items() if v != ""}

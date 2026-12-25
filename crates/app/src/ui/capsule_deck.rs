@@ -1092,6 +1092,7 @@ pub(super) fn draw_capsule_battery(ui: &mut egui::Ui, percent: u8, charging: boo
             pct,
             charging,
             c_secondary(),
+            c_dark(),
             alpha,
         );
         let r2 = ui.label(

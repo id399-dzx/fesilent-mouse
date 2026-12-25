@@ -3,6 +3,10 @@
 
 use egui::{Color32, Mesh, Pos2, Rect, Stroke, Vec2};
 
+pub(super) const fn rgb(hex: u32) -> Color32 {
+    Color32::from_rgb((hex >> 16) as u8, (hex >> 8) as u8, hex as u8)
+}
+
 /// 填一块圆角方片，每个顶点的颜色由 `color` 定：圆形、斜向的渐变，叠上光晕，都这么画。
 pub(super) fn gradient_rect(
     painter: &egui::Painter,

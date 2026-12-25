@@ -379,25 +379,6 @@ pub(super) fn compact_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     )
 }
 
-/// 和 `compact_button` 同一种按钮，只放一个符号（加、减），不占那么宽。
-#[cfg(target_os = "macos")]
-pub(super) fn symbol_button(ui: &mut egui::Ui, symbol: &str) -> egui::Response {
-    let id = ui.make_persistent_id(("glass_symbol_btn", symbol));
-    let glass = context_glass(ui.ctx());
-    let Ok(mut engine) = glass.lock() else {
-        return ui.button(symbol);
-    };
-    engine.button(
-        ui,
-        id,
-        symbol,
-        GlassButtonStyle::CompactClear,
-        Vec2::new(36.0, 28.0),
-        medium_font(15.0),
-        ink(),
-    )
-}
-
 /// 无底色文字按钮（F-1084）：用于「知道了」「管理」「收起」「设置」这类次要操作，
 /// 让每个区域里只有真正要点的按钮是实体按钮。悬停时出现浅色底。
 pub(super) fn text_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
@@ -793,6 +774,7 @@ pub(super) fn paint_battery_icon(
     percent: u8,
     charging: bool,
     outline: Color32,
+    dark: bool,
     alpha: f32,
 ) {
     let pct = percent.min(100);
@@ -826,7 +808,7 @@ pub(super) fn paint_battery_icon(
         ERROR
     } else if pct <= 25 {
         AMBER
-    } else if is_dark() {
+    } else if dark {
         Color32::from_rgb(52, 211, 114)
     } else {
         GREEN
@@ -898,6 +880,7 @@ pub(super) fn battery_inline_pill(ui: &mut egui::Ui, percent: u8, charging: bool
             pct,
             charging,
             muted().gamma_multiply(0.9),
+            is_dark(),
             1.0,
         );
         let lbl_resp = ui.label(
