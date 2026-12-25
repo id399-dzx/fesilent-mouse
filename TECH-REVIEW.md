@@ -182,6 +182,13 @@
 - **规则**：要知道别的应用启动、退出，用 `AppWatch`（对 `NSWorkspace.runningApplications` 做键值观察），两种应用都收得到，退出后 0.05 秒内就知道。上游盯 UU远程 也是这么做的；它的 `AppActivityWatch` 用通知，只管有窗口的普通应用，不受影响。
 - **怎么验证**：`AppWatchTests` 真的启动、退出一个菜单栏应用（测试自带的 `MenuBarStub`），撤掉修复就失败。
 
+### B-28 远控只在连上那一刻选主屏，要它换屏得让正在传的那块消失（2026-12-25，F-1101，对策待用户确认）
+
+- **问题**：手机用 UU远程 连上后先看到 Mac 主屏，要在它的「屏幕」菜单里手动选「手机屏」。有画面记录的 10 次 iPhone 连接里只有 1 次进了手机屏（9 次用 Snug、1 次用我们的），那次是显示器正好掉线 2.2 秒：正在传的屏没了，UU 才改传当时的主屏（手机屏），显示器回来后也没跳回去。
+- **怎么看它在传哪块屏**：WindowServer 日志的 `WSDisplayStreamGetDisplay … displayID = N`（默认级别，隔天还查得到）。UU 进程里的 `SCDisplay initWithDict:` 只说明它列出了哪些屏，不能当证据。
+- **藏屏的两种办法**（两块虚拟测试屏实测）：`SLSConfigureDisplayEnabled(false)` 关屏，程序退出后屏**不会**回来，不能用在用户的显示器上；`CGConfigureDisplayMirrorOfDisplay` 配 `kCGConfigureForAppOnly` 镜像，程序退出或被强杀后屏自己恢复（不到半秒），上面的窗口回到原坐标。
+- **还不知道的**：镜像时 UU 会不会像掉线那次一样改传手机屏，只能用手机连一次确认。
+
 ---
 
 ## C. 低危问题与确认项
