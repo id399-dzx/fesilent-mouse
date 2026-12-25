@@ -344,3 +344,4 @@
 | 2026-12-23 | F-1091 官网（方向一「边界」） | 新增 site/（HTML / CSS / JS，无框架无构建）与 scripts/site.py（人为制造 8 种错误均准确报出）。Chrome 与 WebKit 实测：320～3440 共 31 个宽度（WebKit 抽 3 个）分界线居中、无横向滚动、分句不折断；鼠标、触摸、键盘均能推过去再推回来；推线时平均 16.67 ms 一帧，停稳后不再绘制。WebKit 实测抓到按键表首行被文字撑宽、分界线错位 25 px（Chrome 正常），两半改为 minmax(0, 1fr) | 已完成（未上线） | 见 git |
 | 2026-12-23 | F-1092 官网上线准备 | 查明 fesilent.com 主域名已放着另一个网站（Vercel），官网用空着的 mouse.fesilent.com；页面网址、Vercel 配置与检查已备好，检查人为制造 3 种错误均报出。未上传、未改解析 | 待人工（登录并确认） | 见 git |
 | 2026-12-23 | F-1092 官网上线 | 用户确认后上传到 Vercel 新项目 fesilent-mouse，绑定 mouse.fesilent.com，在腾讯云 DNSPod 加 mouse 的 CNAME（用户微信扫码验证身份）。绑定时解析还没生效，证书没自动签发，用 `vercel certs issue` 手动签了一次。线上 10 个文件与本机逐字节一致，说明与配置文件返回 404，fesilent.com 原网站照常 | 已完成 | 见 git |
+| 2026-12-24 | F-1093 适配 Rust 1.101.0 | 官网 PR 没改 Rust 代码，Windows 检查却在 Clippy 一步失败。对比日志：上次通过用的是 1.100.1，这次 CI 自动装了当天发布的 1.101.0，新版把浮点除法也算作不用延迟计算。按提示把 transfers.rs 的 then 改成 then_some。本机仍是 1.100.1，所以本机校验报不出来，以 CI 结果为准 | 已完成 | 见 git |
