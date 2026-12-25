@@ -165,6 +165,11 @@
 - **规则**：测试里要起外部程序的，把可执行文件固定成仓库里的一个（`crates/app/tests/fixtures/phone-helper.sh`），每个测试只写它要读的数据，不要每次生成新的可执行文件。改后这组测试从 8～12 秒降到不到 1 秒，连续 5 次都通过。
 - **对用户的影响**：刚装好的新版第一次启动手机屏组件会多等约半秒，属正常。
 
+### B-25 只装命令行工具时，Swift 6.4 偶尔找不到测试宏插件（2026-12-24，F-1098，已落地）
+
+- **问题**：`swift test` 偶发编译失败，几十处「plugin for module 'TestingMacros' not found」，重跑一次又好。同一份代码从零编译：不写插件目录 5 次失败 2 次，明写目录 5 次都成功。装了完整 Xcode 的 CI 没有这个问题。
+- **规则**：测试一律走 `python3 -B scripts/phone-screen.py test`，它会带上 `-Xswiftc -plugin-path`；不要直接敲 `swift test`。
+
 ---
 
 ## C. 低危问题与确认项

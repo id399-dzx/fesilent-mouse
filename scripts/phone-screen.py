@@ -206,6 +206,13 @@ def swift(action, *extra, **kwargs):
     return run(command, env={**os.environ, "DEVELOPER_DIR": developer_dir()}, **kwargs)
 
 
+def testing_macros():
+    """明写测试宏插件的目录。只装了命令行工具时，Swift 6.4 自己找，偶尔会漏，报「plugin for module
+    'TestingMacros' not found」：从零编译各 5 次，不写失败 2 次，明写都成功（F-1098）。Xcode 里没有这个目录。"""
+    folder = Path(developer_dir()) / "usr/lib/swift/host/plugins/testing"
+    return ("-Xswiftc", "-plugin-path", "-Xswiftc", folder) if folder.is_dir() else ()
+
+
 def build(version):
     prepare()
     options = ("-c", "release", "--arch", "arm64")
@@ -257,7 +264,7 @@ def main():
             build(options.version)
         elif options.action == "test":
             prepare()
-            swift("test")
+            swift("test", *testing_macros())
         elif options.action == "refresh":
             refresh()
         else:
