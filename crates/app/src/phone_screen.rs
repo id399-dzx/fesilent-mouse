@@ -9,7 +9,7 @@
 //!
 //! 组件的一切都由一条后台线程管：界面只发消息、读快照，不会被组件卡住。
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -34,6 +34,8 @@ pub struct Timing {
     restart: [Duration; 3],
     /// 让组件退出后最多等这么久：它自己最多收尾 15 秒，还不走就结束它（窗口由下一次启动放回）
     quit: Duration,
+    /// `--settings` 最多等这么久，平时约 25 毫秒
+    answer: Duration,
 }
 
 impl Default for Timing {
@@ -41,6 +43,7 @@ impl Default for Timing {
         Self {
             restart: [2, 5, 10].map(Duration::from_secs),
             quit: Duration::from_secs(20),
+            answer: Duration::from_secs(5),
         }
     }
 }
@@ -214,10 +217,11 @@ enum Event {
     Enable(bool),
     /// 给组件的一条命令；它没在运行就没人收，不攒着
     Tell(serde_json::Value),
+    /// 改一项设置；它没在运行也要存下来
+    Change(serde_json::Value),
     /// 第几份组件说的一行
     Line(u64, String),
-    /// `--settings` 印的一行
-    Peeked(String),
+    Peeked(SettingsLine),
     /// 第几份组件的输出断了，也就是它退出了
     Closed(u64),
     Shutdown,
@@ -261,29 +265,16 @@ impl PhoneScreen {
         }
     }
 
-    /// 开关关着时组件没在运行，页面上要显示的设置就另跑一次 `--settings` 问来（只读不写）。
+    /// 开关关着时组件没在运行，页面上要显示的设置就另跑一次问来。
     /// 每画一帧都可以来说一声，只会问一次。
     pub fn peek(&self) {
-        if self.asked.swap(true, Ordering::Relaxed) || self.spec.os_major < MIN_OS {
+        if self.asked.swap(true, Ordering::Relaxed) {
             return;
         }
         let (spec, events) = (self.spec.clone(), self.events.clone());
         let ask = move || {
-            let Some(helper) = &spec.helper else { return };
-            let output = spec
-                .command(helper)
-                .arg("--settings")
-                .stdin(Stdio::null())
-                .stderr(Stdio::null())
-                .output();
-            match output {
-                Ok(output) => {
-                    let line = String::from_utf8_lossy(&output.stdout).into_owned();
-                    let _ = events.send(Event::Peeked(line));
-                }
-                Err(error) => {
-                    tracing::warn!(target: "mouseshare::phone", %error, "读不到手机屏现在的设置");
-                }
+            if let Some(settings) = ask_settings(&spec, None) {
+                let _ = events.send(Event::Peeked(settings));
             }
         };
         if let Err(error) = std::thread::Builder::new()
@@ -305,21 +296,21 @@ impl PhoneScreen {
 
     /// 文字放大几级（0…4）。
     pub fn set_zoom(&self, steps: u8) {
-        self.tell(json!({"command": "setZoom", "value": steps}));
+        self.change(json!({"command": "setZoom", "value": steps}));
     }
 
     /// 换型号，`full` 是「品牌 型号」（见 `phone_models`）。
     pub fn set_model(&self, full: &str) {
-        self.tell(json!({"command": "setDevice", "model": full}));
+        self.change(json!({"command": "setDevice", "model": full}));
     }
 
     /// 分辨率：`width` 是 `Resolution::stops` 里的一档。
     pub fn set_resolution(&self, width: u32) {
-        self.tell(json!({"command": "setResolution", "value": width}));
+        self.change(json!({"command": "setResolution", "value": width}));
     }
 
     pub fn set_option(&self, option: Toggle, on: bool) {
-        self.tell(json!({"command": "setOption", "option": option.name(), "on": on}));
+        self.change(json!({"command": "setOption", "option": option.name(), "on": on}));
     }
 
     /// 打开手机要用的远控。
@@ -334,6 +325,10 @@ impl PhoneScreen {
 
     fn tell(&self, command: serde_json::Value) {
         let _ = self.events.send(Event::Tell(command));
+    }
+
+    fn change(&self, command: serde_json::Value) {
+        let _ = self.events.send(Event::Change(command));
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -389,9 +384,12 @@ impl Supervisor {
             };
             match event {
                 Some(Event::Enable(on)) => self.enable(on),
-                Some(Event::Tell(command)) => self.send_command(&command),
+                Some(Event::Tell(command)) => {
+                    self.send_command(&command);
+                }
+                Some(Event::Change(command)) => self.change(&command),
                 Some(Event::Line(id, line)) => self.line(id, &line),
-                Some(Event::Peeked(line)) => self.peeked(&line),
+                Some(Event::Peeked(settings)) => self.peeked(settings),
                 Some(Event::Closed(id)) => self.closed(id),
                 // 丢下 running 就关了它的标准输入，它自己收尾，这里不等
                 Some(Event::Shutdown) | None => return,
@@ -496,12 +494,30 @@ impl Supervisor {
         });
     }
 
-    fn send_command(&mut self, command: &serde_json::Value) {
+    /// 返回组件收没收到；没在运行、正在收尾就没人收。
+    fn send_command(&mut self, command: &serde_json::Value) -> bool {
         let Some(stdin) = self.running.as_mut().and_then(|r| r.stdin.as_mut()) else {
-            return;
+            return false;
         };
-        if let Err(error) = writeln!(stdin, "{command}") {
-            tracing::warn!(target: "mouseshare::phone", %error, %command, "给手机屏组件发命令失败");
+        match writeln!(stdin, "{command}") {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::warn!(target: "mouseshare::phone", %error, %command, "给手机屏组件发命令失败");
+                false
+            }
+        }
+    }
+
+    /// 没人收就另跑一次存下来。约 25 毫秒，就在这条线程上等：紧接着打开的话，组件启动时读到的已经是改过的。
+    fn change(&mut self, command: &serde_json::Value) {
+        if self.send_command(command) {
+            return;
+        }
+        if let Some(saved) = ask_settings(&self.spec, Some(command)) {
+            self.store(|s| {
+                s.settings = Some(saved.settings);
+                s.last_connected = saved.last_connected;
+            });
         }
     }
 
@@ -519,19 +535,14 @@ impl Supervisor {
         }
     }
 
-    fn peeked(&self, line: &str) {
-        match serde_json::from_str::<SettingsLine>(line) {
-            // 这期间打开了开关，组件自己报过，以它说的为准
-            Ok(peeked) => self.store(|s| {
-                if s.settings.is_none() {
-                    s.settings = Some(peeked.settings);
-                    s.last_connected = peeked.last_connected;
-                }
-            }),
-            Err(error) => {
-                tracing::warn!(target: "mouseshare::phone", %error, "手机屏现在的设置读不懂");
+    fn peeked(&self, peeked: SettingsLine) {
+        self.store(|s| {
+            // 这期间打开了开关或改过设置，那边报的更新
+            if s.settings.is_none() {
+                s.settings = Some(peeked.settings);
+                s.last_connected = peeked.last_connected;
             }
-        }
+        });
     }
 
     fn closed(&mut self, id: u64) {
@@ -658,6 +669,51 @@ struct SettingsLine {
     last_connected: Option<u64>,
 }
 
+/// 组件没在运行时另跑一次，问它现在的设置；带上命令就先改一项存好，报的是改好以后的。
+fn ask_settings(spec: &Spec, command: Option<&serde_json::Value>) -> Option<SettingsLine> {
+    let helper = spec.helper.as_ref().filter(|_| spec.os_major >= MIN_OS)?;
+    let answer = spec
+        .command(helper)
+        .arg("--settings")
+        .args(command.map(ToString::to_string))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .and_then(|child| output_within(child, spec.timing.answer))
+        .and_then(|line| Ok(serde_json::from_str(&line)?));
+    answer
+        .inspect_err(|error| {
+            let change = command.map(ToString::to_string).unwrap_or_default();
+            tracing::warn!(target: "mouseshare::phone", %error, change, "手机屏没在运行，设置没读到或没存上");
+        })
+        .ok()
+}
+
+/// 等它退出，返回它印的东西；超过 `limit` 就结束它。印的东西很短，塞得进管道，不用边等边读。
+fn output_within(mut child: Child, limit: Duration) -> std::io::Result<String> {
+    let deadline = Instant::now() + limit;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            child.kill()?;
+            child.wait()?;
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    if !status.success() {
+        return Err(std::io::Error::other(status.to_string()));
+    }
+    let mut printed = String::new();
+    if let Some(mut stdout) = child.stdout.take() {
+        stdout.read_to_string(&mut printed)?;
+    }
+    Ok(printed)
+}
+
 /// 意外退出后隔多久重启；近两分钟内退出了四次就返回 `None`，不再试。
 fn restart_after(exits: &[Instant], now: Instant, delays: &[Duration]) -> Option<Duration> {
     let recent = exits
@@ -752,10 +808,12 @@ mod tests {
     const NEVER: Timing = Timing {
         restart: [Duration::from_secs(3600); 3],
         quit: Duration::from_secs(3600),
+        answer: Duration::from_secs(3600),
     };
     const SOON: Timing = Timing {
         restart: [Duration::from_millis(10); 3],
         quit: Duration::from_millis(100),
+        answer: Duration::from_millis(100),
     };
 
     /// 用一段 shell 冒充组件。
@@ -993,8 +1051,119 @@ cat > /dev/null"#
     fn 旧系统上不去问() {
         let fake = Fake::with(&answering(SETTINGS), 13, NEVER);
         fake.phone.peek();
+        fake.phone.set_zoom(3);
         std::thread::sleep(Duration::from_millis(150));
         assert_eq!(fake.lines("asked"), 0);
+    }
+
+    /// 冒充 `--settings <命令>`：命令一条一行记进 `saved`，再说改成了什么
+    fn saving() -> String {
+        format!(
+            r#"if [ "$1" = --settings ]; then
+[ -e slow ] && sleep 0.3
+[ -n "$2" ] && printf '%s\n' "$2" >> saved
+echo '{{"kind":"settings","settings":{SETTINGS},"lastConnected":7}}'
+exit
+fi"#
+        )
+    }
+
+    fn commands(fake: &Fake, name: &str) -> Vec<serde_json::Value> {
+        std::fs::read_to_string(fake.dir.join(name))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn 开关关着时改设置_另跑一次存好() {
+        let fake = Fake::new(&saving());
+        fake.phone.set_zoom(3);
+        fake.wait("改好的设置", |f| f.phone.snapshot().settings.is_some());
+        let snapshot = fake.phone.snapshot();
+        assert_eq!(snapshot.settings.unwrap().zoom, 2, "以组件报的为准");
+        assert_eq!(snapshot.last_connected, Some(7));
+        assert_eq!(snapshot.phase, Phase::Off, "改设置不等于打开");
+        assert!(
+            fake.notified.load(Ordering::Relaxed) > 0,
+            "胶囊、主窗口都要跟着变"
+        );
+        fake.phone.set_model("华为 Mate 70 Pro");
+        fake.phone.set_resolution(660);
+        fake.phone.set_option(Toggle::Screenshot, true);
+        fake.wait("四条都存了", |f| f.lines("saved") == 4);
+        assert_eq!(
+            commands(&fake, "saved"),
+            [
+                serde_json::json!({"command": "setZoom", "value": 3}),
+                serde_json::json!({"command": "setDevice", "model": "华为 Mate 70 Pro"}),
+                serde_json::json!({"command": "setResolution", "value": 660}),
+                serde_json::json!({"command": "setOption", "option": "screenshot", "on": true}),
+            ]
+        );
+    }
+
+    #[test]
+    fn 开关关着时_不是改设置的命令没人收() {
+        let fake = Fake::new(&saving());
+        fake.phone.open_host();
+        fake.phone.allow_recording();
+        fake.phone.quit_conflict();
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(fake.lines("started"), 0);
+    }
+
+    #[test]
+    fn 改完马上打开_等存好了再启动() {
+        let fake = Fake::new(&format!(
+            "{}\n[ -e saved ] && echo x > after\n{WAITING}\ncat > /dev/null",
+            saving()
+        ));
+        std::fs::write(fake.dir.join("slow"), "").unwrap();
+        fake.phone.set_zoom(3);
+        fake.phone.set_enabled(true);
+        fake.wait("打开", |f| f.phone.snapshot().phase == Phase::Waiting);
+        assert_eq!(fake.lines("after"), 1, "启动时读到的要是改过的");
+    }
+
+    #[test]
+    fn 正在收尾的那份不收命令_也另外存() {
+        let fake = Fake::new(&format!(
+            "{}\n{WAITING}\ncat > /dev/null\nwhile [ ! -e bye ]; do sleep 0.02; done",
+            saving()
+        ));
+        fake.phone.set_enabled(true);
+        fake.wait("打开", |f| f.phone.snapshot().phase == Phase::Waiting);
+        fake.phone.set_enabled(false);
+        fake.phone.set_zoom(3);
+        fake.wait("存好", |f| f.lines("saved") == 1);
+        std::fs::write(fake.dir.join("bye"), "").unwrap();
+    }
+
+    #[test]
+    fn 存设置卡住了就不等_开关照样管用() {
+        let fake = Fake::with(
+            &format!("[ \"$1\" = --settings ] && exec sleep 30\n{WAITING}\ncat > /dev/null"),
+            26,
+            SOON,
+        );
+        fake.phone.set_zoom(3);
+        fake.phone.set_enabled(true);
+        fake.wait("打开", |f| f.phone.snapshot().phase == Phase::Waiting);
+    }
+
+    #[test]
+    fn 存不进去就还是原来的() {
+        let fake = Fake::new(
+            "if [ -z \"$2\" ]; then echo '{\"kind\":\"settings\",\"settings\":{\"zoom\":1}}'; exit; fi; echo x >> tried; exit 3",
+        );
+        fake.phone.peek();
+        fake.wait("设置", |f| f.phone.snapshot().settings.is_some());
+        fake.phone.set_zoom(3);
+        fake.wait("试过了", |f| f.lines("tried") == 1);
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(fake.phone.snapshot().settings.unwrap().zoom, 1);
     }
 
     #[test]
@@ -1066,7 +1235,7 @@ cat > /dev/null"#
     #[test]
     fn 每项设置写成一条命令() {
         let fake = Fake::new(&format!(
-            "{WAITING}\nwhile read -r line; do printf '%s\\n' \"$line\" >> got; done"
+            "[ \"$1\" = --settings ] && exit\n{WAITING}\nwhile read -r line; do printf '%s\\n' \"$line\" >> got; done"
         ));
         fake.phone.set_zoom(1);
         fake.phone.set_enabled(true);
@@ -1081,13 +1250,8 @@ cat > /dev/null"#
         fake.phone.open_host();
         fake.phone.allow_recording();
         fake.wait("九条命令", |f| f.lines("got") == 9);
-        let got: Vec<serde_json::Value> = std::fs::read_to_string(fake.dir.join("got"))
-            .unwrap()
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
         assert_eq!(
-            got,
+            commands(&fake, "got"),
             [
                 serde_json::json!({"command": "setZoom", "value": 3}),
                 serde_json::json!({"command": "setDevice", "model": "品牌 \"引号\" 型号"}),
@@ -1099,7 +1263,7 @@ cat > /dev/null"#
                 serde_json::json!({"command": "openHost"}),
                 serde_json::json!({"command": "allowRecording"}),
             ],
-            "组件还没启动时发的那条没人收，不能攒着"
+            "组件启动前改的那条已经另外存了，不能再说一遍"
         );
     }
 

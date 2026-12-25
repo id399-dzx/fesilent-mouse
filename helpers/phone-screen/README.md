@@ -34,7 +34,7 @@ open -n -W --stdout /tmp/phone.txt "/Applications/Fesilent Mouse.app" --args --p
 
 想连「自动进手机屏」一起走一遍，在第二条的 `-W` 后面加 `--env FESILENT_PHONE_REHEARSE=1`：显示器会显示手机屏约 1 秒再恢复。先确认没人在用这台 Mac，包括从另一台电脑控制它的时候。
 
-开关关着时，主程序用 `--settings` 向组件要一行现在的设置（只读不写），也可以直接跑来看：
+开关关着时组件没在运行，主程序用 `--settings` 要一行现在的设置（只读不写）；后面跟一条命令，就是改一项、存好再报。改的地方在 `Core/PhoneSettings.swift` 的 `Command.change`，要和运行时（`HelperDelegate.run`）改出来的一样。也可以直接跑来看：
 
 ```bash
 target/phone-screen/PhoneScreen.app/Contents/MacOS/fesilent-phone-screen --settings

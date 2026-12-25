@@ -7,8 +7,8 @@ use std::sync::Arc;
 use super::super::anim_stats::AnimStats;
 use super::super::lamp_paint::{along, gradient_rect, halo, power_icon, ramp, rgb};
 use super::super::phone_ui::{
-    FieldColors, Glow, MAX_ZOOM, ModelPicker, Mood, PhoneAction, Picked, Status, adjustable, glow,
-    interact, preview_picker, search_field, semibold_font, status, zoom_text,
+    FieldColors, Glow, MAX_ZOOM, ModelPicker, Mood, PhoneAction, Picked, Status, glow, interact,
+    listening, preview_picker, search_field, semibold_font, status, zoom_text,
 };
 use super::*;
 use crate::phone_models::Model;
@@ -22,8 +22,8 @@ const WIDTH_RAIL: &str = "phone_width_rail";
 
 /// 灯开、关、换色用多久（秒）。
 const LAMP_TIME: f32 = 0.4;
-/// 设置变亮变暗用多久（秒）。
-const DIM_TIME: f32 = 0.22;
+/// 设置第一次问到时淡入用多久（秒）。
+const KNOWN_TIME: f32 = 0.22;
 /// 滑块、开关走到位，名单淡入，都用这么久（秒）。
 const SLIDE_TIME: f32 = 0.12;
 /// 松手后组件多久没照办就不等了（秒）。
@@ -46,6 +46,8 @@ const REACH: Vec2 = Vec2::new(22.0, 20.0);
 const NIGHT: Color32 = rgb(0x12151F);
 /// 说明文字。
 const SOFT: Color32 = rgb(0xC9CDF2);
+/// 还差一步的提醒。
+const NOTICE: Color32 = rgb(0xFCD9A0);
 /// 右边的读数。
 const VALUE: Color32 = rgb(0xDADCF6);
 /// 还没走到的刻度。
@@ -539,10 +541,6 @@ fn draw_page(
 ) -> Drawn {
     let face = Face::new(snapshot);
     let glow = glow(ui.ctx(), egui::Id::new(LAMP), face.mood, LAMP_TIME);
-    let live = adjustable(snapshot).is_some();
-    if !live {
-        *picker = None;
-    }
     let settings = snapshot.settings.as_ref();
     let resolution = settings.is_none_or(|settings| resolution(settings).is_some());
     let error = error.map(|text| paragraph(ui, text, 13.5, rgb(0xFCA5A5), 440.0, Align::Min));
@@ -554,9 +552,8 @@ fn draw_page(
     }
 
     let ctx = ui.ctx().clone();
-    let animate = |name: &str, on| ctx.animate_bool_with_time(egui::Id::new(name), on, DIM_TIME);
-    let known = animate("phone_known", settings.is_some());
-    let bright = lerp(0.45..=1.0, animate("phone_live", live));
+    let known = egui::Id::new("phone_known");
+    let known = ctx.animate_bool_with_time(known, settings.is_some(), KNOWN_TIME);
 
     let mut did = None;
     let mut lamp = plan.lamp;
@@ -596,22 +593,17 @@ fn draw_page(
                 Pos2::new(plan.left, top),
                 Vec2::new(plan.width, plan.rows.bottom),
             );
-            if snapshot.phase == PhonePhase::Off {
-                ui.interact(column, egui::Id::new("phone_locked"), Sense::hover())
-                    .on_hover_text("打开手机屏后可以改");
-            }
-            ui.multiply_opacity(known * bright);
-            let host = &snapshot.host.name;
-            let (row, clicked) = draw_name(ui, column, &plan.rows, &settings.device, live);
+            ui.multiply_opacity(known);
+            let (row, clicked) = draw_name(ui, column, &plan.rows, &settings.device);
             name = row;
             if clicked {
                 *picker = Some(ModelPicker::open());
             }
             did = did
                 .take()
-                .or(draw_text_size(ui, column, &plan.rows, settings, live))
-                .or(draw_resolution(ui, column, &plan.rows, settings, live))
-                .or(draw_tiles(ui, column, &plan.rows, settings, host, live));
+                .or(draw_text_size(ui, column, &plan.rows, settings))
+                .or(draw_resolution(ui, column, &plan.rows, settings))
+                .or(draw_tiles(ui, column, &plan.rows, settings, snapshot));
         });
     if let Some(standing) = plan.lamp {
         did = did.or(draw_lamp(ui, standing, &face, glow, supported));
@@ -795,7 +787,7 @@ fn resolution(settings: &Settings) -> Option<&Resolution> {
 }
 
 /// 型号那一行：大字是现在这一台，点一下展开名单。返回它占的地方、点没点。
-fn draw_name(ui: &egui::Ui, column: Rect, rows: &Rows, device: &str, live: bool) -> (Rect, bool) {
+fn draw_name(ui: &egui::Ui, column: Rect, rows: &Rows, device: &str) -> (Rect, bool) {
     let painter = ui.painter();
     let label = column.min + Vec2::new(0.0, rows.label);
     let font = FontId::proportional(15.0);
@@ -812,8 +804,8 @@ fn draw_name(ui: &egui::Ui, column: Rect, rows: &Rows, device: &str, live: bool)
         column.min + Vec2::new(-12.0, top),
         Vec2::new(name.size().x + 64.0, height),
     );
-    let resp = interact(ui, row, egui::Id::new("phone_name"), live);
-    if live && resp.hovered() {
+    let resp = interact(ui, row, egui::Id::new("phone_name"), true);
+    if resp.hovered() {
         painter.rect_filled(row, 16.0, white(16));
     }
     let middle = row.center().y;
@@ -843,20 +835,15 @@ struct Slider {
     rail: Rect,
     stops: usize,
     current: usize,
-    live: bool,
 }
 
 impl Slider {
     /// 滑块该停在第几档，和刚刚换到的那一档。`jump` 是点别处要直接去的那一档。
     fn drive(&self, ui: &egui::Ui, jump: Option<usize>) -> (usize, Option<usize>) {
         let id = egui::Id::new(self.id);
-        let around = self.rail.expand2(REACH);
-        let resp = if self.live {
-            ui.interact(around, id, Sense::click_and_drag())
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-        } else {
-            ui.interact(around, id, Sense::hover())
-        };
+        let resp = ui
+            .interact(self.rail.expand2(REACH), id, Sense::click_and_drag())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
         let last = (self.stops - 1) as f32;
         let under = resp
             .interact_pointer_pos()
@@ -864,9 +851,7 @@ impl Slider {
         let now = ui.input(|input| input.time);
         let mut hold: Hold = ui.data(|data| data.get_temp(id)).unwrap_or_default();
         let mut picked = jump;
-        if !self.live {
-            hold = Hold::default();
-        } else if resp.is_pointer_button_down_on() {
+        if resp.is_pointer_button_down_on() {
             hold.dragging = under.or(hold.dragging);
         } else {
             // 按下和松开挤在同一帧里时没有「拖」，只有「点」
@@ -949,7 +934,6 @@ fn draw_text_size(
     column: Rect,
     rows: &Rows,
     settings: &Settings,
-    live: bool,
 ) -> Option<PhoneAction> {
     let y = |offset: f32| column.top() + offset;
     let card = Rect::from_x_y_ranges(column.x_range(), y(rows.card)..=y(rows.card_bottom));
@@ -962,7 +946,6 @@ fn draw_text_size(
         rail: Rect::from_x_y_ranges(inner.left() + 55.0..=inner.right() - 59.0, zoom..=zoom),
         stops: usize::from(MAX_ZOOM) + 1,
         current: usize::from(settings.zoom.min(MAX_ZOOM)),
-        live,
     };
     let (at, picked) = slider.drive(ui, None);
     let level = u8::try_from(at).unwrap_or(MAX_ZOOM);
@@ -1005,7 +988,6 @@ fn draw_resolution(
     column: Rect,
     rows: &Rows,
     settings: &Settings,
-    live: bool,
 ) -> Option<PhoneAction> {
     let resolution = resolution(settings)?;
     let y = |offset: f32| column.top() + offset;
@@ -1038,12 +1020,8 @@ fn draw_resolution(
         let text = painter.layout_no_wrap(text.to_owned(), font, SOFT);
         let place = align.anchor_size(Pos2::new(x, y(rows.width_notes)), text.size());
         let id = egui::Id::new(("phone_width_note", stop));
-        let resp = interact(ui, place.expand2(Vec2::new(8.0, 4.0)), id, live);
-        let ink = if live && resp.hovered() {
-            Color32::WHITE
-        } else {
-            SOFT
-        };
+        let resp = interact(ui, place.expand2(Vec2::new(8.0, 4.0)), id, true);
+        let ink = if resp.hovered() { Color32::WHITE } else { SOFT };
         painter.galley_with_override_text_color(place.min, text, ink);
         jump = jump.or(resp.clicked().then_some(stop));
     }
@@ -1054,7 +1032,6 @@ fn draw_resolution(
         rail: Rect::from_x_y_ranges(ends, rail..=rail),
         stops: last + 1,
         current: stop_of(resolution.width).unwrap_or(0),
-        live,
     };
     let (at, picked) = slider.drive(ui, jump);
     let mark = sharpest.map(|stop| (stop, 8.0));
@@ -1078,10 +1055,11 @@ fn draw_tiles(
     column: Rect,
     rows: &Rows,
     settings: &Settings,
-    host: &str,
-    live: bool,
+    snapshot: &Snapshot,
 ) -> Option<PhoneAction> {
+    let host = &snapshot.host.name;
     let toolbar = format!("在 {host} 里隐藏了工具栏，就把它关掉");
+    let can_ask = listening(&snapshot.phase);
     let mut tiles = vec![
         (
             Toggle::Gestures,
@@ -1119,9 +1097,9 @@ fn draw_tiles(
             Vec2::new(width, rows.tile),
         );
         let missing = option == Toggle::Screenshot && on && !settings.recording_allowed;
-        let resp = interact(ui, tile, egui::Id::new(("phone_tile", index)), live);
+        let resp = interact(ui, tile, egui::Id::new(("phone_tile", index)), true);
         let painter = ui.painter();
-        glass(painter, tile, 22.0, live && resp.hovered());
+        glass(painter, tile, 22.0, resp.hovered());
         let roomy = remap_clamp(rows.tile, 86.0..=98.0, 0.0..=1.0);
         let title_y = tile.top() + lerp(25.0..=30.0, roomy);
         painter.text(
@@ -1133,14 +1111,9 @@ fn draw_tiles(
         );
         draw_switch(ui, Pos2::new(tile.right() - 43.0, title_y), option, on);
         let hint_at = Pos2::new(tile.left() + 20.0, title_y + lerp(16.0..=18.0, roomy));
-        if missing {
-            let hint = one_line(
-                ui,
-                "还要允许录屏，才能截图",
-                FontId::proportional(13.0),
-                rgb(0xFCD9A0),
-                width - 116.0,
-            );
+        if missing && can_ask {
+            let font = FontId::proportional(13.0);
+            let hint = one_line(ui, "还要允许录屏，才能截图", font, NOTICE, width - 116.0);
             let middle = hint_at.y + 13.0;
             painter.galley(
                 Pos2::new(hint_at.x, middle - hint.size().y / 2.0),
@@ -1152,8 +1125,8 @@ fn draw_tiles(
                 Pos2::new(tile.right() - 51.0, middle),
                 Vec2::new(62.0, 26.0),
             );
-            let allow = interact(ui, button, egui::Id::new("phone_allow"), live);
-            let fill = if live && allow.hovered() {
+            let allow = interact(ui, button, egui::Id::new("phone_allow"), true);
+            let fill = if allow.hovered() {
                 rgb(0xE6E8F8)
             } else {
                 Color32::WHITE
@@ -1164,8 +1137,13 @@ fn draw_tiles(
                 did = Some(PhoneAction::AllowRecording);
             }
         } else {
-            let hint = paragraph(ui, hint, 13.0, SOFT, width - 40.0, Align::Min);
-            painter.galley(hint_at, hint, SOFT);
+            let (hint, ink) = if missing {
+                ("打开手机屏后，再来允许录屏", NOTICE)
+            } else {
+                (hint, SOFT)
+            };
+            let hint = paragraph(ui, hint, 13.0, ink, width - 40.0, Align::Min);
+            painter.galley(hint_at, hint, ink);
         }
         if resp.clicked() {
             did = Some(PhoneAction::SetOption(option, !on));
@@ -1547,7 +1525,6 @@ mod tests {
             assert_eq!(did, Some(PhoneAction::SetResolution(width)), "{text}");
         }
         assert_eq!(Page::new(PhonePhase::Waiting).click("默认"), None);
-        assert_eq!(Page::new(PhonePhase::Off).click("最清晰"), None);
     }
 
     #[test]
@@ -1604,8 +1581,11 @@ mod tests {
         let mut page = Page::new(PhonePhase::Waiting);
         assert!(!page.screen.shows("去允许"), "没开截图就不用");
         page.settings().screenshot = true;
-        page.wait(1);
-        assert_eq!(page.click("去允许"), Some(PhoneAction::AllowRecording));
+        for phase in [PhonePhase::Conflict("Snug".into()), PhonePhase::Waiting] {
+            page.snapshot.phase = phase;
+            page.wait(1);
+            assert_eq!(page.click("去允许"), Some(PhoneAction::AllowRecording));
+        }
         assert_eq!(
             page.click("截图键"),
             Some(PhoneAction::SetOption(Toggle::Screenshot, false)),
@@ -1614,6 +1594,23 @@ mod tests {
         page.settings().recording_allowed = true;
         page.wait(1);
         assert!(!page.screen.shows("去允许"));
+    }
+
+    #[test]
+    fn 灯关着时没人能去要录屏权限_先说一声() {
+        for phase in [PhonePhase::Off, PhonePhase::Failed("原因".into())] {
+            let mut page = Page::new(phase.clone());
+            page.settings().screenshot = true;
+            page.wait(1);
+            assert!(!page.screen.shows("去允许"), "{phase:?}：点了没用的按钮");
+            assert!(page.screen.shows("打开手机屏后，再来允许录屏"), "{phase:?}");
+            page.settings().recording_allowed = true;
+            page.wait(1);
+            assert!(
+                !page.screen.shows("打开手机屏后，再来允许录屏"),
+                "{phase:?}"
+            );
+        }
     }
 
     #[test]
@@ -1681,25 +1678,48 @@ mod tests {
     }
 
     #[test]
-    fn 关着时设置都改不了() {
-        let mut page = Page::new(PhonePhase::Off);
-        for name in ["触控手势", "截图键", "程序坞留在 Mac", "iPhone 17 Pro Max"] {
-            assert_eq!(page.click(name), None, "{name}");
+    fn 灯没亮着时设置照样能改() {
+        for phase in [
+            PhonePhase::Off,
+            PhonePhase::Starting,
+            PhonePhase::Failed("原因".into()),
+        ] {
+            let mut page = Page::new(phase.clone());
+            assert_eq!(
+                page.click("触控手势"),
+                Some(PhoneAction::SetOption(Toggle::Gestures, false)),
+                "{phase:?}"
+            );
+            let largest = page.on_rail(ZOOM_RAIL, 1.0);
+            assert_eq!(
+                page.click_at(largest),
+                Some(PhoneAction::SetZoom(4)),
+                "{phase:?}"
+            );
+            assert_eq!(
+                page.click("最清晰"),
+                Some(PhoneAction::SetResolution(660)),
+                "{phase:?}"
+            );
+            page.search("mate 70");
+            assert_eq!(
+                page.click("华为 Mate 70 Pro"),
+                Some(PhoneAction::SetModel("华为 Mate 70 Pro".into())),
+                "{phase:?}"
+            );
         }
-        for rail in [ZOOM_RAIL, WIDTH_RAIL] {
-            let end = page.on_rail(rail, 1.0);
-            assert_eq!(page.click_at(end), None, "{rail}");
-        }
-        assert!(page.picker.is_none());
     }
 
     #[test]
-    fn 名单开着时组件停了就收起() {
+    fn 名单开着时关了灯_照样能选() {
         let mut page = Page::new(PhonePhase::Waiting);
         page.click("iPhone 17 Pro Max");
         page.snapshot.phase = PhonePhase::Off;
-        page.wait(1);
-        assert!(page.picker.is_none(), "点了也换不成");
+        page.wait(2);
+        assert_eq!(
+            page.click("iPhone 17 Pro"),
+            Some(PhoneAction::SetModel("Apple iPhone 17 Pro".into()))
+        );
     }
 
     #[test]

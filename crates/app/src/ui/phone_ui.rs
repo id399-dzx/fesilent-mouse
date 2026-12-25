@@ -134,18 +134,18 @@ fn waiting(host: &Host) -> Status {
     }
 }
 
-/// 能改的设置；组件没在听的时候是 `None`。
-pub(super) fn adjustable(snapshot: &phone_screen::Snapshot) -> Option<&Settings> {
-    match snapshot.phase {
+/// 组件在运行、叫得应。设置什么时候都能改，去要录屏权限得它在才行。
+pub(super) fn listening(phase: &PhonePhase) -> bool {
+    match phase {
         PhonePhase::Waiting
         | PhonePhase::Connected
         | PhonePhase::Reconnecting
         | PhonePhase::NeedsPermission
-        | PhonePhase::Conflict(_) => snapshot.settings.as_ref(),
+        | PhonePhase::Conflict(_) => true,
         PhonePhase::Off
         | PhonePhase::Unsupported
         | PhonePhase::Starting
-        | PhonePhase::Failed(_) => None,
+        | PhonePhase::Failed(_) => false,
     }
 }
 
@@ -613,28 +613,6 @@ mod tests {
             said(&snapshot).2,
             "在手机上打开 ToDesk，点这台 Mac，再在屏幕列表里选「手机屏」。"
         );
-    }
-
-    #[test]
-    fn 组件在听的时候才给改() {
-        for phase in [
-            PhonePhase::Waiting,
-            PhonePhase::Connected,
-            PhonePhase::Reconnecting,
-            PhonePhase::NeedsPermission,
-            PhonePhase::Conflict("Snug".into()),
-        ] {
-            let snapshot = at(phase.clone());
-            assert_eq!(adjustable(&snapshot).map(|s| s.zoom), Some(2), "{phase:?}");
-        }
-        for phase in [
-            PhonePhase::Off,
-            PhonePhase::Unsupported,
-            PhonePhase::Starting,
-            PhonePhase::Failed("原因".into()),
-        ] {
-            assert_eq!(adjustable(&at(phase.clone())), None, "{phase:?}");
-        }
     }
 
     #[test]

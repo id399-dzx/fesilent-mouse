@@ -71,3 +71,34 @@ public struct PhoneSettings: Codable, Equatable, Sendable {
         return resolution.stored(resolution.snapped(Double(width)))
     }
 }
+
+extension Command {
+    /// 组件没在运行时，照这条命令改配置。运行时由 HelperDelegate 交给上游去改，两处改出来的要一样。
+    /// 不是改设置的命令什么都不动
+    public func change(_ config: inout AppConfig, devices: DeviceCatalog, remotes: FitRemotes) {
+        guard let screen = config.screens.first else { return }
+        switch self {
+        case .setZoom(let steps):
+            config.zoomSteps[screen.device.kind.zoomGroup] = steps
+        case .setDevice(let name):
+            guard let model = devices.model(id: name) else {
+                Log.warn("型号库里没有「\(name)」，型号没改")
+                return
+            }
+            config.screens[0].setDevice(DeviceChoice(model))
+        case .setResolution(let width):
+            config.screens[0].baseWidth = PhoneSettings.stored(width: width, screen, remotes: remotes)
+        case .setOption(.gestures, let on):
+            config.gestures = on
+        case .setOption(.screenshot, let on):
+            config.screenshot = on
+        case .setOption(.dockOff, let on):
+            config.keepDockOff = on
+        case .setOption(.toolbarRoom, let on):
+            let choice: FitChoice = on ? .remote(remotes.fallback) : .fullScreen
+            if remotes.choice(for: screen) != choice { config.screens[0].fitRemote = choice.id }
+        case .quit, .quitConflict, .openHost, .allowRecording:
+            break
+        }
+    }
+}

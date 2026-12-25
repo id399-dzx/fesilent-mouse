@@ -3,6 +3,7 @@
 //   --preview-screens                 不等手机连入就把屏建出来（自测）
 //   --check                           打印一行 JSON：授权没有、和谁冲突、装了哪些远控。已授权时退出码为 0
 //   --settings                        打印一行 JSON：现在的设置。开关关着时主程序拿它显示，只读不写
+//   --settings <命令>                 照这条命令（格式和标准输入里的一样）改一项设置，存好再打印。开关关着时主程序这样改
 //   --check-remote / --dump-remote    上游自带的远控兼容自检
 //   --set-mode / --restore-mode / --turn-on    组件自己拉起的短命帮手（见 LaunchMode）
 //   --mirror-onto                     同上，把别的屏临时镜像到手机屏（见 ScreenMirror）
@@ -36,10 +37,31 @@ if arguments == ["--check"] {
     exit(message.trusted ? 0 : 1)
 }
 
-if arguments == ["--settings"] {
+/// 改一项设置，存好了才返回
+func changeSettings(_ line: String, remotes: FitRemotes) -> AppConfig {
+    guard let command = Command.parse(line) else { fail("不认识的命令：\(line)", code: 2) }
+    Log.setSink(FileLogSink(url: paths.logFile, processTag: "设置"))
+    defer { Log.flush() }
+    let devices = Bundle.main.url(forResource: "device-models", withExtension: "json").flatMap { try? DeviceCatalog(contentsOf: $0) }
+    do {
+        let config = try PhoneScreenConfig.change(paths.config, importing: PhoneScreenPaths.snugConfig) {
+            command.change(&$0, devices: devices ?? .empty, remotes: remotes)
+        }
+        Log.info("手机屏没在运行，另外存一项设置：\(line)")
+        return config
+    } catch {
+        Log.error("设置写不进 \(paths.config.path)：\(error)")
+        Log.flush()
+        fail("设置写不进 \(paths.config.path)：\(error.localizedDescription)", code: 3)
+    }
+}
+
+if arguments.first == "--settings", arguments.count <= 2 {
     let message = MainActor.assumeIsolated {
-        let config = PhoneScreenConfig.peek(paths.config, importing: PhoneScreenPaths.snugConfig)
         let remotes = FitRemotes(Remotes.all.map(\.identity), fallback: Remotes.defaultFit)
+        let config = arguments.count == 2
+            ? changeSettings(arguments[1], remotes: remotes)
+            : PhoneScreenConfig.peek(paths.config, importing: PhoneScreenPaths.snugConfig)
         return SettingsMessage(settings: PhoneSettings(config, remotes: remotes, recordingAllowed: CGPreflightScreenCaptureAccess()),
                                lastConnected: LastConnection(PhoneScreenPaths.lastConnection(paths)).at.map { Int($0.timeIntervalSince1970) })
     }

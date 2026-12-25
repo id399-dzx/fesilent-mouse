@@ -4,13 +4,12 @@ import SnugCore
 import Testing
 @testable import PhoneScreenCore
 
-struct PhoneSettingsTests {
-    /// 只在测试里用的远控
-    private let remotes: FitRemotes = {
-        let uu = RemoteIdentity(logName: "UU", displayName: "UU远程", bundleIDs: ["com.netease.uuremote"],
+/// 只在测试里用的远控
+private let uu = RemoteIdentity(logName: "UU", displayName: "UU远程", bundleIDs: ["com.netease.uuremote"],
                                 injector: InjectedEventSource(executableName: "UURemoteServer"), viewport: .fullScreen)
-        return FitRemotes([uu], fallback: uu)
-    }()
+
+struct PhoneSettingsTests {
+    private let remotes = FitRemotes([uu], fallback: uu)
 
     private func settings(_ change: (inout AppConfig) -> Void = { _ in }) -> PhoneSettings {
         var config = PhoneScreenConfig.imported(from: nil)
@@ -87,6 +86,65 @@ struct PhoneSettingsTests {
         #expect(PhoneSettings.stored(width: 540, screen, remotes: remotes) == nil)
         #expect(PhoneSettings.stored(width: 660, screen, remotes: remotes) == 660)
         #expect(PhoneSettings.stored(width: 99_999, screen, remotes: remotes) == settings().resolution?.stops.last?[0], "超出的夹回范围")
+    }
+}
+
+/// 开关关着时组件没在运行，主程序另跑一次 `--settings <命令>`：改的地方要和组件运行时一样
+struct ChangeTests {
+    private let remotes = FitRemotes([uu], fallback: uu)
+    private let devices: DeviceCatalog
+
+    init() throws {
+        devices = try DeviceCatalog(json: Data(#"""
+        {"phone": [{"name": "华为", "models": [{"name": "Mate 70 Pro", "screen": [1316, 2832]}]}],
+         "tablet": [{"name": "Apple", "models": [{"name": "iPad mini", "screen": [1512, 2316], "points": 756}]}],
+         "computer": []}
+        """#.utf8))
+    }
+
+    private func after(_ commands: Command...) -> PhoneSettings {
+        var config = PhoneScreenConfig.imported(from: nil)
+        for command in commands { command.change(&config, devices: devices, remotes: remotes) }
+        return PhoneSettings(config, remotes: remotes, recordingAllowed: true)
+    }
+
+    @Test func 每条命令改的就是那一项() {
+        #expect(after(.setZoom(4)).zoom == 4)
+        #expect(after(.setZoom(9)).zoom == 4, "超出的夹回范围")
+        #expect(after(.setDevice("华为 Mate 70 Pro")).device == "华为 Mate 70 Pro")
+        #expect(after(.setResolution(660)).resolution?.width == 660)
+        #expect(!after(.setOption(.gestures, false)).gestures)
+        #expect(after(.setOption(.screenshot, true)).screenshot)
+        #expect(after(.setOption(.dockOff, true)).dockOff)
+        #expect(after(.setOption(.toolbarRoom, false)).toolbarRoom == false)
+        #expect(after(.setOption(.toolbarRoom, false), .setOption(.toolbarRoom, true)).toolbarRoom == true)
+    }
+
+    @Test func 换型号后分辨率回到默认() {
+        #expect(after(.setResolution(700), .setDevice("华为 Mate 70 Pro")).resolution?.width == 540)
+    }
+
+    @Test func 平板改的是平板那一档字号() {
+        #expect(after(.setZoom(4), .setDevice("Apple iPad mini")).zoom == 0, "手机的级数不带过去")
+        #expect(after(.setDevice("Apple iPad mini"), .setZoom(3)).zoom == 3)
+    }
+
+    @Test func 选回本来就有的那一项不写进文件() {
+        var config = PhoneScreenConfig.imported(from: nil)
+        let before = config
+        for command in [Command.setOption(.toolbarRoom, true), .setResolution(540), .setOption(.gestures, true)] {
+            command.change(&config, devices: devices, remotes: remotes)
+        }
+        #expect(config == before)
+    }
+
+    @Test func 没有的型号和不是设置的命令什么都不动() {
+        var config = PhoneScreenConfig.imported(from: nil)
+        let before = config
+        for command in [Command.setDevice("诺基亚 3310"), .quit, .quitConflict, .openHost, .allowRecording] {
+            command.change(&config, devices: devices, remotes: remotes)
+        }
+        #expect(config == before)
     }
 }
 

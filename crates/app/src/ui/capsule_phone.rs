@@ -3,8 +3,8 @@
 
 use super::super::lamp_paint::{along, gradient_rect, halo, power_icon, ramp, rgb};
 use super::super::phone_ui::{
-    FieldColors, Glow, MAX_ZOOM, ModelPicker, Mood, PhoneAction, Picked, Status, adjustable, glow,
-    interact, label_font, search_field, semibold_font, status, zoom_text,
+    FieldColors, Glow, MAX_ZOOM, ModelPicker, Mood, PhoneAction, Picked, Status, glow, interact,
+    label_font, search_field, semibold_font, status, zoom_text,
 };
 use super::*;
 use crate::phone_models::Model;
@@ -35,9 +35,6 @@ pub(super) fn draw_phone_deck(
     out: &mut ExpandedOut,
 ) {
     let status = status(snapshot);
-    if adjustable(snapshot).is_none() {
-        *picker = None;
-    }
     let mut did = draw_heading(ui, panel, &status, snapshot);
 
     let covered = picker.is_some();
@@ -58,7 +55,8 @@ pub(super) fn draw_phone_deck(
         }
     }
     if covered && let Some(open) = picker {
-        let current = adjustable(snapshot).map_or("", |s| s.device.as_str());
+        let settings = snapshot.settings.as_ref();
+        let current = settings.map_or("", |s| s.device.as_str());
         let picked = ui
             .scope(|ui| {
                 ui.set_opacity(shown);
@@ -154,22 +152,13 @@ fn draw_tiles(
 ) -> Option<Clicked> {
     let [key, text, model] =
         TILE_LEFT.map(|left| Rect::from_min_size(panel.min + Vec2::new(left, TILE_TOP), TILE));
-    let can_change = adjustable(snapshot).is_some();
-    if snapshot.phase == PhonePhase::Off {
-        ui.interact(
-            text.union(model),
-            ui.id().with("phone_locked"),
-            Sense::hover(),
-        )
-        .on_hover_text("打开手机屏后可以改");
-    }
     let settings = snapshot.settings.as_ref();
     let can_switch = live && snapshot.phase != PhonePhase::Unsupported;
     let switched = draw_key(ui, key, status, can_switch, out).then_some(Clicked::Key);
-    let touch = match (can_change, live) {
-        (false, _) => Touch::Locked,
-        (true, false) => Touch::Covered,
-        (true, true) => Touch::Live,
+    let touch = match (settings, live) {
+        (None, _) => Touch::Unknown,
+        (Some(_), false) => Touch::Covered,
+        (Some(_), true) => Touch::Live,
     };
     let zoomed = draw_text_size(ui, text, settings.map(|s| s.zoom), touch).map(Clicked::Zoom);
     let device = settings.map(|s| s.device.as_str());
@@ -183,14 +172,14 @@ enum Touch {
     Live,
     /// 被名单盖着，样子不变
     Covered,
-    /// 现在改不了：像没点亮的灯一样只画轮廓
-    Locked,
+    /// 还没问到现在的设置，或者用不了：像没点亮的灯一样只画轮廓
+    Unknown,
 }
 
 impl Touch {
     /// 字和轮廓的颜色。
     fn ink(self) -> Color32 {
-        if self == Self::Locked {
+        if self == Self::Unknown {
             c_muted()
         } else {
             c_primary()
@@ -351,12 +340,12 @@ fn tile_title(painter: &egui::Painter, rect: Rect, title: &str, ink: Color32) {
 /// 文字大小：上面照现在的大小写一行，下面一小一大两个「A」。返回改成几级。
 fn draw_text_size(ui: &egui::Ui, rect: Rect, zoom: Option<u8>, touch: Touch) -> Option<u8> {
     let painter = ui.painter();
-    let locked = touch == Touch::Locked;
+    let unknown = touch == Touch::Unknown;
     painter.rect_filled(rect, TILE_RADIUS, tile_fill(false));
     tile_title(painter, rect, "文字大小", touch.ink());
 
     let strip = Rect::from_min_size(rect.min + Vec2::new(16.0, 48.0), Vec2::new(176.0, 62.0));
-    if locked {
+    if unknown {
         let inside = egui::StrokeKind::Inside;
         painter.rect_stroke(strip, 16.0, Touch::outline(), inside);
     } else {
@@ -365,7 +354,7 @@ fn draw_text_size(ui: &egui::Ui, rect: Rect, zoom: Option<u8>, touch: Touch) -> 
     let font = FontId::monospace(13.0 + 1.5 * f32::from(zoom.unwrap_or(0)));
     let mut line = egui::text::LayoutJob::default();
     for (text, color) in [("~ % ", rgb(0x7CE3A1)), ("git push", rgb(0xE3E6FA))] {
-        let color = if locked { c_muted() } else { color };
+        let color = if unknown { c_muted() } else { color };
         line.append(text, 0.0, egui::TextFormat::simple(font.clone(), color));
     }
     let line = painter.layout_job(line);
@@ -388,11 +377,7 @@ fn draw_text_size(ui: &egui::Ui, rect: Rect, zoom: Option<u8>, touch: Touch) -> 
         let button = Rect::from_center_size(middle + Vec2::new(x, 0.0), Vec2::splat(48.0));
         let active = touch == Touch::Live && steps.is_some();
         let resp = interact(ui, button, ui.id().with(("phone_zoom", x > 0.0)), active);
-        if locked {
-            painter.circle_stroke(button.center(), 23.2, Touch::outline());
-        } else {
-            round_button(painter, button, active && resp.hovered());
-        }
+        round_button(painter, button, active && resp.hovered());
         let ink = if steps.is_some() {
             touch.ink()
         } else {
@@ -442,7 +427,7 @@ fn draw_model(ui: &egui::Ui, rect: Rect, device: Option<&str>, touch: Touch) -> 
         Vec2::new(17.0, 5.5),
     );
     let (body, line) = match (touch, c_dark()) {
-        (Touch::Locked, _) => (Color32::TRANSPARENT, Touch::outline()),
+        (Touch::Unknown, _) => (Color32::TRANSPARENT, Touch::outline()),
         (_, true) => (rgba(255, 255, 255, 30), Stroke::new(2.6_f32, ink)),
         (_, false) => (Color32::WHITE, Stroke::new(2.6_f32, ink)),
     };
@@ -799,23 +784,45 @@ mod tests {
     }
 
     #[test]
-    fn 关着时文字和型号点不动() {
-        let mut page = Page::new(Phase::Off);
-        for letter in page.screen.all("A") {
-            assert_eq!(page.click_at(letter.center()), None);
+    fn 灯没亮着时文字和型号照样能改() {
+        for phase in [Phase::Off, Phase::Starting, Phase::Failed("原因".into())] {
+            let mut page = Page::new(phase.clone());
+            let larger = page.screen.all("A")[1].center();
+            assert_eq!(
+                page.click_at(larger),
+                Some(PhoneAction::SetZoom(3)),
+                "{phase:?}"
+            );
+            page.search("mate 70");
+            assert_eq!(
+                page.click("华为 Mate 70 Pro"),
+                Some(PhoneAction::SetModel("华为 Mate 70 Pro".into())),
+                "{phase:?}"
+            );
         }
-        assert_eq!(page.click("iPhone 17 Pro Max"), None);
-        assert!(page.picker.is_none());
     }
 
     #[test]
-    fn 名单开着时组件停了就收起() {
+    fn 名单开着时关了灯_照样能选() {
         let mut page = Page::new(Phase::Waiting);
         page.click("iPhone 17 Pro Max");
         page.snapshot.phase = Phase::Off;
         page.frame(vec![]);
         page.frame(vec![]);
-        assert!(page.picker.is_none(), "点了也换不成");
+        assert_eq!(
+            page.click("iPhone 17 Pro"),
+            Some(PhoneAction::SetModel("Apple iPhone 17 Pro".into()))
+        );
+    }
+
+    #[test]
+    fn 还没问到设置时文字和型号点不动() {
+        let mut page = Page::with(Snapshot::default());
+        for letter in page.screen.all("A") {
+            assert_eq!(page.click_at(letter.center()), None);
+        }
+        page.click("手机型号");
+        assert!(page.picker.is_none(), "不知道现在是哪台，换也没处说");
     }
 
     #[test]

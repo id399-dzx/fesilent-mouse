@@ -36,6 +36,17 @@ public enum PhoneScreenConfig {
         return imported(from: try? Data(contentsOf: source))
     }
 
+    /// 组件没在运行时改设置：准备好自己的设置文件，改完存盘，交回改好的
+    @discardableResult
+    public static func change(_ own: URL, importing source: URL, _ change: (inout AppConfig) -> Void) throws -> AppConfig {
+        _ = try prepare(own, importing: source)
+        let before = peek(own, importing: source)
+        var config = before
+        change(&config)
+        if config != before { try JSONFile<AppConfig>(url: own).save(config) }
+        return config
+    }
+
     /// 别处的设置里能沿用的部分；没有、读不懂时就是默认的手机屏
     public static func imported(from data: Data?) -> AppConfig {
         normalized(decoded(data) ?? AppConfig())

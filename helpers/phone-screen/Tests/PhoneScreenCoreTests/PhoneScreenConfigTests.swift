@@ -175,6 +175,43 @@ struct PrepareTests {
         #expect(try Data(contentsOf: own) == Data("{坏".utf8), "坏文件留给真正启动时处理")
     }
 
+    /// 开关关着时改设置
+    @Test func 改一项就存好_别的不动() throws {
+        let root = try folder(); defer { try? FileManager.default.removeItem(at: root) }
+        let own = root.appendingPathComponent("config.json")
+        var ours = PhoneScreenConfig.imported(from: nil)
+        ours.zoomSteps[.phone] = 1
+        ours.gestures = false
+        try JSONEncoder().encode(ours).write(to: own)
+        let changed = try PhoneScreenConfig.change(own, importing: root.appendingPathComponent("none.json")) { $0.zoomSteps[.phone] = 3 }
+        ours.zoomSteps[.phone] = 3
+        #expect(changed == ours)
+        #expect(try load(own) == ours, "下次打开用的就是它")
+    }
+
+    @Test func 还没有自己的设置就先照搬再改() throws {
+        let root = try folder(); defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("snug.json"), own = root.appendingPathComponent("own/config.json")
+        var theirs = AppConfig()
+        theirs.zoomSteps[.phone] = 3
+        try JSONEncoder().encode(theirs).write(to: source)
+        let before = try Data(contentsOf: source), zoom = Data("{}".utf8)
+        try zoom.write(to: root.appendingPathComponent("zoom.json"))
+        try PhoneScreenConfig.change(own, importing: source) { $0.screenshot = true }
+        #expect(try load(own).zoomSteps[.phone] == 3)
+        #expect(try load(own).screenshot)
+        #expect(try Data(contentsOf: source) == before, "Snug 的只读不写")
+        #expect(try Data(contentsOf: root.appendingPathComponent("own/zoom.json")) == zoom, "等真正打开时已经有自己的设置，就不会再带了")
+    }
+
+    @Test func 改了存不进去要报错() throws {
+        let root = try folder(); defer { try? FileManager.default.removeItem(at: root) }
+        try Data().write(to: root.appendingPathComponent("own"))
+        #expect(throws: (any Error).self) {
+            try PhoneScreenConfig.change(root.appendingPathComponent("own/config.json"), importing: root.appendingPathComponent("none.json")) { $0.gestures = false }
+        }
+    }
+
     @Test func 没有原来的设置时用默认() throws {
         let root = try folder(); defer { try? FileManager.default.removeItem(at: root) }
         let own = root.appendingPathComponent("config.json")
