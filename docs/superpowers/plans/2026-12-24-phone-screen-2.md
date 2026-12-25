@@ -114,6 +114,6 @@
 
 ### Task 7: 收尾
 
-- [ ] **Step 1:** 设计稿第 6、9、10 节补实测结果；REQUIREMENTS FR-1103、FR-1105 改成已做的样子。
-- [ ] **Step 2:** `bash scripts/install-local-mac.sh F-1097`；再跑一次 `--phone-screen-preview` 和 `bash scripts/mem-check.sh 600`。
-- [ ] **Step 3:** 推分支，看 CI；给用户一份合在一起的手机测试步骤。
+- [x] **Step 1:** 设计稿第 6、9、10 节补实测结果；REQUIREMENTS FR-1103、FR-1105 改成已做的样子。
+- [x] **Step 2:** `bash scripts/install-local-mac.sh F-1097`；再跑一次 `--phone-screen-preview` 和 `bash scripts/mem-check.sh 600`。
+- [x] **Step 3:** 推分支，看 CI；给用户一份合在一起的手机测试步骤。
