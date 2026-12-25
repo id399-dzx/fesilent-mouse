@@ -19,7 +19,7 @@ mod page_about;
 mod page_controls;
 #[cfg(target_os = "macos")]
 #[path = "page_phone.rs"]
-mod page_phone;
+pub(super) mod page_phone;
 #[path = "page_sharing.rs"]
 mod page_sharing;
 #[path = "page_workspace.rs"]

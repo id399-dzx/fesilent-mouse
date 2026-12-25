@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
+use serde_json::json;
 
 /// 虚拟屏和界面用到的系统接口从 macOS 14 起才有。
 const MIN_OS: u32 = 14;
@@ -70,6 +71,8 @@ pub struct Snapshot {
     pub phase: Phase,
     /// 型号，如「iPhone 17 Pro Max」
     pub device: Option<String>,
+    /// 文字放大几级；组件太旧、没报就是 `None`
+    pub zoom: Option<u8>,
     /// 手机从哪家远控连进来的
     pub remote: Option<String>,
     /// 手机此刻看的就是手机屏
@@ -104,6 +107,12 @@ impl Spec {
         })
     }
 
+    /// 组件自带的型号库。
+    pub fn models(&self) -> Option<PathBuf> {
+        let contents = self.helper.as_ref()?.parent()?.parent()?;
+        Some(contents.join("Resources/device-models.json"))
+    }
+
     fn command(&self, helper: &Path) -> Command {
         let mut command = Command::new(helper);
         command
@@ -129,7 +138,8 @@ fn helper_in_bundle(exe: &Path) -> Option<PathBuf> {
 
 enum Event {
     Enable(bool),
-    QuitConflict,
+    /// 给组件的一条命令；它没在运行就没人收，不攒着
+    Tell(serde_json::Value),
     /// 第几份组件说的一行
     Line(u64, String),
     /// 第几份组件的输出断了，也就是它退出了
@@ -173,7 +183,21 @@ impl PhoneScreen {
 
     /// 请不能一起运行的 App 退出（用户点了「退出 Snug」）。
     pub fn quit_conflict(&self) {
-        let _ = self.events.send(Event::QuitConflict);
+        self.tell(json!({"command": "quitConflict"}));
+    }
+
+    /// 文字放大几级（0…4）。
+    pub fn set_zoom(&self, steps: u8) {
+        self.tell(json!({"command": "setZoom", "value": steps}));
+    }
+
+    /// 换型号，`full` 是「品牌 型号」（见 `phone_models`）。
+    pub fn set_model(&self, full: &str) {
+        self.tell(json!({"command": "setDevice", "model": full}));
+    }
+
+    fn tell(&self, command: serde_json::Value) {
+        let _ = self.events.send(Event::Tell(command));
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -229,7 +253,7 @@ impl Supervisor {
             };
             match event {
                 Some(Event::Enable(on)) => self.enable(on),
-                Some(Event::QuitConflict) => self.send_command("quitConflict"),
+                Some(Event::Tell(command)) => self.send_command(&command),
                 Some(Event::Line(id, line)) => self.line(id, &line),
                 Some(Event::Closed(id)) => self.closed(id),
                 // 丢下 running 就关了它的标准输入，它自己收尾，这里不等
@@ -335,12 +359,12 @@ impl Supervisor {
         });
     }
 
-    fn send_command(&mut self, command: &str) {
+    fn send_command(&mut self, command: &serde_json::Value) {
         let Some(stdin) = self.running.as_mut().and_then(|r| r.stdin.as_mut()) else {
             return;
         };
-        if let Err(error) = writeln!(stdin, r#"{{"command":"{command}"}}"#) {
-            tracing::warn!(target: "mouseshare::phone", %error, command, "给手机屏组件发命令失败");
+        if let Err(error) = writeln!(stdin, "{command}") {
+            tracing::warn!(target: "mouseshare::phone", %error, %command, "给手机屏组件发命令失败");
         }
     }
 
@@ -428,6 +452,7 @@ impl Supervisor {
             *s = Snapshot {
                 phase,
                 device: (!state.device.is_empty()).then_some(state.device),
+                zoom: state.zoom,
                 remote: state.remote,
                 watching: state.watching,
             }
@@ -457,6 +482,8 @@ struct StateLine {
     phase: String,
     #[serde(default)]
     device: String,
+    #[serde(default)]
+    zoom: Option<u8>,
     #[serde(default)]
     remote: Option<String>,
     #[serde(default)]
@@ -547,10 +574,15 @@ pub fn run_preview(spec: &Spec, hold: Duration) -> bool {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+    /// 假组件，照各测试目录里的 `script` 办（为什么共用一个，见文件里的说明）。
+    const HELPER: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/phone-helper.sh"
+    );
 
     /// 算成出错就要等一小时才重启，测试必然等不到。
     const NEVER: Timing = Timing {
@@ -581,21 +613,12 @@ mod tests {
                 NEXT.fetch_add(1, Ordering::Relaxed)
             ));
             std::fs::create_dir_all(&dir).unwrap();
-            let helper = dir.join("helper");
-            std::fs::write(
-                &helper,
-                format!(
-                    "#!/bin/sh\ncd '{}'\necho x >> started\n{script}\n",
-                    dir.display()
-                ),
-            )
-            .unwrap();
-            std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::write(dir.join("script"), format!("echo x >> started\n{script}\n")).unwrap();
             let notified = Arc::new(AtomicUsize::new(0));
             let count = Arc::clone(&notified);
             let phone = PhoneScreen::new(
                 Spec {
-                    helper: Some(helper),
+                    helper: Some(HELPER.into()),
                     data: dir.join("data"),
                     log: dir.join("phone-screen.log"),
                     os_major,
@@ -667,6 +690,49 @@ cat > /dev/null"#
         assert_eq!(snapshot.remote.as_deref(), Some("UU远程"));
         assert!(snapshot.watching);
         assert!(fake.notified.load(Ordering::Relaxed) > before);
+    }
+
+    #[test]
+    fn 状态里带字号_旧组件没报就当不知道() {
+        let fake = Fake::new(&format!(
+            r#"{WAITING}
+while [ ! -e next ]; do sleep 0.02; done
+echo '{{"kind":"state","trusted":true,"phase":"waiting","device":"iPhone Air"}}'
+cat > /dev/null"#
+        ));
+        fake.phone.set_enabled(true);
+        fake.wait("带字号的状态", |f| f.phone.snapshot().zoom == Some(4));
+        std::fs::write(fake.dir.join("next"), "").unwrap();
+        fake.wait("没带字号的状态", |f| {
+            f.phone.snapshot().device.as_deref() == Some("iPhone Air")
+        });
+        assert_eq!(fake.phone.snapshot().zoom, None);
+    }
+
+    #[test]
+    fn 改字号和型号写成命令() {
+        let fake = Fake::new(&format!(
+            "{WAITING}\nread -r a; printf '%s\\n' \"$a\" >> got; read -r b; printf '%s\\n' \"$b\" >> got\ncat > /dev/null"
+        ));
+        fake.phone.set_zoom(1);
+        fake.phone.set_enabled(true);
+        fake.wait("启动", |f| f.phone.snapshot().phase == Phase::Waiting);
+        fake.phone.set_zoom(3);
+        fake.phone.set_model("品牌 \"引号\" 型号");
+        fake.wait("两条命令", |f| f.lines("got") == 2);
+        let got: Vec<serde_json::Value> = std::fs::read_to_string(fake.dir.join("got"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(
+            got,
+            [
+                serde_json::json!({"command": "setZoom", "value": 3}),
+                serde_json::json!({"command": "setDevice", "model": "品牌 \"引号\" 型号"}),
+            ],
+            "组件还没启动时发的那条没人收，不能攒着"
+        );
     }
 
     #[test]
@@ -890,23 +956,18 @@ cat > /dev/null"#
                 std::process::id()
             ));
             std::fs::create_dir_all(&dir).unwrap();
-            let helper = dir.join("helper");
             let script = format!(
-                r#"#!/bin/sh
-cd '{}'
-echo "$1" > arg
+                r#"echo "$1" > arg
 echo "$FESILENT_PHONE_DATA" > data
 echo '{{"kind":"state","trusted":true,"screen":"preparing"}}'
 echo '{{"kind":"state","trusted":true,"screen":"{screen}"}}'
 cat > /dev/null
 exit {cleanup}
-"#,
-                dir.display()
+"#
             );
-            std::fs::write(&helper, script).unwrap();
-            std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::write(dir.join("script"), script).unwrap();
             let spec = Spec {
-                helper: Some(helper),
+                helper: Some(HELPER.into()),
                 data: dir.join("user-data"),
                 log: dir.join("phone-screen.log"),
                 os_major: 26,
@@ -937,7 +998,21 @@ exit {cleanup}
         assert_eq!(helper_in_bundle(&exe), None, "没有就说没有");
         std::fs::create_dir_all(helper.parent().unwrap()).unwrap();
         std::fs::write(&helper, "").unwrap();
-        assert_eq!(helper_in_bundle(&exe), Some(helper));
+        assert_eq!(helper_in_bundle(&exe), Some(helper.clone()));
+        let spec = Spec {
+            helper: Some(helper),
+            data: root.clone(),
+            log: root.clone(),
+            os_major: 26,
+            timing: NEVER,
+        };
+        assert_eq!(
+            spec.models(),
+            Some(
+                root.join("Contents/Helpers/PhoneScreen.app/Contents/Resources/device-models.json")
+            ),
+            "型号库要用组件自己带的那份"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

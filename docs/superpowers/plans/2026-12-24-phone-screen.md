@@ -128,5 +128,5 @@
 - [x] **Step 3:** 屏建好时强制结束主程序，确认组件自己收尾退出；两份组件前后脚启动，确认不会同时管屏。
   - 结果：主程序没了之后 0.4 秒撤屏、1.4 秒退出；后启动的一份等到前一份退出才开始。
   - 没测到：运行中又打开 Snug 时让位（退出码 10）。用户的 Snug 一直开着，不去关它；假组件的测试覆盖了主程序那一侧。
-- [ ] **Step 4:** `bash scripts/verify.sh`，提交，`bash scripts/install-local-mac.sh F-1095`。
+- [x] **Step 4:** `bash scripts/verify.sh`，提交，`bash scripts/install-local-mac.sh F-1095`。
 - [ ] **Step 5:** 请用户退出 Snug、打开开关、用手机试一次。

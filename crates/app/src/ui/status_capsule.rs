@@ -297,6 +297,8 @@ pub(super) struct CapsuleSnapshot {
     pub keep_awake: bool,
     /// 分辨率 / 刷新率 / 方向 / HDR 与待确认的改动。
     pub display_modes: crate::display_settings::DisplayState,
+    /// 手机正在用手机屏时的一句话（只有 Mac 有，F-1096）。
+    pub phone: Option<String>,
 }
 
 /// 胶囊面板回传给 App 执行的动作。

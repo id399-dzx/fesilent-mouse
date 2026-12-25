@@ -551,6 +551,9 @@ struct App {
     /// 手机屏组件（第一次打开开关时创建，F-1095）。
     #[cfg(target_os = "macos")]
     phone_screen: Option<crate::phone_screen::PhoneScreen>,
+    /// 手机屏卡片里展开着的型号名单（F-1096）。
+    #[cfg(target_os = "macos")]
+    phone_picker: Option<views::page_phone::ModelPicker>,
     /// 主窗口自己的下一次唤醒时间：浮层定时器把事件循环叫醒时，主窗口未到期就不重绘。
     main_wake_at: Option<std::time::Instant>,
     gl: Option<Arc<egui_glow::glow::Context>>,
@@ -832,6 +835,8 @@ impl App {
             drop_catcher: None,
             #[cfg(target_os = "macos")]
             phone_screen: None,
+            #[cfg(target_os = "macos")]
+            phone_picker: None,
             main_wake_at: None,
             gl: None,
             egui_glow: None,

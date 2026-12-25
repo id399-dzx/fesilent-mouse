@@ -34,12 +34,19 @@ struct BridgeMessageTests {
         #expect(message.line.split(separator: "\n").count == 1)
     }
 
-    @Test(arguments: [(#"{"command":"quit"}"#, Command.quit), (#"{"command":"quitConflict"}"#, .quitConflict), (#" {"command":"quit","extra":1} "#, .quit)])
+    @Test(arguments: [
+        (#"{"command":"quit"}"#, Command.quit), (#"{"command":"quitConflict"}"#, .quitConflict), (#" {"command":"quit","extra":1} "#, .quit),
+        (#"{"command":"setZoom","value":3}"#, .setZoom(3)),
+        (#"{"command":"setDevice","model":"华为 Mate 70 Pro"}"#, .setDevice("华为 Mate 70 Pro")),
+    ])
     func 认得的命令(line: String, command: Command) {
         #expect(Command.parse(line) == command)
     }
 
-    @Test(arguments: ["", "quit", "{}", #"{"command":"explode"}"#, #"{"command":3}"#, "{坏"])
+    @Test(arguments: [
+        "", "quit", "{}", #"{"command":"explode"}"#, #"{"command":3}"#, "{坏",
+        #"{"command":"setZoom"}"#, #"{"command":"setZoom","value":"3"}"#, #"{"command":"setDevice"}"#, #"{"command":"setDevice","value":3}"#,
+    ])
     func 不认识的命令忽略(line: String) {
         #expect(Command.parse(line) == nil)
     }

@@ -22,6 +22,7 @@ type CGDisplayConfigRef = *mut c_void;
 unsafe extern "C" {
     fn CGGetActiveDisplayList(max: u32, displays: *mut CGDirectDisplayID, count: *mut u32) -> i32;
     fn CGDisplayIsBuiltin(display: CGDirectDisplayID) -> u32;
+    fn CGDisplayVendorNumber(display: CGDirectDisplayID) -> u32;
     fn CGDisplayCopyDisplayMode(display: CGDirectDisplayID) -> CGDisplayModeRef;
     fn CGDisplayCopyAllDisplayModes(
         display: CGDirectDisplayID,
@@ -55,6 +56,9 @@ unsafe extern "C" {
 /// kCGConfigurePermanently：与「系统设置 › 显示器」一样，重启后仍保持。
 const CONFIGURE_PERMANENTLY: u32 = 2;
 
+/// 手机屏组件给自己的屏写的厂商号（上游 `ScreenSpec.vendorID`，'SN'）。
+const PHONE_SCREEN_VENDOR: u32 = 0x534E;
+
 #[derive(Default)]
 pub struct MacDisplayModes;
 
@@ -84,7 +88,20 @@ fn displays() -> Vec<CGDirectDisplayID> {
     if unsafe { CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count) } != 0 {
         return Vec::new();
     }
-    ids[..count as usize].to_vec()
+    // SAFETY: 只读查询。
+    without_phone_screens(ids[..count as usize].to_vec(), |id| unsafe {
+        CGDisplayVendorNumber(id)
+    })
+}
+
+/// 手机屏的分辨率跟着手机走，由组件自己管：不列出来，别的显示器也不会因为它改名（F-1096）。
+fn without_phone_screens(
+    ids: Vec<CGDirectDisplayID>,
+    vendor: impl Fn(CGDirectDisplayID) -> u32,
+) -> Vec<CGDirectDisplayID> {
+    ids.into_iter()
+        .filter(|&id| vendor(id) != PHONE_SCREEN_VENDOR)
+        .collect()
 }
 
 /// 遍历某块屏所有可用于桌面的模式（含 HiDPI 缩放档）；`visit` 返回 true 时停止并保留该模式的引用计数给调用方使用。
@@ -221,6 +238,17 @@ impl DisplayModes for MacDisplayModes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 手机屏不当成显示器列出来() {
+        // 1 是普通显示器，2 是手机屏，3 查不到厂商
+        let vendor = |id: CGDirectDisplayID| match id {
+            1 => 0x10AC,
+            2 => 0x534E,
+            _ => u32::MAX,
+        };
+        assert_eq!(without_phone_screens(vec![1, 2, 3], vendor), [1, 3]);
+    }
 
     #[test]
     #[ignore = "真机只读：打印本机各显示器的当前模式与可选模式数"]

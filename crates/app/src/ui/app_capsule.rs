@@ -224,8 +224,13 @@ impl App {
             .as_ref()
             .map(|s| s.snapshot())
             .unwrap_or_default();
+        #[cfg(target_os = "macos")]
+        let phone = views::page_phone::capsule_line(&self.phone_snapshot());
+        #[cfg(not(target_os = "macos"))]
+        let phone = None;
         status_capsule::CapsuleSnapshot {
             display_modes,
+            phone,
             dark,
             mode: cfg.capsule_mode,
             edge: cfg.capsule_edge,

@@ -63,8 +63,19 @@ final class HelperDelegate: NSObject, NSApplicationDelegate {
             quitFlow.userQuit()
         case .quitConflict:
             Conflicts.quit()
+        case .setZoom(let steps):
+            controller.setZoomSteps(steps, for: phone?.device.kind.zoomGroup ?? .phone)
+        case .setDevice(let name):
+            guard let phone, let model = controller.state.devices.model(id: name) else {
+                Log.warn("型号库里没有「\(name)」，型号没改")
+                return
+            }
+            controller.setScreenDevice(phone.id, DeviceChoice(model))
         }
     }
+
+    /// 只管一块屏
+    private var phone: ScreenConfig? { controller.state.config.screens.first }
 
     // MARK: 开始与让位
 
@@ -120,7 +131,7 @@ final class HelperDelegate: NSObject, NSApplicationDelegate {
 
     private var message: StateMessage {
         let state = controller.state
-        let device = state.config.screens.first?.device
+        let device = phone?.device
         let screen: StateMessage.Screen = switch state.desks.desks[.phone]?.screen ?? .off {
         case .off: .off
         case .preparing: .preparing

@@ -28,6 +28,8 @@ mod layout_profiles;
 mod logging;
 mod nearby;
 #[cfg(target_os = "macos")]
+mod phone_models;
+#[cfg(target_os = "macos")]
 mod phone_screen;
 mod record;
 mod selftest;

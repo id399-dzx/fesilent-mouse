@@ -65,17 +65,32 @@ private func jsonLine(_ value: some Encodable) -> String {
     return (try? encoder.encode(value)).map { String(decoding: $0, as: UTF8.self) } ?? "{}"
 }
 
-public enum Command: String, Equatable, Sendable {
+public enum Command: Equatable, Sendable {
     /// 放回窗口、撤掉屏再退出
     case quit
     /// 请不能一起用的 App 退出
     case quitConflict
+    /// 字号默认放大几级
+    case setZoom(Int)
+    /// 换型号，给的是型号库里的全名（品牌 型号）
+    case setDevice(String)
 
-    private struct Line: Decodable { let command: String }
+    private struct Line: Decodable {
+        let command: String
+        let value: Int?
+        let model: String?
+    }
 
-    /// 不认识的命令返回 nil：新版主程序多说的话，旧组件不理会就行
+    /// 不认识的、缺了东西的命令返回 nil：新版主程序多说的话，旧组件不理会就行
     public static func parse(_ line: String) -> Command? {
-        (try? JSONDecoder().decode(Line.self, from: Data(line.utf8))).flatMap { Command(rawValue: $0.command) }
+        guard let line = try? JSONDecoder().decode(Line.self, from: Data(line.utf8)) else { return nil }
+        switch line.command {
+        case "quit": return .quit
+        case "quitConflict": return .quitConflict
+        case "setZoom": return line.value.map(Command.setZoom)
+        case "setDevice": return line.model.map(Command.setDevice)
+        default: return nil
+        }
     }
 }
 
