@@ -254,3 +254,6 @@
 | F-1087 | Mac 一穿到 Windows 就被收回、两边光标同时动：Windows 钩子未随自家注入更新位移基准，被控时轻碰本机鼠标即算出整段位移而误收回；落点被夹到对端屏幕角时落进四角死区，推不回来。修复：注入移动同步更新基准；两端落点移出四角死区 | 待真机验证 |
 | F-1089 | 贴边 1 像素来回漂移仍会累积蓄力误穿（复盘新写的穿屏场景矩阵当场发现；F-1077 只防住 >2 像素抖动）：背离清零阈值 2.0 → 0.5（任何 ≥1 像素背离即清零）；新增 crates/core/tests/crossing_matrix.rs 两机互连场景矩阵 8 格，变异检验覆盖 F-1077 / F-1086 / F-1087 | 待真机验证 |
 | F-1090 | 2026-12 复盘（二）沉淀：docs/RETRO-2026-12-B.md；CLAUDE.md §7；verify.sh 本机查整个工作区的 Windows 目标（zig）、任务编号检查 scripts/check-task-ids.py；PR 模板；Skill cross-machine-feature §5a；TECH-REVIEW B-23；FESILENT-UI 入口清单 | 已完成 |
+| F-1091 | 官网：按选定的方向一「边界」做成静态网页 site/（左黑右白两台电脑，首屏可把分界线推弯、光标过到另一边；手机与窄屏改成上下；键盘、减少动态效果、关掉脚本都能用；字体子集随站自带）；scripts/site.py 检查链接、文件、下载版本与缺字并接入 verify.sh。正式公开前要办的事见 site/README.md | 已完成 |
+| F-1092 | 官网放到 Vercel，网址 mouse.fesilent.com：页面改用新网址（canonical、og:url、完整的分享图地址），site/vercel.json 设缓存并暂不让搜索引擎收录，.vercelignore 排除说明文件；site.py 检查分享图是完整网址且文件在 | 已完成（2026-12-23 上线，暂不让搜索引擎收录；国内网络的打开速度待用户实测） |
+| F-1093 | 适配 Rust 1.101.0 的新检查：CI 每次装最新稳定版，2026-12-24 起 clippy 要求 transfers.rs 的下载进度改用 then_some，main 和所有 PR 的 Windows 检查都会失败。只改一行写法，行为不变 | 已完成 |

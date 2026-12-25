@@ -320,7 +320,7 @@ impl TransferCenter {
                     done += u128::from(entry.transferred.min(entry.total));
                 }
             }
-            (total != 0).then(|| (done as f64 / total as f64) as f32)
+            (total != 0).then_some((done as f64 / total as f64) as f32)
         })
     }
 

@@ -26,6 +26,7 @@ step() {
   fi
 }
 
+step "官网（链接、文件、版本、字体）" python3 scripts/site.py check
 step "格式（cargo fmt --check）" cargo fmt --all -- --check
 step "严格 clippy（含测试代码）" cargo clippy --workspace --all-targets --keep-going --locked -- -D warnings
 
