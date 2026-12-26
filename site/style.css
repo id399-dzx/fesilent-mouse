@@ -325,6 +325,16 @@ h1 {
 }
 .pill text { fill: #000; font-size: 46px; font-weight: 700; }
 
+/* ---------- 手机屏：同一个窗口，左边是线稿，到了手机上铺满 ---------- */
+
+.phone .half { display: flex; flex-direction: column; justify-content: space-between; gap: 48px; min-height: clamp(660px, 48.6vw, 940px); }
+.phone .r { --hand: clamp(190px, 17.4vw, 330px); padding-right: calc(var(--gut) + var(--hand) + 32px); }
+.phone .r .h { white-space: nowrap; }
+.window { width: min(100%, 36vw); }
+.window text { font-size: 17px; font-weight: 500; }
+.hand { position: absolute; right: var(--gut); top: 50%; width: var(--hand); transform: translateY(-50%); }
+.hand text { font-size: 31px; font-weight: 500; }
+
 /* ---------- 配对码 ---------- */
 
 .safe .half { display: flex; flex-direction: column; justify-content: space-between; gap: 40px; min-height: clamp(720px, 57vw, 1060px); }
@@ -397,6 +407,10 @@ footer .l a { color: #fff; text-decoration: underline; text-underline-offset: .2
   .stage p { font-size: 12px; }
   .foot.l { grid-column: 1 / -1; padding: 52px var(--gut) 56px; }
   .foot.r { display: none; }
+
+  .phone .r { padding-right: var(--gut); }
+  .window { width: min(100%, 460px); }
+  .hand { position: static; width: 208px; transform: none; }
 
   .battery { --wide: min(620px, 100vw - 2 * var(--gut)); --tall: calc(var(--wide) * .1736); }
   .battery .l { padding-bottom: calc(var(--tall) + 96px); }

@@ -43,8 +43,8 @@
 <h1>鼠标推过去，<br>就到另一台电脑。</h1>
 <p class="lead"><span>一套键盘鼠标，</span><span>同时用 Windows 和 Mac。</span><span>复制的内容和文件，</span><span>也跟着过去。</span></p>
 <button class="hint" type="button" hidden><span class="by-mouse"><span>把鼠标推到边上，</span><span>再用点力</span></span><span class="by-touch"><span>按住光标，</span><span>推到另一边</span></span></button>
-<div class="start"><a class="btn" href="https://github.com/id399-dzx/fesilent-mouse/releases/download/v0.2.4/FesilentMouse-Setup-0.2.4-x64.exe" data-then="win">下载 Windows 版</a></div>
-<div class="start"><a class="btn" href="https://github.com/id399-dzx/fesilent-mouse/releases/download/v0.2.4/FesilentMouse-0.2.4-macOS-arm64.dmg" data-then="mac">下载 Mac 版</a></div>
+<div class="start"><a class="btn" href="https://github.com/id399-dzx/fesilent-mouse/releases/download/v0.2.5/FesilentMouse-Setup-0.2.5-x64.exe" data-then="win">下载 Windows 版</a></div>
+<div class="start"><a class="btn" href="https://github.com/id399-dzx/fesilent-mouse/releases/download/v0.2.5/FesilentMouse-0.2.5-macOS-arm64.dmg" data-then="mac">下载 Mac 版</a></div>
 </div>
 
 <div class="states" aria-hidden="true"><span class="state l">正在控制这台</span><span class="state r">正在控制这台</span></div>
@@ -122,6 +122,22 @@
 </svg>
 </section>
 
+<section class="split phone" id="phone">
+<div class="half l">
+<h2 class="h">Mac 上的窗口，<span class="vh">铺满手机。</span></h2>
+<svg class="window" viewBox="0 0 520 320" role="img" aria-label="Mac 上的一个终端窗口，字很小" fill="none" stroke="#fff" stroke-width="2"><rect x="1" y="1" width="518" height="318" rx="16"/><path d="M1 44H519"/><circle cx="26" cy="23" r="6"/><circle cx="48" cy="23" r="6"/><circle cx="70" cy="23" r="6"/><g fill="#fff" stroke="none"><text x="24" y="80">% git push</text><text x="24" y="106">main -&gt; main</text><path d="M24 120H33V136H24Z"/></g></svg>
+<p>手机用远程软件连上 Mac，Mac 就多出一块和手机一样大的屏幕。点开哪个窗口，哪个就铺满，字也跟着放大。</p>
+</div>
+<div class="half r">
+<p class="h" aria-hidden="true">铺满手机。</p>
+<div class="say">
+<p>单指滑是滚动，长按是右键。断开以后，窗口回到原来的地方。</p>
+<p>UU远程、CrossDesk、连连控、RustDesk、ToDesk 都能用，画面由它们传，手势各家略有不同。要 macOS 14 或更新。</p>
+</div>
+<svg class="hand" viewBox="0 0 250 540" role="img" aria-label="同一个窗口铺满手机，字放大了"><rect width="250" height="540" rx="46"/><rect x="9" y="9" width="232" height="522" rx="37" fill="#5b5bff"/><rect x="88" y="21" width="74" height="21" rx="10.5"/><g fill="#fff"><text x="26" y="102">% git push</text><text x="26" y="142">main -&gt; main</text><path d="M26 164H42V192H26ZM88 514H162V518H88Z"/></g></svg>
+</div>
+</section>
+
 <section class="split safe" id="safe">
 <div class="half l">
 <h2 class="h">两边数字一样，<span class="vh">才连得上。</span></h2>
@@ -151,14 +167,14 @@
 <h2 class="h">两台都装上，<span class="vh">就能连起来。</span></h2>
 <p>连着同一个局域网，两边都打开，会自动找到对方。</p>
 <h3>Windows</h3>
-<div class="file"><a class="btn" href="https://github.com/id399-dzx/fesilent-mouse/releases/download/v0.2.4/FesilentMouse-Setup-0.2.4-x64.exe">下载 Windows 版</a><span>Windows 10 / 11，x64，5.2 MB</span></div>
+<div class="file"><a class="btn" href="https://github.com/id399-dzx/fesilent-mouse/releases/download/v0.2.5/FesilentMouse-Setup-0.2.5-x64.exe">下载 Windows 版</a><span>Windows 10 / 11，x64，5.6 MB</span></div>
 <p>安装不需要管理员权限。第一次打开时如果提示「Windows 已保护你的电脑」，点「更多信息」，再点「仍要运行」。弹出防火墙提示时，点允许。</p>
 </div>
 <div class="half r" id="mac">
 <p class="h" aria-hidden="true">就能连起来。</p>
 <p>没找到也不要紧，填上对方的 IP 地址一样能连。</p>
 <h3>Mac</h3>
-<div class="file"><a class="btn" href="https://github.com/id399-dzx/fesilent-mouse/releases/download/v0.2.4/FesilentMouse-0.2.4-macOS-arm64.dmg">下载 Mac 版</a><span>Apple 芯片，7.5 MB</span></div>
+<div class="file"><a class="btn" href="https://github.com/id399-dzx/fesilent-mouse/releases/download/v0.2.5/FesilentMouse-0.2.5-macOS-arm64.dmg">下载 Mac 版</a><span>Apple 芯片，9.5 MB</span></div>
 <p>打开后拖进「应用程序」。提示无法验证开发者时，到「系统设置」的「隐私与安全性」里点「仍要打开」，再勾选「辅助功能」。</p>
 <p>Mac 默认只接收控制。想用 Mac 的键盘鼠标去控制另一台，到「使用偏好」里把控制方式改成「双向互控」。</p>
 </div>
@@ -167,7 +183,7 @@
 </main>
 
 <footer class="split">
-<div class="half l">Fesilent Mouse 是 <a href="https://github.com/Yujay-Z/MouseShare">Yujay-Z/MouseShare</a> 的 Fork</div>
+<div class="half l">Fesilent Mouse 是 <a href="https://github.com/Yujay-Z/MouseShare">Yujay-Z/MouseShare</a> 的 Fork，手机屏源自 <a href="https://github.com/zephyr4123/snug">Snug</a></div>
 <div class="half r"><a href="https://github.com/id399-dzx/fesilent-mouse">GitHub</a><a href="https://github.com/id399-dzx/fesilent-mouse/releases">更新日志</a><a href="https://github.com/id399-dzx/fesilent-mouse/issues">反馈问题</a><span><span>Windows 是 Microsoft 的商标，</span><span>Mac 是 Apple 的商标</span></span></div>
 </footer>
 
