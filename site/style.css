@@ -1,5 +1,5 @@
 /* 整页就是两台电脑：左黑右白，一条分界线从头到尾。
-   紫色只给「被带过去的东西」：光标、文件、对应到的按键。 */
+   紫色只给「被带过去的东西」：光标、文件、对应到的按键、铺满手机的窗口。 */
 
 @font-face {
   font-family: Archivo;
@@ -9,7 +9,7 @@
 }
 @font-face {
   font-family: "Noto Sans SC";
-  src: url(assets/fonts/noto-sans-sc.woff2?v=8ee6d33d) format("woff2");
+  src: url(assets/fonts/noto-sans-sc.woff2?v=aa64c04a) format("woff2");
   font-weight: 400 900;
   font-display: swap;
 }
@@ -106,7 +106,6 @@ kbd {
 
 .hero {
   --seam-y: min(72.7%, 100% - 212px); /* 鼓包的中心：再矮的窗口也不压到下载按钮 */
-  --squeeze: 1; /* 鼓包压扁多少，main.js 也读它 */
   position: relative;
   isolation: isolate;
   overflow: hidden;
@@ -128,7 +127,6 @@ kbd {
   pointer-events: none;
 }
 .seam { transform-origin: 0 0; }
-.seam path { transform: scaleY(var(--squeeze)); }
 .arrow {
   width: 48px;
   height: 72px;
@@ -164,16 +162,16 @@ kbd {
 .links a:last-child { margin-right: calc(-1 * clamp(8px, 1.3vw, 20px)); }
 h1 {
   grid-column: 1 / -1;
-  margin: clamp(12px, 5.4 * var(--vh), 84px) var(--gut) 0;
-  font-size: clamp(38px, min(10.55vw, 18 * var(--vh)), 260px);
-  line-height: 1.12;
+  margin: clamp(8px, 2.6 * var(--vh), 40px) var(--gut) 0;
+  font-size: clamp(66px, min(13.2vw, 21.2 * var(--vh)), 320px);
+  line-height: 1.1;
   font-weight: 900;
   letter-spacing: -.02em;
   white-space: nowrap;
 }
 .lead {
   max-width: calc(440px + 2 * var(--gut));
-  margin-top: clamp(20px, 5.4 * var(--vh), 72px);
+  margin-top: clamp(18px, 4 * var(--vh), 56px);
   padding: 0 var(--gut);
   font-size: 20px;
   line-height: 1.7;
@@ -182,8 +180,9 @@ h1 {
 .lead span, .hint span span, .limit li span, .mapping li span span, footer span span { display: inline-block; }
 .hint {
   position: absolute;
-  left: calc(50% + 164px);
+  left: calc(50% + 134px);
   top: var(--seam-y);
+  width: 152px;
   transform: translateY(-50%);
   padding: 12px;
   border: 0;
@@ -218,6 +217,19 @@ h1 {
 .hero[data-side="L"] .state.r,
 .hero[data-side="R"] .state.l { visibility: hidden; }
 
+/* 右边是手机，「正在控制这台」放到按钮上面 */
+.state.r { justify-content: flex-start; transform: translateY(-64px); }
+
+/* 第三块屏：Mac 的窗口铺满手机 */
+.handset {
+  position: absolute;
+  right: var(--gut);
+  bottom: 48px;
+  height: min(80.9%, 50.6vw);
+  aspect-ratio: 336 / 728;
+  pointer-events: none;
+}
+
 /* 光标换成那只紫色箭头；到了链接和按钮上，还给系统自己的手形 */
 .hero.held { cursor: none; }
 .hero.held a, .hero.held button { cursor: pointer; }
@@ -235,7 +247,7 @@ h1 {
   flex-direction: column;
   justify-content: space-between;
   gap: 48px;
-  min-height: clamp(760px, 59vw, 1080px);
+  min-height: clamp(700px, 51vw, 960px);
 }
 .keys { display: flex; gap: 12px; font-size: 26px; }
 .keys kbd { width: 84px; height: 84px; }
@@ -243,29 +255,29 @@ h1 {
 .clip .r .keys { justify-content: flex-end; }
 .say { display: grid; gap: 20px; }
 
-.carry { --doc: clamp(236px, 23.6vw, 460px); position: absolute; inset: 0; pointer-events: none; }
+.carry { --doc: clamp(210px, 19.4vw, 400px); position: absolute; inset: 0; pointer-events: none; }
 .carry div { position: absolute; inset: 0 50% 0 0; overflow: hidden; }
 .carry .to { inset: 0 0 0 50%; }
-.carry svg { position: absolute; top: 96px; width: var(--doc); }
+.carry svg { position: absolute; top: 88px; width: var(--doc); }
 .carry .from svg { right: calc(var(--doc) / -2); }
 .carry .to svg { left: calc(var(--doc) / -2); }
 
 /* ---------- 拖文件 ---------- */
 
-.drag .half { min-height: clamp(620px, 50vw, 960px); }
+.drag .half { min-height: clamp(540px, 38.5vw, 800px); }
 .drag .r { display: flex; flex-direction: column; justify-content: space-between; }
 .trail, .landed { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
 .trail { mix-blend-mode: difference; }
 
 /* ---------- 按键对应 ---------- */
 
-.mapping .half { padding: 88px var(--gut) 56px; }
+.mapping .half { padding: 64px var(--gut) 40px; }
 .mapping .h .cmd { display: inline-block; width: .86em; height: .86em; vertical-align: -.08em; stroke-width: 2.9; }
 .mapping li { display: grid; grid-template-columns: var(--halves); }
 .mapping li div { --near: clamp(32px, 4.4vw, 64px); display: flex; align-items: center; gap: 32px; padding: 14px var(--gut); }
 .mapping li .l { justify-content: space-between; padding-right: var(--near); }
 .mapping li .r { padding-left: var(--near); }
-.mapping li:last-child div { padding-bottom: 88px; }
+.mapping li:last-child div { padding-bottom: 64px; }
 .mapping li span { color: var(--soft); }
 .mapping li kbd {
   flex: none;
@@ -292,7 +304,7 @@ h1 {
 .sizes { display: grid; grid-template-columns: 34.84fr 65.16fr; }
 .sizes > * { --cm: 1.0244vw; min-width: 0; }
 @supports (width: 1cqw) { .sizes > * { --cm: 1.0244cqw; } }
-.title { padding: 72px var(--gut) 24px; }
+.title { padding: 56px var(--gut) 16px; }
 .title.l { padding-right: 0; white-space: nowrap; }
 .stage { position: relative; height: calc(var(--cm) * 33.6 + 128px); }
 .screen {
@@ -309,12 +321,12 @@ h1 {
 .monitor { left: 0; width: calc(var(--cm) * 59.8); height: calc(var(--cm) * 33.6); border-left: 0; justify-content: flex-end; }
 .stage svg { position: absolute; left: 0; top: 56px; width: calc(var(--cm) * 59.8); height: calc(var(--cm) * 33.6); overflow: visible; }
 .stage p { position: absolute; left: calc(var(--cm) * 9.6); top: calc(56px + var(--cm) * 5.4); transform: translateY(-50%); font-size: 16px; line-height: 1.4; color: var(--soft); }
-.foot { padding: 0 32px 72px var(--gut); }
+.foot { padding: 0 32px 56px var(--gut); }
 .foot p { max-width: 22em; color: var(--soft); text-wrap: pretty; }
 
 /* ---------- 电量 ---------- */
 
-.battery .half { display: flex; flex-direction: column; justify-content: space-between; gap: 48px; min-height: clamp(660px, 48.6vw, 940px); }
+.battery .half { display: flex; flex-direction: column; justify-content: space-between; gap: 48px; min-height: clamp(560px, 39.4vw, 800px); }
 .pill {
   position: absolute;
   left: 50%;
@@ -327,7 +339,7 @@ h1 {
 
 /* ---------- 手机屏：同一个窗口，左边是线稿，到了手机上铺满 ---------- */
 
-.phone .half { display: flex; flex-direction: column; justify-content: space-between; gap: 48px; min-height: clamp(660px, 48.6vw, 940px); }
+.phone .half { display: flex; flex-direction: column; justify-content: space-between; gap: 48px; min-height: clamp(620px, 45vw, 880px); }
 .phone .r { --hand: clamp(190px, 17.4vw, 330px); padding-right: calc(var(--gut) + var(--hand) + 32px); }
 .phone .r .h { white-space: nowrap; }
 .window { width: min(100%, 36vw); }
@@ -335,23 +347,34 @@ h1 {
 .hand { position: absolute; right: var(--gut); top: 50%; width: var(--hand); transform: translateY(-50%); }
 .hand text { font-size: 31px; font-weight: 500; }
 
+/* ---------- 五家远程软件：左边是名字，右边是怎么进手机屏 ---------- */
+
+.remotes .half { padding: 72px var(--gut) 28px; }
+.remotes li { display: grid; grid-template-columns: var(--halves); }
+.remotes li > * { display: flex; align-items: center; min-height: 84px; padding: 18px var(--gut); }
+.remotes li + li > * { border-top: 1px solid var(--rule); }
+.remotes li:last-child > * { padding-bottom: 58px; }
+.remotes b { font-size: clamp(24px, 2.5vw, 44px); line-height: 1.2; font-weight: 800; letter-spacing: -.02em; }
+.remotes li span { font-size: 19px; line-height: 1.55; text-wrap: pretty; }
+
 /* ---------- 配对码 ---------- */
 
-.safe .half { display: flex; flex-direction: column; justify-content: space-between; gap: 40px; min-height: clamp(720px, 57vw, 1060px); }
+.safe .half { display: flex; flex-direction: column; justify-content: space-between; gap: 40px; min-height: clamp(620px, 47.5vw, 920px); }
 .code { font-size: clamp(120px, 18.6vw, 340px); line-height: .84; font-weight: 800; letter-spacing: -.04em; font-variant-numeric: tabular-nums; }
 
 /* ---------- 能做 / 不做 ---------- */
 
-.limit .half { padding-bottom: 88px; }
+.limit .half { padding-block: 64px 48px; }
 .limit ul { margin-top: 36px; font-size: 19px; line-height: 1.6; }
 .limit li { padding: 18px 0; border-top: 1px solid var(--rule); }
 
 /* ---------- 下载 ---------- */
 
-.get .half { padding: 88px var(--gut) 80px; border-top: 1px solid var(--rule); }
+.get .half { padding: 72px var(--gut) 64px; border-top: 1px solid var(--rule); }
 .get .half p:not(.h) { max-width: 27em; margin-top: 20px; }
+.get h2 + p { min-height: 3.5em; } /* 两边说明长短不一，Windows 和 Mac 仍对齐 */
 h3 {
-  margin-top: clamp(56px, 6.2vw, 112px);
+  margin-top: clamp(56px, 5.6vw, 96px);
   font-size: clamp(68px, 8.6vw, 164px);
   line-height: 1;
   font-weight: 800;
@@ -370,6 +393,11 @@ footer .l a { color: #fff; text-decoration: underline; text-underline-offset: .2
   .file { flex-direction: column; align-items: flex-start; }
 }
 
+/* 分界线和手机之间放不下提示时就不写，照样能推 */
+@media (max-width: 1279.98px) {
+  .hint { display: none; }
+}
+
 /* ---------- 窄屏：左右改成上下，首屏的分界线仍然竖着 ---------- */
 
 @media (max-width: 999.98px) {
@@ -378,6 +406,7 @@ footer .l a { color: #fff; text-decoration: underline; text-underline-offset: .2
   .narrow { display: block; }
 
   .lead { padding-right: 16px; }
+  .handset { height: min(60%, 48vw); }
 
   .clip .r .keys { justify-content: flex-start; }
   .clip .l { padding-bottom: 206px; }
@@ -390,6 +419,12 @@ footer .l a { color: #fff; text-decoration: underline; text-underline-offset: .2
 
   .trail, .landed { display: none; }
   .drag .narrow { width: 150px; margin: 28px 0; }
+
+  .remotes .half { padding-block: 56px 24px; }
+  .remotes li > * { padding-block: 14px; }
+  .remotes li .l { padding-right: 12px; }
+  .remotes li .r { padding-left: 16px; font-size: 15px; }
+  .remotes li:last-child > * { padding-bottom: 40px; }
 
   .mapping .half { padding-block: 56px; }
   .mapping li div { flex-direction: column; align-items: flex-start; gap: 10px; }
@@ -419,21 +454,29 @@ footer .l a { color: #fff; text-decoration: underline; text-underline-offset: .2
 }
 
 @media (max-width: 639.98px) {
-  .hero { --seam-y: min(66%, 100% - 250px); --squeeze: .68; }
+  /* --line 是说明文字的字号，--head 是导航、标题和说明一共多高。
+     手机图用剩下的高度，最矮 240px；再矮的窗口就把首屏撑高，不压到字 */
+  .hero {
+    --seam-y: min(66%, 100% - 250px);
+    --line: clamp(15px, 4.5vw, 18px);
+    --head: calc(102px + 41.8vw + 3.4 * var(--line));
+    height: max(var(--head) + 394px, min(100 * var(--vh), 1200px));
+  }
+  h1 { margin-top: 4px; font-size: 19vw; }
+  /* 手机首屏放不下推分界线的动作：右边就是那台手机 */
+  .seam { display: none; }
+  .handset { bottom: 138px; height: min(84.5vw, 329px, 100% - var(--head) - 154px); }
+  .arrow { transform: translate(-64px, -36px); }
   .wide { display: none; }
   .ink nav { height: 80px; }
   .logo { gap: 10px; font-size: clamp(15px, 4.3vw, 17px); }
   .logo svg { width: 26px; height: 24px; }
   .ink { padding-bottom: 64px; }
-  .lead { grid-column: 1 / -1; padding: 0 var(--gut); font-size: clamp(15px, 4.5vw, 18px); }
-  /* 提示和「正在控制这台」同一行，各占一边，光标过去就对调 */
-  .hint { inset: auto auto 36px 50%; width: 50%; padding: 12px 8px 12px 20px; transform: translateY(50%); font-size: 14px; line-height: 20px; }
-  .hero[data-side="R"] .hint { left: 0; padding-left: var(--gut); }
+  .lead { grid-column: 1 / -1; margin-top: 18px; padding: 0 var(--gut); font-size: var(--line); }
   .start { padding-right: 8px; }
   .start + .start { padding-left: 20px; }
   .states { inset: auto 0 20px; height: 32px; }
   .state { justify-content: flex-start; font-size: 14px; }
-  .state.r { padding-left: 20px; }
 }
 
 @media (max-width: 359.98px) {

@@ -1,9 +1,12 @@
 // 首屏的「边界」：鼠标推过去，分界线先被顶弯，再用点力，光标就到另一台。
-// 没有脚本或系统设了「减少动态效果」时，页面停在 HTML / CSS 画好的静止画面，内容不受影响。
+// 没有脚本、系统设了「减少动态效果」，或窗口窄到只剩手机首屏时，
+// 停在 HTML / CSS 画好的静止画面，内容不受影响。
 (() => {
   'use strict';
 
   const still = matchMedia('(prefers-reduced-motion: reduce)');
+  const small = matchMedia('(max-width: 639.98px)'); // 和 style.css 的手机首屏同一条界
+  const calm = () => still.matches || small.matches;
 
   // 点下载：浏览器照常下载，页面同时翻到那台电脑的安装说明。
   for (const link of document.querySelectorAll('a[data-then]')) {
@@ -23,7 +26,7 @@
 
   const BODY = 58; // 光标本身的宽度：它的右边碰到分界线就开始顶
   const LIFT = 72; // 手指会挡住光标，触屏时把光标画在手指上方
-  const HALF = 88; // 鼓包的半高（窄屏按 --squeeze 压扁）
+  const HALF = 88; // 鼓包的半高
 
   let side = 'L'; // 光标现在在哪台
   let point = null; // 正在推的指针（视口坐标）；null 表示没人在推
@@ -43,14 +46,13 @@
   function measure() {
     if (size) return size;
     const { width, height } = hero.getBoundingClientRect();
-    const half = HALF * (parseFloat(getComputedStyle(hero).getPropertyValue('--squeeze')) || 1);
     size = {
       mid: width / 2,
       restY: parseFloat(getComputedStyle(seam).top),
       restBulge: Math.min(118, width * 0.3),
       limit: Math.min(170, width * 0.36),
-      top: half * 2,
-      bottom: height - half * 1.9,
+      top: HALF * 2,
+      bottom: height - HALF * 1.9,
     };
     return size;
   }
@@ -158,7 +160,7 @@
   }
 
   function track(e) {
-    if (still.matches) return;
+    if (calm()) return;
     demo = null;
     begin();
     const lift = e.pointerType === 'mouse' ? 0 : LIFT;
@@ -194,7 +196,7 @@
   // 键盘（或点一下提示文字）也能看它过去：替你推一次。
   let demo = null;
   hint.addEventListener('click', (e) => {
-    if (still.matches || (point && e.detail > 0)) return; // 鼠标点的，自己已经推过来了
+    if (calm() || (point && e.detail > 0)) return; // 鼠标点的，自己已经推过来了
     begin();
     const g = measure();
     const from = { x, y };
@@ -217,23 +219,22 @@
     requestAnimationFrame(push);
   });
 
+  const flat = curve.getAttribute('d');
   const offer = () => {
-    hint.hidden = still.matches;
-    if (still.matches && bulge !== null) {
-      // 中途打开「减少动态效果」：回到静止画面。
-      cancelAnimationFrame(raf);
-      raf = 0;
-      demo = null;
-      release();
-      side = 'L';
-      hero.dataset.side = 'L';
-      bulge = measure().restBulge;
-      middle = measure().restY;
-      x = restX(measure());
-      y = middle - 36;
-      paint(measure());
-    }
+    hint.hidden = calm();
+    if (!calm() || bulge === null) return;
+    // 中途打开「减少动态效果」，或把窗口拖窄：回到样式表画好的静止画面。
+    cancelAnimationFrame(raf);
+    raf = last = speed = 0;
+    demo = bulge = null;
+    release();
+    side = hero.dataset.side = 'L';
+    hero.classList.remove('live');
+    curve.setAttribute('d', flat);
+    curve.removeAttribute('fill');
+    seam.style.transform = arrow.style.transform = '';
   };
   still.addEventListener('change', offer);
+  small.addEventListener('change', offer);
   offer();
 })();
