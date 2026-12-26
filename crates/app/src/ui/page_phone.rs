@@ -362,7 +362,8 @@ impl Face {
                 ("开着", "点一下关掉")
             }
             PhonePhase::NeedsPermission => ("还没授权", "给了「辅助功能」权限，窗口才能铺满手机屏"),
-            PhonePhase::Conflict(other) => (&*format!("{other} 正在运行"), "两个不能一起用"),
+            PhonePhase::Clearing(other) => (&*format!("正在关掉 {other}"), "它和手机屏不能一起用"),
+            PhonePhase::Conflict(other) => (&*format!("{other} 关不掉"), "它和手机屏不能一起用"),
             PhonePhase::Failed(reason) => ("没开起来", &**reason),
         };
         let (name, hint) = (name.to_owned(), hint.to_owned());
@@ -407,7 +408,7 @@ fn pill(snapshot: &Snapshot) -> (Color32, &'static str) {
     match &snapshot.phase {
         PhonePhase::Off => (QUIET, "手机屏关着"),
         PhonePhase::Unsupported => (QUIET, "手机屏用不了"),
-        PhonePhase::Starting => (READY, "正在打开"),
+        PhonePhase::Starting | PhonePhase::Clearing(_) => (READY, "正在打开"),
         PhonePhase::Waiting | PhonePhase::Reconnecting => (READY, "手机未连接"),
         PhonePhase::Connected if snapshot.watching => (IN_USE, "手机正在使用"),
         PhonePhase::Connected => (IN_USE, "手机连进来了"),
@@ -1463,10 +1464,10 @@ mod tests {
     #[test]
     fn 开不起来时灯上说原因_下面是该做的那一步() {
         let mut page = Page::new(PhonePhase::Conflict("Snug".into()));
-        assert!(page.screen.shows("Snug 正在运行") && page.screen.shows("两个不能一起用"));
-        assert_eq!(page.click("退出 Snug"), Some(PhoneAction::QuitConflict));
+        assert!(page.screen.shows("Snug 关不掉") && page.screen.shows("它和手机屏不能一起用"));
+        assert_eq!(page.click("强制关闭"), Some(PhoneAction::ForceQuitConflict));
         assert_eq!(
-            page.click("Snug 正在运行"),
+            page.click("Snug 关不掉"),
             Some(PhoneAction::Enable(false)),
             "点灯还是关掉"
         );
@@ -1480,14 +1481,25 @@ mod tests {
     }
 
     #[test]
-    fn 点了退出马上变成正在退出_再点也不会把灯关掉() {
+    fn 正在关掉snug时只说一声_没有要点的() {
+        let mut page = Page::new(PhonePhase::Clearing("Snug".into()));
+        assert!(page.screen.shows("正在关掉 Snug") && page.screen.shows("它和手机屏不能一起用"));
+        assert!(!page.screen.shows("强制关闭"));
+        page.wait(60);
+        assert_eq!(page.glow.warm, 0.0, "没有要用户做的事，灯不变色");
+        let shut = page.click("正在关掉 Snug");
+        assert_eq!(shut, Some(PhoneAction::Enable(false)), "等不及也能关");
+    }
+
+    #[test]
+    fn 点了强制关闭马上变成正在关闭_再点也不会把灯关掉() {
         // 窄的时候按钮叠在躺着的灯上
         for area in [AREA, Vec2::new(640.0, 430.0)] {
             let mut page = Page::sized(PhonePhase::Conflict("Snug".into()), area);
             page.snapshot.asked = true;
             page.wait(1);
-            assert!(!page.screen.shows("退出 Snug"), "{area}");
-            assert_eq!(page.click("正在退出…"), None, "{area}");
+            assert!(!page.screen.shows("强制关闭"), "{area}");
+            assert_eq!(page.click("正在关闭…"), None, "{area}");
         }
     }
 
@@ -1788,7 +1800,7 @@ mod tests {
         ] {
             let area = Vec2::new(w, h);
             let page = Page::sized(PhonePhase::Conflict("Snug".into()), area);
-            let on_lamp = ["Snug 正在运行", "两个不能一起用", "退出 Snug"];
+            let on_lamp = ["Snug 关不掉", "它和手机屏不能一起用", "强制关闭"];
             for text in on_lamp.into_iter().chain(["iPhone 17 Pro Max", "截图键"]) {
                 assert!(page.screen.shows(text), "{area}：没画「{text}」");
             }
@@ -1811,7 +1823,7 @@ mod tests {
     fn 默认大小的窗口不用滚动() {
         for area in [Vec2::new(920.0, 590.0), AREA] {
             let page = Page::sized(PhonePhase::Conflict("Snug".into()), area);
-            for text in ["给工具栏留位置", "程序坞留在 Mac", "退出 Snug"] {
+            for text in ["给工具栏留位置", "程序坞留在 Mac", "强制关闭"] {
                 let bottom = page.screen.find(text).bottom();
                 assert!(bottom + 20.0 < area.y, "{area}：「{text}」到了 {bottom}");
             }

@@ -26,7 +26,7 @@ pub(super) enum PhoneAction {
     /// 分辨率换成这么宽的那一档，见 `Resolution::stops`
     SetResolution(u32),
     SetOption(Toggle, bool),
-    QuitConflict,
+    ForceQuitConflict,
     GrantPermission,
     /// 去给截图要的录屏权限
     AllowRecording,
@@ -121,11 +121,15 @@ pub(super) fn status(snapshot: &phone_screen::Snapshot) -> Status {
             "需要「辅助功能」权限，才能让窗口铺满手机屏。".into(),
             Some(Fix::new(PhoneAction::GrantPermission, "去授权")),
         ),
+        PhonePhase::Clearing(name) => {
+            let detail = format!("正在关掉 {name}，它和手机屏不能一起用。");
+            plain("稍等几秒", &detail)
+        }
         PhonePhase::Conflict(name) => todo(
-            format!("{name} 正在运行，两个不能一起用。"),
+            format!("{name} 关不掉，它和手机屏不能一起用。"),
             Some(
-                Fix::new(PhoneAction::QuitConflict, format!("退出 {name}"))
-                    .or_doing(snapshot, "正在退出…"),
+                Fix::new(PhoneAction::ForceQuitConflict, "强制关闭")
+                    .or_doing(snapshot, "正在关闭…"),
             ),
         ),
         PhonePhase::Failed(reason) => Status {
@@ -176,6 +180,7 @@ pub(super) fn listening(phase: &PhonePhase) -> bool {
         | PhonePhase::Connected
         | PhonePhase::Reconnecting
         | PhonePhase::NeedsPermission
+        | PhonePhase::Clearing(_)
         | PhonePhase::Conflict(_) => true,
         PhonePhase::Off
         | PhonePhase::Unsupported
@@ -392,6 +397,7 @@ fn preview_snapshot() -> Option<phone_screen::Snapshot> {
         "blink" if seconds % 2 == 0 => PhonePhase::Waiting,
         "picking" | "entering" | "connected" => PhonePhase::Connected,
         "reconnecting" => PhonePhase::Reconnecting,
+        "clearing" => PhonePhase::Clearing("Snug".into()),
         "conflict" | "quitting" => PhonePhase::Conflict("Snug".into()),
         "permission" => PhonePhase::NeedsPermission,
         "failed" => PhonePhase::Failed("手机屏组件反复退出，请到「关于与诊断」导出诊断包".into()),
@@ -503,7 +509,7 @@ impl App {
             PhoneAction::SetResolution(width) => phone.set_resolution(width),
             PhoneAction::SetOption(option, on) => phone.set_option(option, on),
             PhoneAction::AllowRecording => phone.allow_recording(),
-            PhoneAction::QuitConflict => phone.quit_conflict(),
+            PhoneAction::ForceQuitConflict => phone.force_quit_conflict(),
             PhoneAction::OpenHost => phone.open_host(),
             PhoneAction::Enable(_) | PhoneAction::GrantPermission => {}
         }
@@ -547,6 +553,11 @@ mod tests {
             assert_eq!(said(&at(phase)), (Mood::On, title, detail.to_owned()));
         };
         on(PhonePhase::Starting, "正在打开…", "几秒就好。");
+        on(
+            PhonePhase::Clearing("Snug".into()),
+            "稍等几秒",
+            "正在关掉 Snug，它和手机屏不能一起用。",
+        );
         on(
             PhonePhase::Waiting,
             "手机随时可以连",
@@ -613,8 +624,8 @@ mod tests {
         assert_eq!(
             fix(&at(PhonePhase::Conflict("Snug".into()))),
             (
-                "Snug 正在运行，两个不能一起用。".into(),
-                Some(Fix::new(PhoneAction::QuitConflict, "退出 Snug"))
+                "Snug 关不掉，它和手机屏不能一起用。".into(),
+                Some(Fix::new(PhoneAction::ForceQuitConflict, "强制关闭"))
             )
         );
         assert_eq!(
@@ -636,7 +647,13 @@ mod tests {
             ("这台 Mac 没装 UU远程，手机连不进来。".into(), None),
             "没装就没有可打开的"
         );
-        for phase in [PhonePhase::Off, PhonePhase::Waiting, PhonePhase::Connected] {
+        let clearing = PhonePhase::Clearing("Snug".into());
+        for phase in [
+            PhonePhase::Off,
+            clearing,
+            PhonePhase::Waiting,
+            PhonePhase::Connected,
+        ] {
             assert_eq!(status(&at(phase.clone())).fix, None, "{phase:?}");
         }
     }
@@ -655,7 +672,7 @@ mod tests {
         };
         assert_eq!(
             busy(at(PhonePhase::Conflict("Snug".into()))),
-            doing("正在退出…")
+            doing("正在关闭…")
         );
         let mut waiting = at(PhonePhase::Waiting);
         waiting.host.state = HostState::Closed;

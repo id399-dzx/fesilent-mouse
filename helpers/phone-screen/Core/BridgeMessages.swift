@@ -52,13 +52,15 @@ public struct StateMessage: Codable, Equatable, Sendable {
     public var watching: Bool
     /// 正在运行、不能一起用的 App
     public var conflict: String?
+    /// 已经请它退出，还在等；关不掉就是 false
+    public var closing: Bool
     public var host: Host
     /// 上次手机连进来的时间（Unix 秒）
     public var lastConnected: Int?
     public var settings: PhoneSettings
 
     public init(trusted: Bool, phase: Phase, controllers: [String], remote: String?, screen: Screen, entering: Bool, watching: Bool,
-                conflict: String?, host: Host, lastConnected: Int?, settings: PhoneSettings) {
+                conflict: String?, closing: Bool, host: Host, lastConnected: Int?, settings: PhoneSettings) {
         self.trusted = trusted
         self.phase = phase
         self.controllers = controllers
@@ -67,6 +69,7 @@ public struct StateMessage: Codable, Equatable, Sendable {
         self.entering = entering
         self.watching = watching
         self.conflict = conflict
+        self.closing = closing
         self.host = host
         self.lastConnected = lastConnected
         self.settings = settings
@@ -118,8 +121,8 @@ private func jsonLine(_ value: some Encodable) -> String {
 public enum Command: Equatable, Sendable {
     /// 放回窗口、撤掉屏再退出
     case quit
-    /// 请不能一起用的 App 退出
-    case quitConflict
+    /// 不能一起用的 App 请不走，用户让强制关闭
+    case forceQuitConflict
     /// 字号默认放大几级
     case setZoom(Int)
     /// 换型号，给的是型号库里的全名（品牌 型号）
@@ -148,7 +151,7 @@ public enum Command: Equatable, Sendable {
         guard let line = try? JSONDecoder().decode(Line.self, from: Data(line.utf8)) else { return nil }
         switch line.command {
         case "quit": return .quit
-        case "quitConflict": return .quitConflict
+        case "forceQuitConflict": return .forceQuitConflict
         case "setZoom": return line.value.map(Command.setZoom)
         case "setDevice": return line.model.map(Command.setDevice)
         case "setResolution": return line.value.map(Command.setResolution)

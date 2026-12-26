@@ -36,7 +36,7 @@ pub struct Timing {
     quit: Duration,
     /// `--settings` 最多等这么久，平时约 25 毫秒
     answer: Duration,
-    /// 按了「退出 Snug」「打开 UU远程」最多等这么久；还没办成就把按钮还回来，好再按一次
+    /// 按了「强制关闭」「打开 UU远程」最多等这么久；还没办成就把按钮还回来，好再按一次
     patience: Duration,
 }
 
@@ -62,7 +62,9 @@ pub enum Phase {
     Starting,
     /// 本软件还没有辅助功能权限
     NeedsPermission,
-    /// 不能一起运行的 App（名字）
+    /// 正在关掉不能一起运行的 App（名字）
+    Clearing(String),
+    /// 它关不掉
     Conflict(String),
     /// 等手机连入
     Waiting,
@@ -157,7 +159,7 @@ pub struct Snapshot {
     pub watching: bool,
     /// 手机连着，或手机屏还没撤掉：这段时间 Mac 不向外穿屏
     pub occupied: bool,
-    /// 按了「退出 Snug」「打开 UU远程」，正在办
+    /// 按了「强制关闭」「打开 UU远程」，正在办
     pub asked: bool,
 }
 
@@ -297,9 +299,9 @@ impl PhoneScreen {
         let _ = self.events.send(Event::Enable(on));
     }
 
-    /// 请不能一起运行的 App 退出（用户点了「退出 Snug」）。
-    pub fn quit_conflict(&self) {
-        self.ask(json!({"command": "quitConflict"}));
+    /// 不能一起运行的 App 请不走，强制关闭它。
+    pub fn force_quit_conflict(&self) {
+        self.ask(json!({"command": "forceQuitConflict"}));
     }
 
     /// 文字放大几级（0…4）。
@@ -638,6 +640,7 @@ impl Supervisor {
         let occupied = matches!(state.phase.as_str(), "connected" | "reconnecting")
             || matches!(state.screen.as_str(), "preparing" | "ready");
         let phase = match (&state.conflict, state.trusted, state.phase.as_str()) {
+            (Some(name), ..) if state.closing => Phase::Clearing(name.clone()),
             (Some(name), ..) => Phase::Conflict(name.clone()),
             (None, false, _) => Phase::NeedsPermission,
             (None, true, _) if state.screen == "failed" => {
@@ -696,6 +699,7 @@ struct StateLine {
     entering: bool,
     watching: bool,
     conflict: Option<String>,
+    closing: bool,
 }
 
 /// `--settings` 印的一行。
@@ -1149,7 +1153,7 @@ fi"#
         let fake = Fake::new(&saving());
         fake.phone.open_host();
         fake.phone.allow_recording();
-        fake.phone.quit_conflict();
+        fake.phone.force_quit_conflict();
         std::thread::sleep(Duration::from_millis(150));
         assert_eq!(fake.lines("started"), 0);
         assert!(!fake.phone.snapshot().asked, "没人在办");
@@ -1316,6 +1320,10 @@ fi"#
                 Phase::Conflict("Snug".into()),
             ),
             (
+                r#"{"kind":"state","trusted":false,"phase":"connected","conflict":"Snug","closing":true}"#,
+                Phase::Clearing("Snug".into()),
+            ),
+            (
                 r#"{"kind":"state","trusted":false,"phase":"connected"}"#,
                 Phase::NeedsPermission,
             ),
@@ -1409,7 +1417,7 @@ fi"#
         fake.wait("第四份", |f| f.phone.snapshot().phase == Phase::Waiting);
     }
 
-    /// 报一行「Snug 正在运行」
+    /// 报一行「Snug 关不掉」
     fn conflict(zoom: u8) -> String {
         format!(
             r#"echo '{{"kind":"state","trusted":true,"conflict":"Snug","settings":{{"zoom":{zoom}}}}}'"#
@@ -1417,7 +1425,7 @@ fi"#
     }
 
     #[test]
-    fn 请冲突的app退出_它真退了才算办完() {
+    fn 强制关闭冲突的app_它真退了才算办完() {
         let fake = Fake::new(&format!(
             "{}\nread line\necho \"$line\" > got\n{}\nwhile [ ! -e gone ]; do sleep 0.02; done\n{WAITING}\ncat > /dev/null",
             conflict(1),
@@ -1428,7 +1436,7 @@ fi"#
             f.phone.snapshot().phase == Phase::Conflict("Snug".into())
         });
         assert!(!fake.phone.snapshot().asked, "还没按");
-        fake.phone.quit_conflict();
+        fake.phone.force_quit_conflict();
         fake.wait("正在办", |f| f.told.lock().unwrap().asked);
         fake.wait("它又说了一句别的", |f| {
             f.phone.snapshot().settings.is_some_and(|s| s.zoom == 3)
@@ -1441,7 +1449,7 @@ fi"#
         assert!(!fake.phone.snapshot().asked);
         assert_eq!(
             commands(&fake, "got"),
-            [serde_json::json!({"command": "quitConflict"})]
+            [serde_json::json!({"command": "forceQuitConflict"})]
         );
     }
 
@@ -1479,7 +1487,7 @@ fi"#
         });
         for _ in 0..2 {
             let before = fake.notified.load(Ordering::Relaxed);
-            fake.phone.quit_conflict();
+            fake.phone.force_quit_conflict();
             // 说一次「正在办」，到点再说一次「没办成」
             fake.wait("说了两次", |f| {
                 f.notified.load(Ordering::Relaxed) >= before + 2
@@ -1507,7 +1515,7 @@ fi"#
         fake.phone.set_zoom(1);
         fake.wait("两条都收到了", |f| f.lines("got") == 2);
         assert!(!fake.phone.snapshot().asked, "那个按钮不是它");
-        fake.phone.quit_conflict();
+        fake.phone.force_quit_conflict();
         fake.wait("正在办", |f| f.phone.snapshot().asked);
         fake.phone.set_enabled(false);
         fake.wait("关了", |f| f.phone.snapshot().phase == Phase::Off);

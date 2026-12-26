@@ -97,7 +97,7 @@ extension Command {
         case .setOption(.toolbarRoom, let on):
             let choice: FitChoice = on ? .remote(remotes.fallback) : .fullScreen
             if remotes.choice(for: screen) != choice { config.screens[0].fitRemote = choice.id }
-        case .quit, .quitConflict, .openHost, .allowRecording:
+        case .quit, .forceQuitConflict, .openHost, .allowRecording:
             break
         }
     }

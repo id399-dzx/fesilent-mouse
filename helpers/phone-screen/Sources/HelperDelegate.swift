@@ -27,6 +27,8 @@ final class HelperDelegate: NSObject, NSApplicationDelegate {
     private let launchedAt = Date()
     private var panels: ScreenPanels?
     private var conflictWatch: AppWatch?
+    private var eviction = Eviction()
+    private var evicting: Timer?
     private var termSource: (any DispatchSourceSignal)?
     private var started = false
     private var yielding = false
@@ -69,8 +71,8 @@ final class HelperDelegate: NSObject, NSApplicationDelegate {
         switch command {
         case .quit:
             quitFlow.userQuit()
-        case .quitConflict:
-            Conflicts.quit()
+        case .forceQuitConflict:
+            Conflicts.forceQuit()
         case .setZoom(let steps):
             controller.setZoomSteps(steps, for: phone?.device.kind.zoomGroup ?? .phone)
         case .setDevice(let name):
@@ -112,13 +114,8 @@ final class HelperDelegate: NSObject, NSApplicationDelegate {
 
     private func startWhenClear() {
         guard !started, !controller.state.quitting else { return }
-        // 自测时手机没连着，Snug 这时不建屏也不管手势，不用等它退出
-        own.conflict = preview ? nil : Conflicts.running
-        if let conflict = own.conflict {
-            // 它退出时 conflictsChanged 会再来
-            Log.warn("\(conflict) 正在运行，等它退出再开始")
-            return
-        }
+        // 自测时手机没连着，Snug 这时不建屏也不管手势，不用关它；它退出时 conflictsChanged 会再来
+        guard preview || evictConflicts() else { return }
         guard lock.acquire() else {
             guard Date().timeIntervalSince(launchedAt) < Self.lockTimeout else {
                 Log.error("上一份组件 \(Int(Self.lockTimeout)) 秒还没退出，放弃")
@@ -136,16 +133,39 @@ final class HelperDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func conflictsChanged() {
-        guard !preview else { return }
-        if started, let name = Conflicts.running {
-            // 手机屏已经在管了又打开了它：两边会各建各的屏、把一次滑动翻译成两次。放回窗口退出，新的一份等它退出再开始
-            Log.warn("\(name) 开始运行，收尾让位")
-            own.conflict = name
-            yielding = true
-            quitFlow.userQuit()
-        } else {
-            startWhenClear()
+        guard !preview, !controller.state.quitting else { return }
+        if started { _ = evictConflicts() } else { startWhenClear() }
+    }
+
+    /// 关掉不能一起运行的 App，返回此刻是不是一个都没有了。还有的话每秒来看一次，直到走了或者关不掉
+    private func evictConflicts() -> Bool {
+        let name = Conflicts.running
+        let step = eviction.look(Conflicts.pids, now: ProcessInfo.processInfo.systemUptime)
+        if let conflict = own.conflict, step == .clear { Log.info("\(conflict) 已退出") }
+        own.conflict = name
+        own.closing = step == .ask || step == .wait
+        guard own.closing else {
+            evicting?.invalidate()
+            evicting = nil
+            if step == .giveUp { conflictStays(name ?? "") }
+            return step == .clear
         }
+        if step == .ask { Conflicts.quit() }
+        if evicting == nil {
+            evicting = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated { self?.conflictsChanged() }
+            }
+        }
+        return false
+    }
+
+    /// 请不走。手机屏还没开始就等用户强制关闭；已经在管了的话，两边会各建各的屏、把一次滑动翻译成两次，
+    /// 只能放回窗口退出，新的一份等它走了再开始
+    private func conflictStays(_ name: String) {
+        Log.error("\(name) 过了 \(Int(Eviction.patience)) 秒还没退出\(started ? "，收尾让位" : "，等用户强制关闭")")
+        guard started else { return }
+        yielding = true
+        quitFlow.userQuit()
     }
 
     // MARK: 告诉主程序
@@ -179,7 +199,7 @@ final class HelperDelegate: NSObject, NSApplicationDelegate {
         case .reconnecting: .reconnecting
         }
         return StateMessage(trusted: state.accessibilityTrusted, phase: phase, controllers: state.controllers, remote: state.remoteName,
-                            screen: screen, entering: entry.moving, watching: state.watchedScreen != nil, conflict: own.conflict,
+                            screen: screen, entering: entry.moving, watching: state.watchedScreen != nil, conflict: own.conflict, closing: own.closing,
                             host: own.host, lastConnected: own.lastConnected.map { Int($0.timeIntervalSince1970) },
                             settings: PhoneSettings(state.config, remotes: state.fitRemotes, recordingAllowed: state.screenRecordingTrusted))
     }

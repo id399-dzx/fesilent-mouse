@@ -9,6 +9,8 @@ import SnugCore
 final class HelperState {
     /// 正在运行、不能一起用的 App
     var conflict: String?
+    /// 已经请它退出，还在等
+    var closing = false
     private(set) var host = Hosts.current
     private(set) var lastConnected: Date?
 

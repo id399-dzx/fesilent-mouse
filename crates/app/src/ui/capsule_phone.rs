@@ -696,6 +696,7 @@ mod tests {
             Phase::Starting,
             Phase::Waiting,
             Phase::Connected,
+            Phase::Clearing("Snug".into()),
             Phase::Conflict("Snug".into()),
             Phase::Failed("原因".into()),
         ] {
@@ -840,8 +841,8 @@ mod tests {
         assert!(page.screen.shows("还差一步"));
         assert_eq!(page.click("打开 UU远程"), Some(PhoneAction::OpenHost));
         assert_eq!(
-            Page::new(Phase::Conflict("Snug".into())).click("退出 Snug"),
-            Some(PhoneAction::QuitConflict)
+            Page::new(Phase::Conflict("Snug".into())).click("强制关闭"),
+            Some(PhoneAction::ForceQuitConflict)
         );
         assert_eq!(
             Page::new(Phase::NeedsPermission).click("去授权"),
@@ -850,12 +851,12 @@ mod tests {
     }
 
     #[test]
-    fn 点了退出马上变成正在退出_不能再点() {
+    fn 点了强制关闭马上变成正在关闭_不能再点() {
         let mut page = Page::new(Phase::Conflict("Snug".into()));
         page.snapshot.asked = true;
         page.frame(vec![]);
-        assert!(!page.screen.shows("退出 Snug"));
-        assert_eq!(page.click("正在退出…"), None);
+        assert!(!page.screen.shows("强制关闭"));
+        assert_eq!(page.click("正在关闭…"), None);
     }
 
     #[test]

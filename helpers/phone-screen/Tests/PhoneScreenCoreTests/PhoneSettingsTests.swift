@@ -141,7 +141,7 @@ struct ChangeTests {
     @Test func 没有的型号和不是设置的命令什么都不动() {
         var config = PhoneScreenConfig.imported(from: nil)
         let before = config
-        for command in [Command.setDevice("诺基亚 3310"), .quit, .quitConflict, .openHost, .allowRecording] {
+        for command in [Command.setDevice("诺基亚 3310"), .quit, .forceQuitConflict, .openHost, .allowRecording] {
             command.change(&config, devices: devices, remotes: remotes)
         }
         #expect(config == before)
