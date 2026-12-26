@@ -39,7 +39,7 @@ public struct PhoneSettings: Codable, Equatable, Sendable {
     public var screenshot: Bool
     /// 截图要的录屏权限给了没有（开着截图键时才准）
     public var recordingAllowed: Bool
-    /// 画面给远控的工具栏留出位置；关掉就铺满整屏。原生比例的机型本来就不用留，没有这一项
+    /// 画面给远控的工具栏留出位置；关掉就铺满整屏。原生比例的机型、工具栏浮在画面上的远控本来就不用留，没有这一项
     public var toolbarRoom: Bool?
     /// 程序坞不移到手机屏上
     public var dockOff: Bool
@@ -62,7 +62,8 @@ public struct PhoneSettings: Codable, Equatable, Sendable {
         self.init(device: screen.device.title, zoom: config.zoomSteps[screen.device.kind.zoomGroup],
                   resolution: ScreenPlan.resolution(of: screen, remotes: remotes).map { Resolution($0, stored: screen.baseWidth) },
                   gestures: config.gestures, screenshot: config.screenshot, recordingAllowed: recordingAllowed,
-                  toolbarRoom: ScreenPlan.adaptsToRemote(screen) ? remotes.choice(for: screen) != .fullScreen : nil, dockOff: config.keepDockOff)
+                  toolbarRoom: ScreenPlan.adaptsToRemote(screen) && remotes.choices.contains(.fullScreen)
+                      ? remotes.choice(for: screen) != .fullScreen : nil, dockOff: config.keepDockOff)
     }
 
     /// 主程序选的宽度该往配置里存什么：默认那一档存 nil，超出范围的夹回来

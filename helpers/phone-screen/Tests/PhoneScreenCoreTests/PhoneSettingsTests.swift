@@ -1,15 +1,14 @@
 // 设置怎么报给主程序：分辨率有哪几档、画面适配选了什么
 import Foundation
+import RemoteUU
 import SnugCore
 import Testing
 @testable import PhoneScreenCore
 
-/// 只在测试里用的远控
-private let uu = RemoteIdentity(logName: "UU", displayName: "UU远程", bundleIDs: ["com.netease.uuremote"],
-                                injector: InjectedEventSource(executableName: "UURemoteServer"), viewport: .fullScreen)
+private let uu = UURemote.identity
 
 struct PhoneSettingsTests {
-    private let remotes = FitRemotes([uu], fallback: uu)
+    private let remotes = FitRemotes(following: uu)
 
     private func settings(_ change: (inout AppConfig) -> Void = { _ in }) -> PhoneSettings {
         var config = PhoneScreenConfig.imported(from: nil)
@@ -91,7 +90,7 @@ struct PhoneSettingsTests {
 
 /// 开关关着时组件没在运行，主程序另跑一次 `--settings <命令>`：改的地方要和组件运行时一样
 struct ChangeTests {
-    private let remotes = FitRemotes([uu], fallback: uu)
+    private let remotes = FitRemotes(following: uu)
     private let devices: DeviceCatalog
 
     init() throws {
@@ -148,32 +147,6 @@ struct ChangeTests {
     }
 }
 
-struct HostTests {
-    private func app(_ name: String, installed: Bool, running: Bool) -> StateMessage.Host.Candidate {
-        .init(name: name, installed: installed, running: running)
-    }
-
-    @Test func 有一家开着就是它() {
-        let host = StateMessage.Host.pick([app("UU远程", installed: true, running: false), app("CrossDesk", installed: true, running: true)])
-        #expect(host == .init(name: "CrossDesk", state: .running))
-    }
-
-    @Test func 装了没开的说名字() {
-        let host = StateMessage.Host.pick([app("UU远程", installed: false, running: false), app("CrossDesk", installed: true, running: false)])
-        #expect(host == .init(name: "CrossDesk", state: .closed))
-    }
-
-    @Test func 一家都没装就推荐第一家() {
-        let host = StateMessage.Host.pick([app("UU远程", installed: false, running: false), app("CrossDesk", installed: false, running: false)])
-        #expect(host == .init(name: "UU远程", state: .missing))
-    }
-
-    @Test func 只有后台进程在也算开着() {
-        // 退了主界面、后台还在，手机照样连得进来，不能说它没打开
-        #expect(StateMessage.Host.pick([app("UU远程", installed: true, running: true)]).state == .running)
-    }
-}
-
 struct LastConnectionTests {
     private let file = FileManager.default.temporaryDirectory.appendingPathComponent("last-connection-\(UUID().uuidString).json")
     private let noon = Date(timeIntervalSince1970: 1_798_200_000)
@@ -182,20 +155,40 @@ struct LastConnectionTests {
         defer { try? FileManager.default.removeItem(at: file) }
         var last = LastConnection(file)
         #expect(last.at == nil)
-        last.note(connected: true, now: noon)
+        last.note(connected: true, remote: "ToDesk", now: noon)
         #expect(last.at == noon)
         #expect(LastConnection(file).at == noon)
+        #expect(LastConnection(file).remote == "ToDesk", "下次先按它准备")
+    }
+
+    @Test func 旧版只记了时间也读得出来() throws {
+        defer { try? FileManager.default.removeItem(at: file) }
+        try Data(#"{"at":1798200000}"#.utf8).write(to: file)
+        #expect(LastConnection(file).at == noon)
+        #expect(LastConnection(file).remote == nil)
+    }
+
+    @Test func 连着期间换了一家也记下() {
+        // 15 秒内从另一家连回来算同一次远程
+        defer { try? FileManager.default.removeItem(at: file) }
+        var last = LastConnection(file)
+        last.note(connected: true, remote: "UU远程", now: noon)
+        last.note(connected: true, remote: "CrossDesk", now: noon + 60)
+        #expect(last.remote == "CrossDesk" && LastConnection(file).remote == "CrossDesk")
+        #expect(last.at == noon, "时间还是这次开始时的")
+        last.note(connected: true, remote: nil, now: noon + 61)
+        #expect(last.remote == "CrossDesk", "一时没认出来不算换")
     }
 
     @Test func 连着期间不改时间_断开重连才算下一次() {
         defer { try? FileManager.default.removeItem(at: file) }
         var last = LastConnection(file)
-        last.note(connected: true, now: noon)
-        last.note(connected: true, now: noon + 60)
+        last.note(connected: true, remote: "ToDesk", now: noon)
+        last.note(connected: true, remote: "ToDesk", now: noon + 60)
         #expect(last.at == noon, "一直连着，还是那一次")
-        last.note(connected: false, now: noon + 90)
+        last.note(connected: false, remote: nil, now: noon + 90)
         #expect(last.at == noon, "断开不算连接")
-        last.note(connected: true, now: noon + 120)
+        last.note(connected: true, remote: "ToDesk", now: noon + 120)
         #expect(last.at == noon + 120)
     }
 
@@ -204,7 +197,7 @@ struct LastConnectionTests {
         try Data("{坏".utf8).write(to: file)
         var last = LastConnection(file)
         #expect(last.at == nil)
-        last.note(connected: true, now: noon)
+        last.note(connected: true, remote: "ToDesk", now: noon)
         #expect(LastConnection(file).at == noon)
         for name in try FileManager.default.contentsOfDirectory(atPath: file.deletingLastPathComponent().path)
         where name.hasPrefix(file.deletingPathExtension().lastPathComponent) {

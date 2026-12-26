@@ -422,3 +422,18 @@ fn windows锁定时顶着边推_坐标越界也说明原因() {
         Some(BlockedCrossing::Locked)
     );
 }
+
+/// 格 15：手机屏提前备着、没人在用（F-1108），它挡在 Mac 和 Windows 之间。鼠标推过主屏左边会滑进
+/// 那块看不见的屏，坐标变成负的 → 照样穿到 Windows，不能停在里面；Windows 推过来也照样进得来。
+#[test]
+fn 手机屏备着没人用_两边照样穿() {
+    let mut w = World::new();
+    w.put(Who::Mac, 5.0, 600.0);
+    w.phone(60, -8.0, 0.0);
+    assert_eq!(w.states(), (Remote, Controlled));
+
+    let mut w = World::new();
+    w.put(Who::Win, 2700.0, 900.0);
+    w.hands(Who::Win, 20, 20.0, 0.0);
+    assert_eq!(w.states(), (Controlled, Remote));
+}

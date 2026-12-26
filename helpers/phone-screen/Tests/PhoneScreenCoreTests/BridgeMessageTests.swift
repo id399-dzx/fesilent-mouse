@@ -9,7 +9,7 @@ struct BridgeMessageTests {
                                          gestures: true, screenshot: false, recordingAllowed: false, toolbarRoom: nil, dockOff: true)
     private var sample: StateMessage {
         StateMessage(trusted: true, phase: .connected, controllers: ["我的 iPhone"], remote: "UU远程", screen: .ready, entering: true,
-                     watching: true, conflict: nil, closing: false, host: .init(name: "UU远程", state: .closed), lastConnected: 1_798_200_000, settings: settings)
+                     watching: true, conflict: nil, closing: false, prepared: true, unseen: false, host: .init(name: "UU远程", state: .closed), lastConnected: 1_798_200_000, settings: settings)
     }
 
     @Test func 状态写成一行且能读回() throws {
@@ -22,6 +22,8 @@ struct BridgeMessageTests {
         #expect(object["entering"] as? Bool == true)
         #expect(object["watching"] as? Bool == true)
         #expect(object["closing"] as? Bool == false)
+        #expect(object["prepared"] as? Bool == true)
+        #expect(object["unseen"] as? Bool == false)
         #expect((object["host"] as? [String: String]) == ["name": "UU远程", "state": "closed"])
         #expect(object["lastConnected"] as? Int == 1_798_200_000)
         let settings = try #require(object["settings"] as? [String: Any])

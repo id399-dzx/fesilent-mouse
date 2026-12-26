@@ -11,9 +11,11 @@ final class HelperState {
     var conflict: String?
     /// 已经请它退出，还在等
     var closing = false
-    private(set) var host = Hosts.current
+    private(set) var remotes = Hosts.current
     private(set) var lastConnected: Date?
 
+    /// 哪家远控打开、退出了
+    @ObservationIgnored var onRemotes: (@MainActor () -> Void)?
     @ObservationIgnored private var last: LastConnection
     @ObservationIgnored private var watch: AppWatch?
 
@@ -22,15 +24,19 @@ final class HelperState {
         lastConnected = last.at
         watch = Hosts.watch { [weak self] in
             let now = Hosts.current
-            guard let self, now != host else { return }
-            Log.info("\(now.name) \(now.state.title)")
-            host = now
+            guard let self, now != remotes else { return }
+            Log.info("开着的远控：\(now.filter(\.running).map(\.remote.logName).joined(separator: "、"))")
+            remotes = now
+            onRemotes?()
         }
     }
 
-    /// 手机连没连着；连上的那一刻记下时间
-    func note(connected: Bool) {
-        last.note(connected: connected)
+    /// 手机多半会从哪家连进来；connected 是正连着的那家
+    func likely(connected: RemoteIdentity?) -> RemotePresence? { remotes.likely(connected: connected, last: last.remote) }
+
+    /// 手机连没连着、从哪家连的；连上的那一刻记下时间
+    func note(connected: Bool, remote: String?) {
+        last.note(connected: connected, remote: remote)
         if lastConnected != last.at { lastConnected = last.at }
     }
 }
@@ -38,10 +44,8 @@ final class HelperState {
 /// 手机靠它们连进来：登记的各家远控
 @MainActor
 enum Hosts {
-    static var current: StateMessage.Host {
-        StateMessage.Host.pick(Remotes.all.map(\.identity).map {
-            .init(name: $0.displayName, installed: app(of: $0) != nil, running: !running($0).isEmpty)
-        })
+    static var current: [RemotePresence] {
+        Remotes.all.map(\.identity).map { RemotePresence(remote: $0, installed: app(of: $0) != nil, running: !running($0).isEmpty) }
     }
 
     static func watch(_ onChange: @escaping @MainActor () -> Void) -> AppWatch {
@@ -49,11 +53,8 @@ enum Hosts {
         return AppWatch(all.reduce(into: []) { $0.formUnion($1.bundleIDs) }, executables: Set(all.map(\.injector.executableName)), onChange: onChange)
     }
 
-    /// 打开装着的那家
-    static func open() {
-        guard let remote = Remotes.all.map(\.identity).first(where: { app(of: $0) != nil }), let url = app(of: remote) else {
-            return Log.warn("这台 Mac 上没有装远控，没有可打开的")
-        }
+    static func open(_ remote: RemoteIdentity) {
+        guard let url = app(of: remote) else { return Log.warn("这台 Mac 上没有装 \(remote.displayName)，打不开") }
         NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration()) { _, error in
             if let error { Log.error("打开 \(remote.displayName) 失败：\(error)") } else { Log.info("已打开 \(remote.displayName)") }
         }
@@ -66,15 +67,5 @@ enum Hosts {
 
     private static func app(of remote: RemoteIdentity) -> URL? {
         remote.bundleIDs.lazy.compactMap { NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) }.first
-    }
-}
-
-extension StateMessage.Host.State {
-    fileprivate var title: String {
-        switch self {
-        case .running: "开着"
-        case .closed: "没有打开"
-        case .missing: "没有安装"
-        }
     }
 }

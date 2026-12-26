@@ -111,7 +111,16 @@
      let desks: DeskSet
      /// App 资源库的统一数据源（触摸、桌面两种模式的资源库共用）。界面碰得到的系统入口只有 desks 和它
      let catalog: AppCatalog
-@@ -61,7 +60,6 @@
+@@ -24,6 +23,8 @@
+     let screenshots = Screenshots(system: ScreenshotService())
+     /// 用户从菜单或设置里点「退出」（由 AppDelegate 接到退出流程上）
+     var onQuitRequested: (() -> Void)?
++    /// 每拍建屏之前说一声这次远程归哪家（不在远程时为 nil），好先把比例定下来
++    var onOwner: ((RemoteIdentity?) -> Void)?
+ 
+     let store: ConfigStore
+     /// --preview-screens：不等远程就建出开着的屏
+@@ -61,7 +62,6 @@
          state.previewing = preview
          state.devices = devices
          state.accessibilityTrusted = AX.isTrusted
@@ -119,7 +128,7 @@
          AX.configureTimeout()
          // 选过的型号按机型库现在的数值来（机型库改过数值时跟着改），建屏前就定下来
          for screen in store.config.screens {
-@@ -69,12 +67,6 @@
+@@ -69,12 +69,6 @@
              guard resolved != screen.device else { continue }
              changeConfig("「\(screen.name)」的型号 \(resolved.title) 按机型库更新") { config in
                  if let i = config.screens.firstIndex(where: { $0.id == screen.id }) { config.screens[i].device = resolved }
@@ -132,9 +141,30 @@
              }
          }
      }
+@@ -172,6 +166,7 @@
+             // 开始时前后要的屏一样，上一次在手机上退出的屏会带进这一次。同一拍里先「不要」再「要」不会撤屏重建（DeskSet 排队时读的是最新结论）
+             desks.setWishes([])
+         }
++        onOwner?(session.owner)
+         applyPlan()
+         desks.setRemote(session.inEpisode)
+         state.update(\.connection, session.isConnected ? .connected : (session.inEpisode ? .reconnecting : .idle))
 --- a/Sources/Snug/App/AppState.swift
 +++ b/Sources/Snug/App/AppState.swift
-@@ -41,17 +41,10 @@
+@@ -24,8 +24,10 @@
+     var controllers: [String] = []
+     /// 登记的远控（启动时从 Remotes 取一次）：界面提到远控时按这份说，不写死哪一家
+     var remotes: [RemoteIdentity] = []
+-    /// 适配远控的候选：登记的各家和铺满整屏，没选过的按 Remotes.defaultFit（建屏、界面都读这一份）
+-    var fitRemotes: FitRemotes { FitRemotes(remotes, fallback: Remotes.defaultFit) }
++    /// 手机在用、或多半会用的那家远控，由启动代码定（HelperDelegate.follow）
++    var following = Remotes.defaultFit
++    /// 适配远控的候选：跟着那一家走（建屏、界面都读这一份）
++    var fitRemotes: FitRemotes { FitRemotes(following: following) }
+     /// 这次远程归哪家远控（界面上的名字）；不在远程时为 nil
+     var remoteName: String?
+     /// 看不到某块 Snug 屏的远控：这块屏是它这次连接认屏之后才建的，要重连它
+@@ -41,17 +43,10 @@
      var accessibilityTrusted = false
      /// 录屏权限：触摸模式的屏上的截图要它，和辅助功能分开授权（开了截图键才去读）
      var screenRecordingTrusted = false
@@ -152,7 +182,7 @@
      /// 屏上浮着的截图界面：缩略图、裁剪或一句结果（Screenshots 写），和它在哪块屏上
      var screenshotOverlay: ScreenshotOverlay?
      var screenshotScreen: ScreenID?
-@@ -93,14 +86,6 @@
+@@ -93,14 +88,6 @@
      }
  }
  
@@ -167,7 +197,7 @@
  /// 触摸模式的屏上的面板看到的状态：这块屏自己的（含触摸模式那部分），加上全局的「正在退出 / 正在关闭」
  @dynamicMemberLookup
  struct PanelState: Equatable {
-@@ -137,19 +122,9 @@
+@@ -137,19 +124,9 @@
      func setMainScreen(_ id: ScreenID?)
      func setGestures(_ on: Bool)
      func setZoomSteps(_ steps: Int, for group: ZoomGroup)
@@ -187,7 +217,7 @@
      /// 指示条上的相机键（截图）
      func setScreenshot(_ on: Bool)
      /// 置顶、取消置顶（两种模式的资源库都走这里）：资源库当场重排
-@@ -192,15 +167,3 @@
+@@ -192,15 +169,3 @@
      /// selection 是图片里的比例（0…1，见 CropGeometry）
      func finishCrop(_ selection: CGRect)
  }
@@ -205,7 +235,7 @@
 -}
 --- a/Sources/Snug/Screens/TouchScreenPage.swift
 +++ b/Sources/Snug/Screens/TouchScreenPage.swift
-@@ -50,9 +50,6 @@
+@@ -50,13 +50,10 @@
  
      private func content(_ config: ScreenConfig) -> some View {
          VStack(alignment: .leading, spacing: 0) {
@@ -215,6 +245,11 @@
              TitledSection("显示") {
                  VStack(spacing: 0) {
                      LinkRow(title: "型号", value: config.device.displayName) { pages.open(.model) }
+-                    if ScreenPlan.adaptsToRemote(config) {
++                    if ScreenPlan.adaptsToRemote(config), state.fitRemotes.choices.count > 1 {
+                         Divider().padding(.leading, TouchTokens.Space.margin)
+                         LinkRow(title: "适配远控", value: state.fitRemotes.choice(for: config).title) { pages.open(.fitRemote) }
+                     }
 @@ -109,30 +106,6 @@
          .padding(.top, TouchTokens.Space.section)
      }
@@ -387,6 +422,22 @@
      /// 定期调用：各块屏上的窗口在 Snug 之外关了、挪走了（见各模式的 verify）
      public func verifyPlacement() {
          guard desks.values.contains(where: \.needsVerify) else { return }
+--- a/Sources/SnugCore/Screens/FitRemotes.swift
++++ b/Sources/SnugCore/Screens/FitRemotes.swift
+@@ -36,6 +36,13 @@
+         self.fallback = fallback
+     }
+ 
++    /// 只跟着手机在用的那一家，不用在各家里选。工具栏占着地方的（UU远程）才有「铺满整屏」；
++    /// 别家的浮在画面上，本来就铺满，只让开刘海
++    public init(following remote: RemoteIdentity) {
++        choices = [.remote(remote)] + (remote.viewport.phonePortrait == .none ? [] : [.fullScreen])
++        fallback = remote
++    }
++
+     /// 这块屏选的那一项
+     public func choice(for screen: ScreenConfig) -> FitChoice {
+         choices.first { $0.id == screen.fitRemote } ?? .remote(fallback)
 --- a/Sources/SnugCore/Screens/ScreenSet.swift
 +++ b/Sources/SnugCore/Screens/ScreenSet.swift
 @@ -243,6 +243,16 @@

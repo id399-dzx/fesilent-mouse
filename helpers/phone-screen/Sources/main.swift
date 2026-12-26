@@ -58,12 +58,13 @@ func changeSettings(_ line: String, remotes: FitRemotes) -> AppConfig {
 
 if arguments.first == "--settings", arguments.count <= 2 {
     let message = MainActor.assumeIsolated {
-        let remotes = FitRemotes(Remotes.all.map(\.identity), fallback: Remotes.defaultFit)
+        let last = LastConnection(PhoneScreenPaths.lastConnection(paths))
+        let remotes = FitRemotes(following: Hosts.current.likely(connected: nil, last: last.remote)?.remote ?? Remotes.defaultFit)
         let config = arguments.count == 2
             ? changeSettings(arguments[1], remotes: remotes)
             : PhoneScreenConfig.peek(paths.config, importing: PhoneScreenPaths.snugConfig)
         return SettingsMessage(settings: PhoneSettings(config, remotes: remotes, recordingAllowed: CGPreflightScreenCaptureAccess()),
-                               lastConnected: LastConnection(PhoneScreenPaths.lastConnection(paths)).at.map { Int($0.timeIntervalSince1970) })
+                               lastConnected: last.at.map { Int($0.timeIntervalSince1970) })
     }
     print(message.line)
     exit(0)

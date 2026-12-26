@@ -11,8 +11,50 @@ use status_capsule::draw_search_icon;
 
 /// 文字最多放大几级，和组件一致（上游 `ZoomSteps.range`）。
 pub(super) const MAX_ZOOM: u8 = 4;
-/// 手机连上后会跟着自动进手机屏的远控，和组件的 `AutoEnter` 一致。
-const ENTERS_BY_ITSELF: &str = "UU远程";
+
+/// 能用的一家远控，连上以后怎么选到手机屏。和组件登记的那几家一致，先后也一样。
+struct Remote {
+    name: &'static str,
+    /// 还没连的时候说一句：「点这台 Mac」以后还要做什么
+    then: &'static str,
+    /// 连上了、看的还是主屏时，具体怎么做
+    pick: &'static str,
+}
+
+const REMOTES: [Remote; 5] = [
+    // 组件会把画面带过去（`AutoEnter`），没带成才要自己选
+    Remote {
+        name: "UU远程",
+        then: "会自动进到手机屏。",
+        pick: "在 UU远程 的屏幕列表里选「手机屏」。",
+    },
+    // 「相对鼠标」只发光标的位移，点不到手指按的地方
+    Remote {
+        name: "CrossDesk",
+        then: "再从「显示器」里选「手机屏」。",
+        pick: "在「显示器」里选「手机屏」，再把「相对鼠标」点成「绝对鼠标」。",
+    },
+    // 下面三家的列表不写屏名，新建的排在最后
+    Remote {
+        name: "连连控",
+        then: "再切到最后一个显示器。",
+        pick: "切到最后一个显示器，输入模式选「触控」。",
+    },
+    Remote {
+        name: "RustDesk",
+        then: "再切到最后一个显示器。",
+        pick: "切到最后一个显示器，再点手形图标选「触屏模式」。",
+    },
+    Remote {
+        name: "ToDesk",
+        then: "再从「屏幕」里选最后一个。",
+        pick: "在工具栏的「屏幕」里选最后一个。",
+    },
+];
+
+fn remote(name: &str) -> Option<&'static Remote> {
+    REMOTES.iter().find(|remote| remote.name == name)
+}
 
 /// 用户在手机屏的界面里做的事。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,8 +154,15 @@ pub(super) fn status(snapshot: &phone_screen::Snapshot) -> Status {
             plain("手机连进来了", "正在准备手机屏，几秒就好。")
         }
         PhonePhase::Connected => {
-            let remote = snapshot.remote.as_deref().unwrap_or("远程软件");
-            let detail = format!("在 {remote} 的屏幕列表里选「手机屏」。");
+            let name = snapshot.remote.as_deref().unwrap_or("远程软件");
+            let detail = if snapshot.unseen {
+                format!("在手机上断开 {name}，马上再连一次，就选得到手机屏了。")
+            } else {
+                remote(name).map_or_else(
+                    || format!("在 {name} 的屏幕列表里选「手机屏」。"),
+                    |remote| remote.pick.to_owned(),
+                )
+            };
             plain("手机连进来了", &detail)
         }
         PhonePhase::Reconnecting => plain("手机断开了", "重新连进来，会接着用刚才的手机屏。"),
@@ -144,11 +193,9 @@ fn waiting(snapshot: &phone_screen::Snapshot) -> Status {
     let name = &snapshot.host.name;
     let (detail, fix) = match snapshot.host.state {
         HostState::Running => {
-            let last = if name == ENTERS_BY_ITSELF {
-                "会自动进到手机屏。"
-            } else {
-                "再在屏幕列表里选「手机屏」。"
-            };
+            let last = remote(name).map_or("再在屏幕列表里选「手机屏」。", |remote| {
+                remote.then
+            });
             return Status {
                 mood: Mood::On,
                 title: "手机随时可以连",
@@ -163,7 +210,12 @@ fn waiting(snapshot: &phone_screen::Snapshot) -> Status {
                     .or_doing(snapshot, "正在打开…"),
             ),
         ),
-        HostState::Missing => (format!("这台 Mac 没装 {name}，手机连不进来。"), None),
+        HostState::Missing => {
+            let names = REMOTES.map(|remote| remote.name);
+            let (last, rest) = names.split_last().unwrap_or((&"", &[]));
+            let detail = format!("先在这台 Mac 上装一个：{} 或 {last}。", rest.join("、"));
+            (detail, None)
+        }
     };
     Status {
         mood: Mood::Todo,
@@ -395,7 +447,7 @@ fn preview_snapshot() -> Option<phone_screen::Snapshot> {
     let phase = match state.split(':').next().unwrap_or_default() {
         "waiting" | "closed" | "opening" | "missing" | "models" => PhonePhase::Waiting,
         "blink" if seconds % 2 == 0 => PhonePhase::Waiting,
-        "picking" | "entering" | "connected" => PhonePhase::Connected,
+        "picking" | "entering" | "connected" | "unseen" => PhonePhase::Connected,
         "reconnecting" => PhonePhase::Reconnecting,
         "clearing" => PhonePhase::Clearing("Snug".into()),
         "conflict" | "quitting" => PhonePhase::Conflict("Snug".into()),
@@ -409,13 +461,19 @@ fn preview_snapshot() -> Option<phone_screen::Snapshot> {
         "missing" => HostState::Missing,
         _ => HostState::Running,
     };
+    // `picking:CrossDesk` 这样写是哪一家
+    let picked_name = match state.split_once(':') {
+        Some((_, name)) if remote(name).is_some() => name,
+        _ if state == "unseen" => "CrossDesk",
+        _ => "UU远程",
+    };
     Some(phone_screen::Snapshot {
         phase,
         settings: Some(Settings {
             device: "iPhone 17 Pro Max".into(),
             zoom: 2,
             gestures: true,
-            toolbar_room: Some(true),
+            toolbar_room: (picked_name == "UU远程").then_some(true),
             resolution: Some(phone_screen::Resolution {
                 width: 540,
                 stops: (540..=1080).step_by(10).map(|w| (w, w * 95 / 54)).collect(),
@@ -424,11 +482,12 @@ fn preview_snapshot() -> Option<phone_screen::Snapshot> {
             ..Settings::default()
         }),
         host: Host {
-            name: "UU远程".into(),
+            name: picked_name.to_owned(),
             state: host,
         },
         last_connected: Some(seconds.saturating_sub(10 * 3600)),
-        remote: Some("UU远程".into()),
+        remote: Some(picked_name.to_owned()),
+        unseen: state == "unseen",
         entering: state == "entering",
         watching: state == "connected",
         asked: matches!(state.as_str(), "quitting" | "opening"),
@@ -518,6 +577,7 @@ impl App {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
     use super::*;
     use crate::phone_screen::Snapshot;
 
@@ -644,8 +704,11 @@ mod tests {
         waiting.host.state = HostState::Missing;
         assert_eq!(
             fix(&waiting),
-            ("这台 Mac 没装 UU远程，手机连不进来。".into(), None),
-            "没装就没有可打开的"
+            (
+                "先在这台 Mac 上装一个：UU远程、CrossDesk、连连控、RustDesk 或 ToDesk。".into(),
+                None
+            ),
+            "一家都没装，都列出来"
         );
         let clearing = PhonePhase::Clearing("Snug".into());
         for phase in [
@@ -680,13 +743,82 @@ mod tests {
     }
 
     #[test]
-    fn 别家远控不说会自动进() {
-        let mut snapshot = at(PhonePhase::Waiting);
-        snapshot.host = host("ToDesk", HostState::Running);
+    fn 每家远控都说清楚怎么选到手机屏() {
+        for (name, waiting, connected) in [
+            (
+                "UU远程",
+                "在手机上打开 UU远程，点这台 Mac，会自动进到手机屏。",
+                "在 UU远程 的屏幕列表里选「手机屏」。",
+            ),
+            (
+                "CrossDesk",
+                "在手机上打开 CrossDesk，点这台 Mac，再从「显示器」里选「手机屏」。",
+                "在「显示器」里选「手机屏」，再把「相对鼠标」点成「绝对鼠标」。",
+            ),
+            (
+                "连连控",
+                "在手机上打开 连连控，点这台 Mac，再切到最后一个显示器。",
+                "切到最后一个显示器，输入模式选「触控」。",
+            ),
+            (
+                "RustDesk",
+                "在手机上打开 RustDesk，点这台 Mac，再切到最后一个显示器。",
+                "切到最后一个显示器，再点手形图标选「触屏模式」。",
+            ),
+            (
+                "ToDesk",
+                "在手机上打开 ToDesk，点这台 Mac，再从「屏幕」里选最后一个。",
+                "在工具栏的「屏幕」里选最后一个。",
+            ),
+            (
+                "没听说过的",
+                "在手机上打开 没听说过的，点这台 Mac，再在屏幕列表里选「手机屏」。",
+                "在 没听说过的 的屏幕列表里选「手机屏」。",
+            ),
+        ] {
+            let mut snapshot = at(PhonePhase::Waiting);
+            snapshot.host = host(name, HostState::Running);
+            assert_eq!(said(&snapshot).2, waiting);
+            let mut snapshot = at(PhonePhase::Connected);
+            snapshot.remote = Some(name.into());
+            assert_eq!(said(&snapshot).2, connected);
+        }
+    }
+
+    #[test]
+    fn 这次连接看不到手机屏就让重连一次() {
+        let mut snapshot = at(PhonePhase::Connected);
+        snapshot.remote = Some("CrossDesk".into());
+        snapshot.unseen = true;
         assert_eq!(
-            said(&snapshot).2,
-            "在手机上打开 ToDesk，点这台 Mac，再在屏幕列表里选「手机屏」。"
+            said(&snapshot),
+            (
+                Mood::On,
+                "手机连进来了",
+                "在手机上断开 CrossDesk，马上再连一次，就选得到手机屏了。".into()
+            )
         );
+    }
+
+    /// 组件换了上游版本、多接一家时，这里会提醒补上那一家的说明
+    #[test]
+    fn 上游接了哪几家这里就说哪几家() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../helpers/phone-screen/upstream/Sources/Remotes");
+        let mut theirs: Vec<String> = std::fs::read_dir(root)
+            .unwrap()
+            .filter_map(|entry| std::fs::read_dir(entry.unwrap().path().join("Logic")).ok())
+            .flatten()
+            .filter_map(|file| std::fs::read_to_string(file.unwrap().path()).ok())
+            .filter_map(|text| {
+                let (_, rest) = text.split_once("displayName: \"")?;
+                Some(rest.split_once('"')?.0.to_owned())
+            })
+            .collect();
+        let mut ours: Vec<String> = REMOTES.iter().map(|r| r.name.to_owned()).collect();
+        theirs.sort();
+        ours.sort();
+        assert_eq!(ours, theirs);
     }
 
     #[test]

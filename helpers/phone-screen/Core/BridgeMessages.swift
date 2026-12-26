@@ -17,25 +17,6 @@ public struct StateMessage: Codable, Equatable, Sendable {
             self.name = name
             self.state = state
         }
-
-        public struct Candidate: Sendable {
-            let name: String
-            let installed: Bool
-            let running: Bool
-
-            public init(name: String, installed: Bool, running: Bool) {
-                self.name = name
-                self.installed = installed
-                self.running = running
-            }
-        }
-
-        /// 有开着的就是它，不然说装了的，都没装就说排在最前的那家
-        public static func pick(_ candidates: [Candidate]) -> Host {
-            if let app = candidates.first(where: \.running) { return Host(name: app.name, state: .running) }
-            if let app = candidates.first(where: \.installed) { return Host(name: app.name, state: .closed) }
-            return Host(name: candidates.first?.name ?? "", state: .missing)
-        }
     }
 
     public private(set) var kind = "state"
@@ -54,13 +35,17 @@ public struct StateMessage: Codable, Equatable, Sendable {
     public var conflict: String?
     /// 已经请它退出，还在等；关不掉就是 false
     public var closing: Bool
+    /// 屏是提前备好的，手机没连着也在（F-1108）
+    public var prepared: Bool
+    /// 手机连着的这家远控，这次连接看不到手机屏，要重新连一次
+    public var unseen: Bool
     public var host: Host
     /// 上次手机连进来的时间（Unix 秒）
     public var lastConnected: Int?
     public var settings: PhoneSettings
 
     public init(trusted: Bool, phase: Phase, controllers: [String], remote: String?, screen: Screen, entering: Bool, watching: Bool,
-                conflict: String?, closing: Bool, host: Host, lastConnected: Int?, settings: PhoneSettings) {
+                conflict: String?, closing: Bool, prepared: Bool, unseen: Bool, host: Host, lastConnected: Int?, settings: PhoneSettings) {
         self.trusted = trusted
         self.phase = phase
         self.controllers = controllers
@@ -70,6 +55,8 @@ public struct StateMessage: Codable, Equatable, Sendable {
         self.watching = watching
         self.conflict = conflict
         self.closing = closing
+        self.prepared = prepared
+        self.unseen = unseen
         self.host = host
         self.lastConnected = lastConnected
         self.settings = settings

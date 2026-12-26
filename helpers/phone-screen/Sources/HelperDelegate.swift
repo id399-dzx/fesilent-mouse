@@ -43,6 +43,8 @@ final class HelperDelegate: NSObject, NSApplicationDelegate {
         lock = InstanceLock(url: paths.dataDirectory.appendingPathComponent("lock"))
         super.init()
         controller.onQuitRequested = { [weak self] in self?.quitFlow.userQuit() }
+        controller.onOwner = { [weak self] in self?.follow($0) }
+        own.onRemotes = { [weak self] in self?.remotesChanged() }
     }
 
     func applicationDidFinishLaunching(_ note: Notification) {
@@ -87,7 +89,7 @@ final class HelperDelegate: NSObject, NSApplicationDelegate {
         case .setOption(let option, let on):
             set(option, on)
         case .openHost:
-            Hosts.open()
+            if let app = own.likely(connected: nil) { Hosts.open(app.remote) }
         case .allowRecording:
             // 第一次要时系统自己弹窗、把本软件列进名单；要过了就不再弹，得把人带到那一页
             if !CGRequestScreenCaptureAccess(), let page = Self.recordingPage { NSWorkspace.shared.open(page) }
@@ -130,6 +132,22 @@ final class HelperDelegate: NSObject, NSApplicationDelegate {
         started = true
         controller.start()
         controller.refreshRemoteInstalls()
+        remotesChanged()
+    }
+
+    // MARK: 跟着手机在用的那家远控走（F-1108）
+
+    /// 画面按这家的比例。每拍建屏之前问一次，owner 是正连着的那家
+    private func follow(_ owner: RemoteIdentity?) {
+        guard let remote = own.likely(connected: owner)?.remote, remote != controller.state.following else { return }
+        Log.info("画面改按 \(remote.logName) 的比例\(owner == nil ? "" : "（手机从它连进来）")")
+        controller.state.following = remote
+    }
+
+    /// 有开着的远控只在连上那一刻认屏，就先把屏备好；它退出了再撤
+    private func remotesChanged() {
+        guard started, !preview, !controller.state.quitting else { return }
+        controller.setKeepScreensReady(own.remotes.needScreenReady)
     }
 
     private func conflictsChanged() {
@@ -182,11 +200,12 @@ final class HelperDelegate: NSObject, NSApplicationDelegate {
             entry.rehearse()
         }
         entry.look()
-        own.note(connected: controller.state.connection != .idle)
+        own.note(connected: controller.state.connection != .idle, remote: controller.state.remoteName)
     }
 
     private var message: StateMessage {
         let state = controller.state
+        let owner = state.remotes.first { $0.displayName == state.remoteName }
         let screen: StateMessage.Screen = switch state.desks.desks[.phone]?.screen ?? .off {
         case .off: .off
         case .preparing: .preparing
@@ -200,7 +219,9 @@ final class HelperDelegate: NSObject, NSApplicationDelegate {
         }
         return StateMessage(trusted: state.accessibilityTrusted, phase: phase, controllers: state.controllers, remote: state.remoteName,
                             screen: screen, entering: entry.moving, watching: state.watchedScreen != nil, conflict: own.conflict, closing: own.closing,
-                            host: own.host, lastConnected: own.lastConnected.map { Int($0.timeIntervalSince1970) },
+                            prepared: state.config.keepScreensReady, unseen: state.screensUnseenBy != nil,
+                            host: own.likely(connected: owner).map(StateMessage.Host.init) ?? .init(name: "", state: .missing),
+                            lastConnected: own.lastConnected.map { Int($0.timeIntervalSince1970) },
                             settings: PhoneSettings(state.config, remotes: state.fitRemotes, recordingAllowed: state.screenRecordingTrusted))
     }
 

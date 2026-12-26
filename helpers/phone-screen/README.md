@@ -1,6 +1,6 @@
 # 手机屏组件
 
-手机用 UU远程 连入这台 Mac 时，建一块和手机一样大的虚拟屏，把点开的窗口铺满它，并把手机上的滑动、长按翻译成顺手的操作。画面由 UU远程 这类远控软件传输。
+手机用远控软件（UU远程、CrossDesk、连连控、RustDesk、ToDesk）连入这台 Mac 时，建一块和手机一样大的虚拟屏，把点开的窗口铺满它，并把手机上的滑动、长按翻译成顺手的操作。画面由远控软件传输。
 
 代码源自 [Snug](https://github.com/zephyr4123/snug) v2.16.5（提交 `969b978041df7b57d92825d77cbf88c2866d1da7`，MIT）。设计见 `docs/superpowers/specs/2026-12-24-phone-screen-design.md`。
 
@@ -10,7 +10,7 @@
 | `upstream.sha256` | 上游文件的校验和，`check` 据此发现误改 |
 | `snug.patch` | 我们对上游文件的全部改动 |
 | `Sources/` | 我们的启动代码：和主程序来往、自动关掉 Snug、同一时间只跑一份、手机连上后自动进手机屏（`PhoneEntry`、`ScreenMirror`） |
-| `Core/` | 我们的纯逻辑：照搬设置、把设置报给主程序、消息格式、什么时候自动进手机屏、等 Snug 退出等多久。测试在 `Tests/` |
+| `Core/` | 我们的纯逻辑：照搬设置、把设置报给主程序、消息格式、什么时候自动进手机屏、等 Snug 退出等多久、手机会从哪家远控连进来（`RemoteChoice`）。测试在 `Tests/` |
 | `LICENSES.txt` | 随 App 分发的许可证声明 |
 
 ## 常用命令（在项目根目录）

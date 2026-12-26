@@ -157,6 +157,8 @@ pub struct Snapshot {
     pub entering: bool,
     /// 手机此刻看的就是手机屏
     pub watching: bool,
+    /// 这次连接看不到手机屏，要重新连一次
+    pub unseen: bool,
     /// 手机连着，或手机屏还没撤掉：这段时间 Mac 不向外穿屏
     pub occupied: bool,
     /// 按了「强制关闭」「打开 UU远程」，正在办
@@ -632,13 +634,14 @@ impl Supervisor {
             s.remote = None;
             s.entering = false;
             s.watching = false;
+            s.unseen = false;
             s.asked = false;
         });
     }
 
     fn publish_state(&self, state: StateLine) {
         let occupied = matches!(state.phase.as_str(), "connected" | "reconnecting")
-            || matches!(state.screen.as_str(), "preparing" | "ready");
+            || !state.prepared && matches!(state.screen.as_str(), "preparing" | "ready");
         let phase = match (&state.conflict, state.trusted, state.phase.as_str()) {
             (Some(name), ..) if state.closing => Phase::Clearing(name.clone()),
             (Some(name), ..) => Phase::Conflict(name.clone()),
@@ -661,6 +664,7 @@ impl Supervisor {
                 remote: state.remote,
                 entering: state.entering || state.screen == "preparing",
                 watching: state.watching,
+                unseen: state.unseen,
                 occupied,
                 asked,
             }
@@ -700,6 +704,9 @@ struct StateLine {
     watching: bool,
     conflict: Option<String>,
     closing: bool,
+    /// 屏是提前备好的，没人在用也在
+    prepared: bool,
+    unseen: bool,
 }
 
 /// `--settings` 印的一行。
@@ -1275,6 +1282,25 @@ fi"#
         std::fs::write(fake.dir.join("crash"), "").unwrap();
         fake.wait("崩溃", |f| !occupied(f));
         assert_eq!(fake.phone.snapshot().phase, Phase::Starting);
+    }
+
+    #[test]
+    fn 提前备好的屏不算手机连着() {
+        let at = |phase: &str, screen: &str| {
+            let state = format!(
+                r#"{{"kind":"state","trusted":true,"phase":"{phase}","screen":"{screen}","prepared":true}}"#
+            );
+            let fake = Fake::new(&format!("echo '{state}'\ncat > /dev/null"));
+            fake.phone.set_enabled(true);
+            let spoke =
+                |f: &Fake| !matches!(f.phone.snapshot().phase, Phase::Off | Phase::Starting);
+            fake.wait(&state, spoke);
+            fake.phone.snapshot().occupied
+        };
+        assert!(!at("waiting", "ready"), "没人在用，Mac 照样能穿到另一台");
+        assert!(!at("waiting", "preparing"));
+        assert!(at("connected", "ready"));
+        assert!(at("reconnecting", "ready"));
     }
 
     #[test]
