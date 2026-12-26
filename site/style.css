@@ -3,13 +3,13 @@
 
 @font-face {
   font-family: Archivo;
-  src: url(assets/fonts/archivo.woff2) format("woff2");
+  src: url(assets/fonts/archivo.woff2?v=ccdbae24) format("woff2");
   font-weight: 100 900;
   font-display: swap;
 }
 @font-face {
   font-family: "Noto Sans SC";
-  src: url(assets/fonts/noto-sans-sc.woff2) format("woff2");
+  src: url(assets/fonts/noto-sans-sc.woff2?v=8ee6d33d) format("woff2");
   font-weight: 400 900;
   font-display: swap;
 }
