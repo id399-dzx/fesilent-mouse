@@ -353,7 +353,13 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
                     }
                     return true; // 吞掉，本机光标不动
                 } else {
-                    let (dx, dy) = ctx.last_mouse.on_physical((x, y));
+                    // F-1088：位移 = 钩子落点 − 光标真实位置（与上方 REMOTE 分支同一原理）。
+                    // SAFETY: GetCursorPos 只写入本地 POINT；钩子线程内调用。
+                    let cursor = unsafe {
+                        let mut p = POINT::default();
+                        GetCursorPos(&mut p).is_ok().then_some((p.x, p.y))
+                    };
+                    let (dx, dy) = ctx.last_mouse.on_physical_at((x, y), cursor);
                     // LOCAL：始终上报绝对位置供边缘判定（即便 delta 为 0）
                     (ctx.sink)(InputEvent::MouseMove {
                         dx,
