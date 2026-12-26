@@ -3,17 +3,17 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>Fesilent Mouse：一套键盘鼠标，同时用 Windows 和 Mac</title>
-<meta name="description" content="把鼠标推过屏幕边缘，就到另一台电脑。键盘、剪贴板和文件跟着过去，只在局域网里直连，全程加密。">
+<title>Fesilent Mouse：一套键盘鼠标用两台电脑，离开座位用手机操作 Mac</title>
+<meta name="description" content="把鼠标推过屏幕边缘，就到另一台电脑，键盘、剪贴板和文件跟着过去。离开座位，用手机上的远程软件接着操作 Mac，点开哪个窗口，哪个就铺满手机。">
 <link rel="canonical" href="https://mouse.fesilent.com/">
 <meta name="theme-color" content="#000000">
 <meta name="color-scheme" content="light">
 <meta property="og:type" content="website">
 <meta property="og:locale" content="zh_CN">
 <meta property="og:url" content="https://mouse.fesilent.com/">
-<meta property="og:title" content="Fesilent Mouse：鼠标推过去，就到另一台电脑">
-<meta property="og:description" content="一套键盘鼠标，同时用 Windows 和 Mac。复制的内容和文件，也跟着过去。">
-<meta property="og:image" content="https://mouse.fesilent.com/assets/og.png?v=f1f73e6e">
+<meta property="og:title" content="Fesilent Mouse：换块屏幕，接着用">
+<meta property="og:description" content="一套键盘鼠标，用两台电脑。离开座位，用手机接着操作 Mac。">
+<meta property="og:image" content="https://mouse.fesilent.com/assets/og.png?v=d2c18efb">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
 <meta name="twitter:card" content="summary_large_image">
@@ -21,7 +21,7 @@
 <link rel="icon" href="assets/favicon-32.png?v=1b9c9d4b" sizes="32x32" type="image/png">
 <link rel="apple-touch-icon" href="assets/apple-touch-icon.png?v=cde81aa7">
 <link rel="preload" href="assets/fonts/archivo.woff2?v=ccdbae24" as="font" type="font/woff2" crossorigin>
-<link rel="preload" href="assets/fonts/noto-sans-sc.woff2?v=8ee6d33d" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="assets/fonts/noto-sans-sc.woff2?v=aa64c04a" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="style.css">
 <script src="main.js" defer></script>
 </head>
@@ -38,17 +38,18 @@
 <div class="ink">
 <nav aria-label="主导航">
 <a class="logo" href="#top"><svg width="30" height="28" viewBox="258 300 462 433" aria-hidden="true"><path fill="currentColor" d="M273 300H607L567 346H311ZM337 380H403L466 457L432 496ZM646 300H720L333 733H258ZM537 539L701 733H632L503 577ZM413 688H563L599 733H374Z"/></svg>Fesilent Mouse</a>
-<span class="links"><a class="wide" href="#clip">功能</a><a class="wide" href="#safe">安全</a><a class="wide" href="#limit">适用范围</a><a href="#get">下载</a></span>
+<span class="links"><a class="wide" href="#clip">两台电脑</a><a href="#phone">手机</a><a class="wide" href="#safe">安全</a><a class="wide" href="#limit">适用范围</a><a href="#get">下载</a></span>
 </nav>
-<h1>鼠标推过去，<br>就到另一台电脑。</h1>
-<p class="lead"><span>一套键盘鼠标，</span><span>同时用 Windows 和 Mac。</span><span>复制的内容和文件，</span><span>也跟着过去。</span></p>
+<h1>换块屏幕，<br>接着用。</h1>
+<p class="lead"><span>一套键盘鼠标，</span><span>用两台电脑。</span><br><span>离开座位，</span><span>用手机接着操作 Mac。</span></p>
 <button class="hint" type="button" hidden><span class="by-mouse"><span>把鼠标推到边上，</span><span>再用点力</span></span><span class="by-touch"><span>按住光标，</span><span>推到另一边</span></span></button>
 <div class="start"><a class="btn" href="https://github.com/id399-dzx/fesilent-mouse/releases/download/v0.2.5/FesilentMouse-Setup-0.2.5-x64.exe" data-then="win">下载 Windows 版</a></div>
 <div class="start"><a class="btn" href="https://github.com/id399-dzx/fesilent-mouse/releases/download/v0.2.5/FesilentMouse-0.2.5-macOS-arm64.dmg" data-then="mac">下载 Mac 版</a></div>
 </div>
 
 <div class="states" aria-hidden="true"><span class="state l">正在控制这台</span><span class="state r">正在控制这台</span></div>
-<svg class="arrow" viewBox="0 0 14 21" aria-hidden="true"><path fill="#5b5bff" d="M0 0V17.4L4.3 13.6L7.3 20.6L10.5 19.2L7.5 12.4H13.3Z"/></svg>
+<svg class="handset" viewBox="0 0 336 728" role="img" aria-label="手机上铺满了 Mac 的一个窗口，文档正写到一半"><rect width="336" height="728" rx="58"/><rect x="12" y="12" width="312" height="704" rx="47" fill="#5b5bff"/><rect x="119" y="28" width="98" height="28" rx="14"/><g fill="none" stroke="#fff" stroke-width="3"><circle cx="45" cy="92" r="7"/><circle cx="69" cy="92" r="7"/><circle cx="93" cy="92" r="7"/><path d="M12 118H324"/></g><path fill="#fff" d="M36 146H300V288L236 220L176 288L104 216L36 284ZM36 356H300V370H36ZM36 398H300V412H36ZM36 440H300V454H36ZM36 482H300V496H36ZM36 524H188V538H36ZM204 514H216V548H204Z"/><rect x="118" y="694" width="100" height="6" rx="3" fill="#fff"/><circle cx="86" cy="186" r="16" fill="#5b5bff"/></svg>
+<svg class="arrow" viewBox="0 0 14 21" aria-hidden="true"><path fill="#5b5bff" stroke="#fff" stroke-width=".8" d="M0 0V17.4L4.3 13.6L7.3 20.6L10.5 19.2L7.5 12.4H13.3Z"/></svg>
 </header>
 
 <main>
@@ -83,6 +84,36 @@
 </div>
 <svg class="trail" viewBox="0 0 1440 720" fill="none" stroke="#fff" stroke-width="2" aria-hidden="true"><path stroke-opacity=".3" d="M72 470L160 458L190 482L205 596L88 612Z"/><path stroke-opacity=".4" d="M196 414L284 405L313 430L325 545L207 557Z"/><path stroke-opacity=".5" d="M322 368L410 363L438 389L446 504L328 511Z"/><path stroke-opacity=".62" d="M450 332L538 330L565 357L568 473L450 476Z"/><path stroke-opacity=".74" d="M580 307L668 308L694 336L692 452L574 450Z"/><path stroke-opacity=".86" d="M712 292L800 297L824 326L817 442L699 434Z"/><path d="M846 288L933 296L956 327L945 442L827 431Z"/></svg>
 <svg class="landed" viewBox="0 0 1440 720" role="img" aria-label="文件沿着弧线从左边的屏幕被拖到右边的屏幕"><path fill="#5b5bff" d="M984 292H1080L1112 324V450H984Z"/><path fill-opacity=".28" d="M1080 292V324H1112Z"/><path fill="#fff" d="M1006 354H1090V360H1006ZM1006 376H1090V382H1006ZM1006 398H1058V404H1006Z"/><path transform="translate(1094 420) scale(3)" stroke="#fff" stroke-width=".9" d="M0 0V17.4L4.3 13.6L7.3 20.6L10.5 19.2L7.5 12.4H13.3Z"/></svg>
+</section>
+
+<section class="split phone" id="phone">
+<div class="half l">
+<h2 class="h">Mac 上的窗口，<span class="vh">铺满手机。</span></h2>
+<svg class="window" viewBox="0 0 520 320" role="img" aria-label="Mac 上的一个终端窗口，字很小" fill="none" stroke="#fff" stroke-width="2"><rect x="1" y="1" width="518" height="318" rx="16"/><path d="M1 44H519"/><circle cx="26" cy="23" r="6"/><circle cx="48" cy="23" r="6"/><circle cx="70" cy="23" r="6"/><g fill="#fff" stroke="none"><text x="24" y="80">% git push</text><text x="24" y="106">main -&gt; main</text><path d="M24 120H33V136H24Z"/></g></svg>
+<p>手机用远程软件连上 Mac，Mac 就多出一块和手机一样大的屏幕。点开哪个窗口，哪个就铺满，字也跟着放大。</p>
+</div>
+<div class="half r">
+<p class="h" aria-hidden="true">铺满手机。</p>
+<div class="say">
+<p>断开以后，窗口回到原来的地方。</p>
+<p>画面由远程软件传，手机上不用装 Fesilent Mouse。要 macOS 14 或更新。</p>
+</div>
+<svg class="hand" viewBox="0 0 250 540" role="img" aria-label="同一个窗口铺满手机，字放大了"><rect width="250" height="540" rx="46"/><rect x="9" y="9" width="232" height="522" rx="37" fill="#5b5bff"/><rect x="88" y="21" width="74" height="21" rx="10.5"/><g fill="#fff"><text x="26" y="102">% git push</text><text x="26" y="142">main -&gt; main</text><path d="M26 164H42V192H26ZM88 514H162V518H88Z"/></g></svg>
+</div>
+</section>
+
+<section class="remotes" id="remotes">
+<div class="split">
+<div class="half l"><h2 class="h">手机上用哪家，<span class="vh">就这样进手机屏。</span></h2></div>
+<div class="half r"><p class="h" aria-hidden="true">就这样进手机屏。</p></div>
+</div>
+<ul>
+<li><b class="l">UU远程</b><span class="r">连上就自动进，不用选</span></li>
+<li><b class="l">CrossDesk</b><span class="r">「显示器」里选「手机屏」，再把「相对鼠标」点成「绝对鼠标」</span></li>
+<li><b class="l">连连控</b><span class="r">切到最后一个显示器，输入模式选「触控」</span></li>
+<li><b class="l">RustDesk</b><span class="r">切到最后一个显示器，手形图标里选「触屏模式」</span></li>
+<li><b class="l">ToDesk</b><span class="r">工具栏的「屏幕」里选最后一个</span></li>
+</ul>
 </section>
 
 <section class="mapping">
@@ -122,22 +153,6 @@
 </svg>
 </section>
 
-<section class="split phone" id="phone">
-<div class="half l">
-<h2 class="h">Mac 上的窗口，<span class="vh">铺满手机。</span></h2>
-<svg class="window" viewBox="0 0 520 320" role="img" aria-label="Mac 上的一个终端窗口，字很小" fill="none" stroke="#fff" stroke-width="2"><rect x="1" y="1" width="518" height="318" rx="16"/><path d="M1 44H519"/><circle cx="26" cy="23" r="6"/><circle cx="48" cy="23" r="6"/><circle cx="70" cy="23" r="6"/><g fill="#fff" stroke="none"><text x="24" y="80">% git push</text><text x="24" y="106">main -&gt; main</text><path d="M24 120H33V136H24Z"/></g></svg>
-<p>手机用远程软件连上 Mac，Mac 就多出一块和手机一样大的屏幕。点开哪个窗口，哪个就铺满，字也跟着放大。</p>
-</div>
-<div class="half r">
-<p class="h" aria-hidden="true">铺满手机。</p>
-<div class="say">
-<p>单指滑是滚动，长按是右键。断开以后，窗口回到原来的地方。</p>
-<p>支持 UU远程、CrossDesk、连连控、RustDesk、ToDesk，画面由它们传，手势各家略有不同。要 macOS 14 或更新。</p>
-</div>
-<svg class="hand" viewBox="0 0 250 540" role="img" aria-label="同一个窗口铺满手机，字放大了"><rect width="250" height="540" rx="46"/><rect x="9" y="9" width="232" height="522" rx="37" fill="#5b5bff"/><rect x="88" y="21" width="74" height="21" rx="10.5"/><g fill="#fff"><text x="26" y="102">% git push</text><text x="26" y="142">main -&gt; main</text><path d="M26 164H42V192H26ZM88 514H162V518H88Z"/></g></svg>
-</div>
-</section>
-
 <section class="split safe" id="safe">
 <div class="half l">
 <h2 class="h">两边数字一样，<span class="vh">才连得上。</span></h2>
@@ -154,29 +169,30 @@
 <section class="split limit" id="limit">
 <div class="half l">
 <h2 class="h">它能做这些，</h2>
-<ul><li><span>Windows 和 Mac 互控，</span><span>两台 Windows、两台 Mac 也行</span></li><li><span>另一台摆在</span><span>左、右、上、下都可以</span></li><li><span>存好几台设备，</span><span>要用哪台就连哪台</span></li><li><span>按快捷键直接切到另一台，</span><span>也能把鼠标锁在这一台</span></li><li><span>可以开机自启，</span><span>关掉窗口后照样在后台工作</span></li></ul>
+<ul><li><span>Windows 和 Mac 互控，</span><span>两台 Windows、两台 Mac 也行</span></li><li><span>手机当 Mac 的屏幕用，</span><span>窗口铺满，字放大</span></li><li><span>另一台摆在</span><span>左、右、上、下都可以</span></li><li><span>存好几台设备，</span><span>要用哪台就连哪台</span></li><li><span>按快捷键直接切到另一台，</span><span>也能把鼠标锁在这一台</span></li><li><span>可以开机自启，</span><span>关掉窗口后照样在后台工作</span></li></ul>
 </div>
 <div class="half r">
 <h2 class="h">不做这些。</h2>
-<ul><li><span>不能隔着互联网远程控制，</span><span>两台要在同一个局域网</span></li><li><span>不传屏幕画面，</span><span>它不是远程桌面</span></li><li><span>锁屏、登录界面和</span> <span>Windows 的 UAC 弹窗控制不了</span></li><li><span>不能直接传文件夹，</span><span>要先压缩成 ZIP</span></li><li><span>不支持 Intel Mac、</span><span>ARM 版 Windows 和 Linux</span></li></ul>
+<ul><li><span>两台电脑共用键鼠，</span><span>要在同一个局域网</span></li><li><span>自己不带远程，</span><span>手机画面要靠上面那五家传</span></li><li><span>手机屏只有 Mac 有，</span><span>要 macOS 14 或更新</span></li><li><span>锁屏、登录界面和</span> <span>Windows 的 UAC 弹窗控制不了</span></li><li><span>不能直接传文件夹，</span><span>要先压缩成 ZIP</span></li><li><span>不支持 Intel Mac、</span><span>ARM 版 Windows 和 Linux</span></li></ul>
 </div>
 </section>
 
 <section class="split get" id="get">
 <div class="half l" id="win">
-<h2 class="h">两台都装上，<span class="vh">就能连起来。</span></h2>
-<p>连着同一个局域网，两边都打开，会自动找到对方。</p>
+<h2 class="h">用两台电脑，<br>两台都装。</h2>
+<p>连着同一个局域网，两边都打开，会自动找到对方。没找到也不要紧，填上对方的 IP 地址一样能连。</p>
 <h3>Windows</h3>
 <div class="file"><a class="btn" href="https://github.com/id399-dzx/fesilent-mouse/releases/download/v0.2.5/FesilentMouse-Setup-0.2.5-x64.exe">下载 Windows 版</a><span>Windows 10 / 11，x64，5.6 MB</span></div>
 <p>安装不需要管理员权限。第一次打开时如果提示「Windows 已保护你的电脑」，点「更多信息」，再点「仍要运行」。弹出防火墙提示时，点允许。</p>
 </div>
 <div class="half r" id="mac">
-<p class="h" aria-hidden="true">就能连起来。</p>
-<p>没找到也不要紧，填上对方的 IP 地址一样能连。</p>
+<h2 class="h">用手机，<br>只装 Mac。</h2>
+<p>手机上继续用你平时的远程软件，不用再装别的。</p>
 <h3>Mac</h3>
 <div class="file"><a class="btn" href="https://github.com/id399-dzx/fesilent-mouse/releases/download/v0.2.5/FesilentMouse-0.2.5-macOS-arm64.dmg">下载 Mac 版</a><span>Apple 芯片，9.5 MB</span></div>
 <p>打开后拖进「应用程序」。提示无法验证开发者时，到「系统设置」的「隐私与安全性」里点「仍要打开」，再勾选「辅助功能」。</p>
 <p>Mac 默认只接收控制。想用 Mac 的键盘鼠标去控制另一台，到「使用偏好」里把控制方式改成「双向互控」。</p>
+<p>想用手机操作，到主窗口的「手机屏」页把它打开，再用手机连过来。</p>
 </div>
 </section>
 

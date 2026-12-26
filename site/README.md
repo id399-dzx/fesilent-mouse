@@ -26,6 +26,7 @@ python3 -m http.server 4173 --directory site
 
 - **换版本**：`index.html` 里的 4 个下载链接和 2 处文件大小一起改。
 - **改文字**：正文的分句各包一个 `<span>`，这样只在分句之间换行。新字不在字体里时，检查会报「缺字」，按 `scripts/site.py` 开头的说明重新生成字体。
+- **改首屏标题**：分享图 `assets/og.png` 上也有这句话，要一起重做（1200×630）。
 - **换图片或字体**：换完跑 `python3 scripts/site.py stamp`，它会更新网址里的 `?v=`，来过的人才会拿到新文件；忘了跑，检查会报「版本号」。
 - **检查**：`python3 scripts/site.py check`，提交前的 `scripts/verify.sh` 会自动跑。
 
