@@ -1,5 +1,14 @@
 # 更新日志
 
+## Fesilent Mouse 0.2.5 — 2026-12-25
+
+- 手机屏（Mac，需要 macOS 14）：手机用 UU远程、CrossDesk、连连控、RustDesk、ToDesk 连上 Mac 时，多出一块和手机一样比例的屏幕，点开的窗口铺满、文字放大。源自 Snug（MIT）。
+- 按显示器的真实尺寸穿屏；屏幕顶部的状态胶囊；两台的外设电量互通；分辨率、刷新率、HDR、亮度等显示设置。
+- 用 Windows 键盘控制 Mac 时，单按 Shift 切换中英文；Windows 上可在「关于」页检查并安装更新。
+- 修复 Windows 鼠标推不到 Mac、误收回控制、贴边误穿、Mac 内存泄漏、Windows 开机自启不生效等问题。
+
+0.2.3、0.2.4 的说明见 [Releases](https://github.com/id399-dzx/fesilent-mouse/releases)。
+
 ## Fesilent Mouse 0.2.2 — 2026-10-20
 
 - 普通启动限制为同一用户一个工作台；重复双击、不同路径副本启动时恢复已有窗口，多设备在“我的设备”统一管理。

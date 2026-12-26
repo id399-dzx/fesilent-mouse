@@ -85,6 +85,8 @@ pub struct Engine {
     cfg: EdgeConfig,
     /// LOCAL 态本机光标估计（累积相对位移，用于边缘判定）。
     local_pos: Point,
+    /// F-1097：手机连着，主屏旁边多了一块手机屏。
+    phone_here: bool,
     /// 上次穿越离开本机时的光标位置（已朝屏内回缩 [`RETURN_INSET`]）。
     /// 交还控制权（`WarpCursorReturn`）时据此把本机光标还原到离开处，
     /// 而不是停在 grab 期间被拉去的屏幕中心。
@@ -157,6 +159,11 @@ pub struct Engine {
     peer_physical: Option<Vec<crate::physical::Monitor>>,
 }
 
+/// (x, y) 在 `rect` 之外。留 1 像素余量：macOS 上光标贴着右边缘时是 3839.99 这样的小数。
+fn beyond(rect: &Rect, x: f64, y: f64) -> bool {
+    x < rect.x - 1.0 || y < rect.y - 1.0 || x > rect.x + rect.w + 1.0 || y > rect.y + rect.h + 1.0
+}
+
 impl Engine {
     pub fn new(own_rect: Rect, peer_rect: Rect, layout: Layout, cfg: EdgeConfig) -> Self {
         let local_pos = Point {
@@ -170,6 +177,7 @@ impl Engine {
             layout,
             cfg,
             local_pos,
+            phone_here: false,
             exit_pos: local_pos,
             shadow: None,
             gate: SeqGate::new(),
@@ -387,6 +395,29 @@ impl Engine {
         EngineOut::default()
     }
 
+    /// 锁着，而且是自动锁上的：原因消失就会解开。
+    pub fn auto_locked(&self) -> bool {
+        self.auto_lock
+    }
+
+    /// F-1097：手机此刻连没连着这台，也就是主屏旁边多没多出一块手机屏。
+    pub fn set_phone_here(&mut self, here: bool) {
+        self.phone_here = here;
+    }
+
+    /// F-1097：手机连进来时锁在本机。正在控制对端就先收回来，否则手机上的操作会发到对端；之后同
+    /// 自动锁定：只拦本机穿出，对端照样能进来，正被对端控制时也不打断。解除用
+    /// `set_auto_lock(false)`；用户自己锁上的不受影响。
+    pub fn lock_for_phone(&mut self) -> EngineOut {
+        let out = if self.state() == ControlState::Remote {
+            self.return_local()
+        } else {
+            EngineOut::default()
+        };
+        self.set_auto_lock(true);
+        out
+    }
+
     fn return_local(&mut self) -> EngineOut {
         let mut out = EngineOut::default();
         let acts = match self.state() {
@@ -561,7 +592,11 @@ impl Engine {
                 None
             };
             if let Some(reason) = blocked {
-                self.track_blocked_push(reason, dx, dy);
+                // F-1097：光标在手机屏上时，`local_pos` 被收到主屏边上，看着就像顶着边往外推。
+                // 在那块屏里移动不算，否则手机上每滑几下就提示一次「穿不过去」。
+                if !(self.phone_here && beyond(&self.own_rect, ax, ay)) {
+                    self.track_blocked_push(reason, dx, dy);
+                }
                 return;
             }
             // F-1086：刚被对端退回，往回移一点之前不重新蓄力。

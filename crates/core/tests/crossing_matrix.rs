@@ -151,6 +151,38 @@ impl World {
         self.apply(who, out, 0);
     }
 
+    /// 手机在手机屏上滑动 `n` 次。手机屏排在 Mac 主屏左边，光标在那块屏里动，坐标是负的。
+    fn phone(&mut self, n: usize, dx: f64, dy: f64) {
+        let (mut x, mut y) = (-270.0_f64, 600.0_f64);
+        for _ in 0..n {
+            x = (x + dx).clamp(-540.0, -1.0);
+            y = (y + dy).clamp(0.0, 949.0);
+            let out = self.mac.engine.feed_local(InputEvent::MouseMove {
+                dx,
+                dy,
+                ax: x,
+                ay: y,
+            });
+            self.apply(Who::Mac, out, 0);
+        }
+    }
+
+    fn phone_connects(&mut self) {
+        self.mac.engine.set_phone_here(true);
+        let out = self.mac.engine.lock_for_phone();
+        self.apply(Who::Mac, out, 0);
+    }
+
+    fn phone_leaves(&mut self) {
+        self.mac.engine.set_phone_here(false);
+        let out = self.mac.engine.set_auto_lock(false);
+        self.apply(Who::Mac, out, 0);
+    }
+
+    fn states(&self) -> (ControlState, ControlState) {
+        (self.state(Who::Mac), self.state(Who::Win))
+    }
+
     fn apply(&mut self, who: Who, out: EngineOut, depth: usize) {
         assert!(depth < 8, "两端消息来回超过 8 层，可能死循环");
         let m = self.machine(who);
@@ -279,4 +311,129 @@ fn 边上轻微抖动_不会误穿() {
         w.hand(Who::Mac, 1.0, 0.0);
     }
     assert_eq!(w.state(Who::Mac), Local);
+}
+
+/// 格 9：Mac 鼠标正控制 Windows 时手机连进来 → 先收回来，Windows 松开所有按键（F-1097）。
+/// 不收回的话，手机上的操作会全部发到 Windows 上。
+#[test]
+fn 手机连入时mac正控制windows_先收回来() {
+    // 前台全屏的自动锁定不改变正在进行的控制，这时手机连入同样要收回。
+    for fullscreen in [false, true] {
+        let mut w = World::new();
+        w.put(Who::Mac, 5.0, 1000.0);
+        w.hands(Who::Mac, 12, -20.0, 0.0);
+        if fullscreen {
+            w.mac.engine.set_auto_lock(true);
+        }
+        assert_eq!(w.states(), (Remote, Controlled));
+        let out = w.mac.engine.lock_for_phone();
+        assert!(
+            out.to_peer.iter().any(|m| matches!(m, Msg::ReleaseAll(_))),
+            "Windows 上按着的键要松开"
+        );
+        w.apply(Who::Mac, out, 0);
+        assert_eq!(w.states(), (Local, Local), "全屏自动锁定：{fullscreen}");
+    }
+}
+
+/// 格 10：手机屏在 Mac 主屏左边，对端也在左边。手机上连续往左滑 → 不穿到 Windows，也不反复
+/// 提示「穿不过去」（F-1097，2026-12-24 14:02 与 14:05 的误穿现场）。
+#[test]
+fn 手机上往左滑_不穿到windows也不提示() {
+    let mut w = World::new();
+    w.phone(60, -8.0, 0.0);
+    assert_eq!(w.states(), (Remote, Controlled), "没锁时就是这样误穿的");
+
+    let mut w = World::new();
+    w.phone_connects();
+    for _ in 0..5 {
+        w.phone(60, -8.0, 0.0);
+        w.phone(60, 8.0, 0.0);
+    }
+    assert_eq!(w.states(), (Local, Local));
+    assert_eq!(w.mac.enters_sent, 0);
+    assert_eq!(w.mac.engine.take_blocked_crossing(), None);
+}
+
+/// 格 11：手机连着，Windows 鼠标推过来 → 照样进得来；Windows 正控制 Mac 时手机连入 → 不打断。
+#[test]
+fn 手机连着时windows照样能进来_已经进来的不打断() {
+    let mut w = World::new();
+    w.phone_connects();
+    w.put(Who::Win, 2700.0, 900.0);
+    w.hands(Who::Win, 20, 20.0, 0.0);
+    assert_eq!(w.states(), (Controlled, Remote));
+
+    let mut w = World::new();
+    w.put(Who::Win, 2700.0, 900.0);
+    w.hands(Who::Win, 20, 20.0, 0.0);
+    w.phone_connects();
+    assert_eq!(w.states(), (Controlled, Remote));
+}
+
+/// 格 12：手机连着，有人在 Mac 主屏左边缘往外推 → 不穿，但说明原因。
+#[test]
+fn 手机连着时在主屏边上推_不穿但说明原因() {
+    let mut w = World::new();
+    w.phone_connects();
+    w.put(Who::Mac, 5.0, 1000.0);
+    w.hands(Who::Mac, 30, -20.0, 0.0);
+    assert_eq!(w.states(), (Local, Local));
+    assert_eq!(
+        w.mac.engine.take_blocked_crossing(),
+        Some(BlockedCrossing::Locked)
+    );
+}
+
+/// 格 13：手机断开 → Mac 又能穿出去；用户自己锁上的不受手机影响。
+#[test]
+fn 手机断开后恢复穿屏_手动锁定不受影响() {
+    let mut w = World::new();
+    w.phone_connects();
+    w.phone_leaves();
+    w.put(Who::Mac, 5.0, 1000.0);
+    w.hands(Who::Mac, 12, -20.0, 0.0);
+    assert_eq!(w.states(), (Remote, Controlled));
+
+    let mut w = World::new();
+    w.mac.engine.set_local_lock(true);
+    w.phone_connects();
+    w.phone_leaves();
+    assert!(w.mac.engine.local_locked(), "手动锁定要留着");
+}
+
+/// 格 14：Windows 锁着，光标顶在右边上继续推。Windows 钩子给的是「光标加本次位移」，会越过屏幕
+/// 边缘；这不是跑到另一块屏上，仍要说明为什么穿不过去。
+#[test]
+fn windows锁定时顶着边推_坐标越界也说明原因() {
+    let mut w = World::new();
+    w.win.engine.set_local_lock(true);
+    for _ in 0..30 {
+        let out = w.win.engine.feed_local(InputEvent::MouseMove {
+            dx: 8.0,
+            dy: 0.0,
+            ax: 2887.0,
+            ay: 900.0,
+        });
+        w.apply(Who::Win, out, 0);
+    }
+    assert_eq!(
+        w.win.engine.take_blocked_crossing(),
+        Some(BlockedCrossing::Locked)
+    );
+}
+
+/// 格 15：手机屏提前备着、没人在用（F-1108），它挡在 Mac 和 Windows 之间。鼠标推过主屏左边会滑进
+/// 那块看不见的屏，坐标变成负的 → 照样穿到 Windows，不能停在里面；Windows 推过来也照样进得来。
+#[test]
+fn 手机屏备着没人用_两边照样穿() {
+    let mut w = World::new();
+    w.put(Who::Mac, 5.0, 600.0);
+    w.phone(60, -8.0, 0.0);
+    assert_eq!(w.states(), (Remote, Controlled));
+
+    let mut w = World::new();
+    w.put(Who::Win, 2700.0, 900.0);
+    w.hands(Who::Win, 20, 20.0, 0.0);
+    assert_eq!(w.states(), (Controlled, Remote));
 }

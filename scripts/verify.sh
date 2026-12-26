@@ -1,5 +1,5 @@
 #!/bin/bash
-# 提交前唯一校验入口：与 CI（.github/workflows/build.yml）同命令，任何一步失败即非零退出。
+# 提交前唯一校验入口：与 CI（.github/workflows/build.yml）同命令、同一个 Rust 版本，任何一步失败即非零退出。
 # 复盘 R1（docs/RETRO-2026-12.md）：本地 clippy 曾缺 --all-targets、管道曾吞退出码，
 # Windows 目标代码曾只等 CI。本脚本把这三类差异一次补齐。
 #
@@ -26,7 +26,21 @@ step() {
   fi
 }
 
+# Rust 版本写在 rust-toolchain.toml，本机和 CI 都按它安装。设了 RUSTUP_TOOLCHAIN、或 cargo 不是 rustup 装的，
+# 这个文件就不起作用，查出来的结果会和 CI 对不上（F-1093 就是两边版本不同才只在 CI 报错）。
+check_rust_version() {
+  local want have
+  want="$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
+  have="$(rustc --version | awk '{print $2}')"
+  if [[ -z "$want" || "$have" != "$want" ]]; then
+    echo "error: 项目固定用 Rust ${want:-（rust-toolchain.toml 里没写）}，现在实际用的是 ${have:-（没找到 rustc）}"
+    return 1
+  fi
+}
+
+step "Rust 版本（与 CI 一致）" check_rust_version
 step "官网（链接、文件、版本、字体）" python3 scripts/site.py check
+step "手机屏组件（源码、补丁、文字）" python3 -B scripts/phone-screen.py check
 step "格式（cargo fmt --check）" cargo fmt --all -- --check
 step "严格 clippy（含测试代码）" cargo clippy --workspace --all-targets --keep-going --locked -- -D warnings
 

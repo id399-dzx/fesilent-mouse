@@ -22,6 +22,7 @@ use winit::event::{StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::window::{Window, WindowId};
 
+use crate::auto_lock::Cause;
 use crate::cli::Args;
 use crate::cliphist;
 use crate::config::{self, Config};
@@ -31,6 +32,7 @@ use crate::status::{ConnStatus, ConnectionPhase};
 use crate::transfers::{self, Dir, Phase};
 
 mod align_guide;
+mod anim_stats;
 mod app_capsule;
 mod crossing_overlay;
 mod drag_badge;
@@ -38,6 +40,12 @@ mod drag_badge;
 mod drop_catcher;
 mod fonts;
 mod gl_context;
+#[cfg(all(test, target_os = "macos"))]
+mod headless;
+#[cfg(target_os = "macos")]
+mod lamp_paint;
+#[cfg(target_os = "macos")]
+mod phone_ui;
 mod status_capsule;
 mod tray;
 mod views;
@@ -211,6 +219,21 @@ fn preview_promo() -> bool {
 
 pub(crate) fn ui_preview_enabled() -> bool {
     preview_platform(std::env::var("FESILENT_UI_PREVIEW").ok().as_deref()).is_some()
+}
+
+/// 截图用的预览（设了 FESILENT_UI_CAPTURE_DIR）：窗口缩在屏幕右下角只露一条边，不抢焦点，
+/// 鼠标也点不到。这样不打扰正在用电脑的人，别人的鼠标也不会改到截图。
+fn capturing() -> bool {
+    ui_preview_enabled() && std::env::var_os("FESILENT_UI_CAPTURE_DIR").is_some()
+}
+
+/// 上面说的右下角。完全藏到屏幕外不行，看不见的窗口系统不让画。
+fn quiet_corner(screen_pos: (f64, f64), screen_size: (f64, f64)) -> (f64, f64) {
+    const PEEK: f64 = 24.0;
+    (
+        screen_pos.0 + screen_size.0 - PEEK,
+        screen_pos.1 + screen_size.1 - PEEK,
+    )
 }
 
 /// 用系统文件管理器打开已存在的本地目录，不把路径交给 shell 解释。
@@ -548,6 +571,12 @@ struct App {
     display_service: Option<crate::display_settings::DisplayService>,
     #[cfg(target_os = "macos")]
     drop_catcher: Option<drop_catcher::DropCatcher>,
+    /// 手机屏组件（第一次打开开关时创建，F-1095）。
+    #[cfg(target_os = "macos")]
+    phone_screen: Option<crate::phone_screen::PhoneScreen>,
+    /// 主窗口「手机屏」页（F-1104）。
+    #[cfg(target_os = "macos")]
+    phone_page: views::PhonePage,
     /// 主窗口自己的下一次唤醒时间：浮层定时器把事件循环叫醒时，主窗口未到期就不重绘。
     main_wake_at: Option<std::time::Instant>,
     gl: Option<Arc<egui_glow::glow::Context>>,
@@ -650,6 +679,10 @@ impl App {
                 .devices
                 .select(&ms_core::topology::DeviceId::from_fingerprint([1; 32]).to_string());
         }
+        #[cfg(target_os = "macos")]
+        if ui_preview {
+            cfg.phone_screen = phone_ui::preview_enabled();
+        }
         let peer_ip = cfg.connect.clone().unwrap_or_default();
         let manual_connection = !peer_ip.is_empty();
         let config = Arc::new(Mutex::new(cfg));
@@ -691,6 +724,11 @@ impl App {
                         },
                         true,
                     )));
+                    // 预览手机连着时的锁定样子（FESILENT_UI_PREVIEW_PHONE=connected）。
+                    #[cfg(target_os = "macos")]
+                    if std::env::var("FESILENT_UI_PREVIEW_PHONE").as_deref() == Ok("connected") {
+                        handle.status.set_lock(true, Some(Cause::Phone));
+                    }
                     if preview_promo() {
                         populate_promo_nearby(&handle.status);
                         handle.status.set_peer_fingerprint([1; 32]);
@@ -820,6 +858,10 @@ impl App {
                     == Some("1"),
             #[cfg(target_os = "macos")]
             drop_catcher: None,
+            #[cfg(target_os = "macos")]
+            phone_screen: None,
+            #[cfg(target_os = "macos")]
+            phone_page: views::PhonePage::new(ui_preview),
             main_wake_at: None,
             gl: None,
             egui_glow: None,
@@ -974,6 +1016,11 @@ impl App {
                     accepting.store(false, Ordering::Release);
                 }
                 self.handle.stop();
+                // 组件的输入一断就开始收尾，不用等它
+                #[cfg(target_os = "macos")]
+                {
+                    self.phone_screen = None;
+                }
                 let previous = self.handle.thread.take();
                 let proxy = self.proxy.clone();
                 std::thread::spawn(move || {
@@ -1050,6 +1097,8 @@ impl App {
         if !self.window_visible || self.window_occluded {
             // 窗口隐藏或被完全遮挡：只同步托盘菜单与后台操作结果，不跑布局、不拷贝帧缓冲。
             self.set_toggle_text(self.handle.is_running());
+            #[cfg(target_os = "macos")]
+            self.phone_page.hidden();
             return;
         }
         let (Some(mut egui_glow), Some(gl_window)) = (self.egui_glow.take(), self.gl_window.take())
@@ -1060,7 +1109,15 @@ impl App {
             gl_window.make_current();
             self.current_overlay = None;
         }
+        #[cfg(target_os = "macos")]
+        let started = std::time::Instant::now();
+        let was_dark = views::is_dark_theme();
         egui_glow.run(gl_window.window(), |ctx| self.draw(ctx));
+        let dark = views::is_dark_theme();
+        if dark != was_dark {
+            // 标题栏和窗口背后的材质跟着换
+            apply_main_window_dark_native(gl_window.window(), dark);
+        }
         if let Some(gl) = &self.gl {
             use egui_glow::glow::HasContext as _;
             // SAFETY: gl 由 resumed 初始化，当前上下文有效
@@ -1079,6 +1136,8 @@ impl App {
         if self.ui_preview {
             capture_frame_if_requested(self.gl.as_deref(), gl_window.window());
         }
+        #[cfg(target_os = "macos")]
+        self.phone_page.frame_done(started);
         gl_window.swap_buffers();
         if self.hide_requested {
             self.hide_requested = false;
@@ -1101,12 +1160,7 @@ impl App {
         if self.main_window_failed {
             return false;
         }
-        let dark = effective_dark_mode(
-            self.config
-                .lock()
-                .map(|c| c.theme_mode)
-                .unwrap_or(config::ThemeMode::System),
-        );
+        let dark = self.main_window_dark();
         // SAFETY: 在活跃事件循环回调（主线程）中创建主窗口 GL 上下文。
         match unsafe { GlutinWindowContext::new(event_loop, dark) } {
             Ok(gl_window) => {
@@ -1199,12 +1253,7 @@ impl App {
         {
             egui_glow.egui_ctx.set_zoom_factor(zoom);
         }
-        let dark = effective_dark_mode(
-            self.config
-                .lock()
-                .map(|c| c.theme_mode)
-                .unwrap_or(config::ThemeMode::System),
-        );
+        let dark = self.main_window_dark();
         apply_main_window_dark_native(gl_window.window(), dark);
         views::install_theme(&egui_glow.egui_ctx, gl_window.native_material, dark);
 
@@ -1266,13 +1315,15 @@ impl App {
         }
     }
 
+    /// 主窗口此刻该是深色还是浅色：手机屏那一页总是深色，别的跟着设置和系统走。
+    fn main_window_dark(&self) -> bool {
+        let mode = self.config.lock().map(|c| c.theme_mode);
+        self.section.is_phone() || effective_dark_mode(mode.unwrap_or(config::ThemeMode::System))
+    }
+
+    /// 设置在主窗口以外改了时，先换好再重画；主窗口自己画的时候每帧都会核对。
     pub(super) fn sync_theme_from_config(&mut self) {
-        let mode = self
-            .config
-            .lock()
-            .map(|c| c.theme_mode)
-            .unwrap_or(config::ThemeMode::System);
-        let dark = effective_dark_mode(mode);
+        let dark = self.main_window_dark();
         if let (Some(egui_glow), Some(gl_window)) = (&self.egui_glow, &self.gl_window) {
             apply_main_window_dark_native(gl_window.window(), dark);
             views::install_theme(&egui_glow.egui_ctx, gl_window.native_material, dark);
@@ -1549,8 +1600,8 @@ impl ApplicationHandler<UserEvent> for App {
         if self.activation_pending && self.ensure_main_window(event_loop) {
             self.activate_window();
         }
-        // args 已用于首启 config，之后不再需要
-        let _ = &self.args;
+        #[cfg(target_os = "macos")]
+        self.sync_phone_screen();
 
         // 任务2：非首启且用户曾启用过 → 打开软件即自动开始互控，免手动点「启用」
         if !self.first_run && !self.ui_preview {
@@ -2095,7 +2146,15 @@ pub fn run(
 ) -> bool {
     let first_run =
         ui_preview_enabled() || config::config_path().map(|p| !p.exists()).unwrap_or(true);
-    let event_loop = match EventLoop::<UserEvent>::with_user_event().build() {
+    let mut builder = EventLoop::<UserEvent>::with_user_event();
+    #[cfg(target_os = "macos")]
+    if capturing() {
+        use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS as _};
+        builder
+            .with_activation_policy(ActivationPolicy::Accessory)
+            .with_activate_ignoring_other_apps(false);
+    }
+    let event_loop = match builder.build() {
         Ok(e) => e,
         Err(e) => {
             eprintln!("创建事件循环失败: {e}");
@@ -2327,6 +2386,8 @@ fn spawn_transfer_watcher(
         let mut pairing_shown = None;
         let mut activity_shown = TrayActivity::Idle;
         let mut locked_shown = status.local_locked();
+        // 锁上那一刻的原因，解开时用它判断要不要提示
+        let mut lock_cause: Option<Cause> = None;
         let mut last_history_count = crate::transfers::center().history().len();
         #[cfg(target_os = "windows")]
         let mut tick: u32 = 0;
@@ -2380,7 +2441,7 @@ fn spawn_transfer_watcher(
                         .map(|c| c.lock_shortcut.label())
                         .unwrap_or_default();
                     let (badge, title, detail, accent_kind) =
-                        blocked_crossing_notice(reason, status.auto_lock_reason(), &lock_label);
+                        blocked_crossing_notice(reason, status.auto_lock_cause(), &lock_label);
                     if proxy
                         .send_event(UserEvent::CapsuleNotice {
                             badge,
@@ -2397,29 +2458,21 @@ fn spawn_transfer_watcher(
             let locked_now = status.local_locked();
             if locked_now != locked_shown {
                 locked_shown = locked_now;
-                let auto_why = status.auto_lock_reason();
-                let (badge, title, detail, accent_kind) = if locked_now {
-                    if let Some(reason) = auto_why {
-                        ("自动锁定", "已自动锁在本机", reason, 2)
-                    } else {
-                        (
-                            "锁定",
-                            "已锁在本机",
-                            "暂时锁定，鼠标不会穿越到对端".into(),
-                            2,
-                        )
-                    }
-                } else {
-                    ("已解锁", "已解除锁定", "恢复边缘穿越与跨屏互控".into(), 1)
-                };
-                if proxy
-                    .send_event(UserEvent::CapsuleNotice {
-                        badge: badge.into(),
-                        title: title.into(),
-                        detail,
-                        accent_kind,
-                    })
-                    .is_err()
+                if locked_now {
+                    lock_cause = status.auto_lock_cause();
+                }
+                // 断线也会解开，那不是用户按的
+                let phone_here = status.connected() && status.phone_remote();
+                if let Some((badge, title, detail, accent_kind)) =
+                    lock_notice(locked_now, lock_cause.as_ref(), phone_here)
+                    && proxy
+                        .send_event(UserEvent::CapsuleNotice {
+                            badge: badge.into(),
+                            title: title.into(),
+                            detail: detail.into(),
+                            accent_kind,
+                        })
+                        .is_err()
                 {
                     return;
                 }
@@ -2498,16 +2551,39 @@ fn side_hint_notice(edge: ms_proto::Edge, current_side: &str) -> Option<(String,
     })
 }
 
+/// 锁上、解开时的胶囊提示：(徽标, 标题, 说明, 颜色类型)。`cause` 是锁上那一刻的原因，
+/// `phone_here` 是手机此刻还连着。
+fn lock_notice(
+    locked: bool,
+    cause: Option<&Cause>,
+    phone_here: bool,
+) -> Option<(&'static str, &'static str, &str, u8)> {
+    Some(match (locked, cause) {
+        // 手机连入和断开：人在手机那头，弹了也没人看；想往外穿的时候再说明原因
+        (true, Some(Cause::Phone)) => return None,
+        (false, Some(Cause::Phone)) if !phone_here => return None,
+        (true, Some(why)) => ("自动锁定", "已自动锁在本机", why.text(), 2),
+        (true, None) => ("锁定", "已锁在本机", "暂时锁定，鼠标不会穿越到对端", 2),
+        (false, _) => ("已解锁", "已解除锁定", "恢复边缘穿越与跨屏互控", 1),
+    })
+}
+
 /// F-1080：「推够了却穿不过去」的胶囊提示文案：(徽标, 标题, 说明, 颜色类型)。
 fn blocked_crossing_notice(
     reason: ms_core::engine::BlockedCrossing,
-    auto_reason: Option<String>,
+    cause: Option<Cause>,
     lock_label: &str,
 ) -> (String, String, String, u8) {
     use ms_core::engine::BlockedCrossing;
     match reason {
-        BlockedCrossing::Locked => match auto_reason {
-            Some(why) => (
+        BlockedCrossing::Locked => match cause {
+            Some(Cause::Phone) => (
+                "暂不穿屏".into(),
+                "手机断开后自动恢复".into(),
+                format!("手机正在远程，按 {lock_label} 解锁"),
+                2,
+            ),
+            Some(Cause::Rule(why)) => (
                 "已锁定".into(),
                 "穿不过去：已自动锁在本机".into(),
                 format!("{why}；离开该应用后自动恢复，或按 {lock_label} 解锁"),
@@ -2555,14 +2631,38 @@ mod tests {
         assert!(detail.contains("Ctrl + Alt + L"), "要告诉用户怎么解锁");
         let (_, _, detail, _) = blocked_crossing_notice(
             BlockedCrossing::Locked,
-            Some("前台应用「游戏」触发自动锁定".into()),
+            Some(Cause::Rule("前台应用「游戏」触发自动锁定".into())),
             "Ctrl + Alt + L",
         );
-        assert!(detail.contains("游戏") && detail.contains("自动恢复"));
+        assert!(detail.contains("游戏") && detail.contains("离开该应用后自动恢复"));
+        // 提示条上只画徽标和说明，标题要悬停才看得到：原因得写在这两处
+        let (badge, _, detail, _) = blocked_crossing_notice(
+            BlockedCrossing::Locked,
+            Some(Cause::Phone),
+            "Ctrl + Alt + L",
+        );
+        assert_eq!(badge, "暂不穿屏");
+        assert_eq!(detail, "手机正在远程，按 Ctrl + Alt + L 解锁");
         let (_, _, detail, _) = blocked_crossing_notice(BlockedCrossing::ReceiveOnly, None, "");
         assert!(detail.contains("控制方式"), "要告诉用户去哪里改");
         let (_, title, detail, _) = blocked_crossing_notice(BlockedCrossing::PeerRefused, None, "");
         assert!(title.contains("不让进入") && detail.contains("解锁") && detail.contains("往回移"));
+    }
+
+    #[test]
+    fn 手机连入断开不弹锁定提示_用户自己按的照样说() {
+        let title = |locked, cause: Option<&Cause>, phone_here| {
+            lock_notice(locked, cause, phone_here).map(|(_, title, ..)| title)
+        };
+        let phone = Some(&Cause::Phone);
+        assert_eq!(title(true, phone, true), None, "手机连入");
+        assert_eq!(title(false, phone, false), None, "手机断开，或这轮连接断了");
+        assert_eq!(title(false, phone, true), Some("已解除锁定"), "用户解锁");
+        let rule = Cause::Rule("「Keynote」全屏中，已自动锁在本机".into());
+        assert_eq!(title(true, Some(&rule), true), Some("已自动锁在本机"));
+        assert_eq!(title(false, Some(&rule), false), Some("已解除锁定"));
+        assert_eq!(title(true, None, true), Some("已锁在本机"), "手动锁定");
+        assert_eq!(title(false, None, false), Some("已解除锁定"));
     }
 
     #[test]

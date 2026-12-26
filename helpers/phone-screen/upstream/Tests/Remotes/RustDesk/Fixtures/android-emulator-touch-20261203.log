@@ -1,0 +1,178 @@
+# 点按A
+0.000000000 move (-788,887) ud=100
+0.000422583 Ldown (-540,930) clicks=1 ud=100
+0.001815625 Lup (-540,930) clicks=0 ud=100
+# 点按B
+2.754577875 move (-292,1817) ud=100
+2.757482042 Ldown (-292,1817) clicks=1 ud=100
+2.760116792 Lup (-292,1817) clicks=0 ud=100
+# 长按1秒
+5.641099625 move (-540,1197) ud=100
+5.641408417 Rdown (-292,1817) clicks=1 ud=100
+5.641888417 Rup (-540,1197) clicks=0 ud=100
+6.174465292 Lup (-540,1197) clicks=0 ud=100
+# 双击
+9.068117875 move (-540,1197) ud=100
+9.141585250 Ldown (-540,1197) clicks=1 ud=100
+9.143000417 Lup (-540,1197) clicks=0 ud=100
+9.143692167 Ldown (-540,1197) clicks=2 ud=100
+9.143939500 Lup (-540,1197) clicks=2 ud=100
+# 单指慢上
+12.122187792 move (-726,1817) ud=100
+12.122746375 move (-726,1817) ud=100
+12.131262167 Ldown (-726,1817) clicks=1 ud=100
+12.131950583 Ldrag (-726,1708) clicks=1 ud=100
+12.163731000 Ldrag (-726,1693) clicks=1 ud=100
+12.206352292 Ldrag (-726,1677) clicks=1 ud=100
+12.246372292 Ldrag (-726,1662) clicks=1 ud=100
+12.290276833 Ldrag (-726,1646) clicks=1 ud=100
+12.329908875 Ldrag (-726,1631) clicks=1 ud=100
+12.374206208 Ldrag (-726,1615) clicks=1 ud=100
+12.415965875 Ldrag (-726,1600) clicks=1 ud=100
+12.450293250 Ldrag (-726,1584) clicks=1 ud=100
+12.486253250 Ldrag (-726,1569) clicks=1 ud=100
+12.522767333 Ldrag (-726,1553) clicks=1 ud=100
+12.559052917 Ldrag (-726,1538) clicks=1 ud=100
+12.596640833 Ldrag (-726,1522) clicks=1 ud=100
+12.646630625 Ldrag (-726,1507) clicks=1 ud=100
+12.682460750 Ldrag (-726,1491) clicks=1 ud=100
+12.717682750 Ldrag (-726,1476) clicks=1 ud=100
+12.756439083 Ldrag (-726,1460) clicks=1 ud=100
+12.809256417 Ldrag (-726,1445) clicks=1 ud=100
+12.846607000 Ldrag (-726,1429) clicks=1 ud=100
+12.885342167 Ldrag (-726,1414) clicks=1 ud=100
+12.925622667 Ldrag (-726,1398) clicks=1 ud=100
+12.968580208 Ldrag (-726,1383) clicks=1 ud=100
+13.009301167 Ldrag (-726,1367) clicks=1 ud=100
+13.049594042 Ldrag (-726,1352) clicks=1 ud=100
+13.092940792 Ldrag (-726,1336) clicks=1 ud=100
+13.144181125 Ldrag (-726,1321) clicks=1 ud=100
+13.190979708 Ldrag (-726,1305) clicks=1 ud=100
+13.240772042 Ldrag (-726,1290) clicks=1 ud=100
+13.290583167 Ldrag (-726,1274) clicks=1 ud=100
+13.327979792 Ldrag (-726,1259) clicks=1 ud=100
+13.361500875 Ldrag (-726,1243) clicks=1 ud=100
+13.396290708 Ldrag (-726,1228) clicks=1 ud=100
+13.441708875 Ldrag (-726,1212) clicks=1 ud=100
+13.487974917 Ldrag (-726,1197) clicks=1 ud=100
+13.531817917 Ldrag (-726,1181) clicks=1 ud=100
+13.567831250 Ldrag (-726,1166) clicks=1 ud=100
+13.609294875 Ldrag (-726,1150) clicks=1 ud=100
+13.658324000 Ldrag (-726,1135) clicks=1 ud=100
+13.702688333 Ldrag (-726,1119) clicks=1 ud=100
+13.768165583 Ldrag (-726,1104) clicks=1 ud=100
+13.810350708 Ldrag (-726,1088) clicks=1 ud=100
+13.854355083 Ldrag (-726,1073) clicks=1 ud=100
+13.891122833 Ldrag (-726,1057) clicks=1 ud=100
+13.937269333 Ldrag (-726,1042) clicks=1 ud=100
+13.975125167 Ldrag (-726,1026) clicks=1 ud=100
+14.015127542 Ldrag (-726,1011) clicks=1 ud=100
+14.050121333 Ldrag (-726,995) clicks=1 ud=100
+14.090198833 Ldrag (-726,980) clicks=1 ud=100
+14.134379625 Ldrag (-726,964) clicks=1 ud=100
+14.171573167 Ldrag (-726,949) clicks=1 ud=100
+14.209423875 Ldrag (-726,933) clicks=1 ud=100
+14.258928250 Ldrag (-726,918) clicks=1 ud=100
+14.290565750 Ldrag (-726,902) clicks=1 ud=100
+14.322244292 Ldrag (-726,887) clicks=1 ud=100
+14.361837083 Lup (-726,887) clicks=0 ud=100
+# 单指快上
+17.078636792 move (-355,1972) ud=100
+17.078980083 move (-355,1834) ud=100
+17.079250875 Ldown (-726,887) clicks=1 ud=100
+17.080491875 move (-355,1834) ud=100
+17.118234875 Ldrag (-355,1696) clicks=1 ud=100
+17.161612333 Ldrag (-355,1559) clicks=1 ud=100
+17.205428083 Ldrag (-355,1421) clicks=1 ud=100
+17.253379917 Ldrag (-355,1283) clicks=1 ud=100
+17.298809667 Ldrag (-355,1145) clicks=1 ud=100
+17.331301500 Ldrag (-355,1007) clicks=1 ud=100
+17.379617125 Ldrag (-355,870) clicks=1 ud=100
+17.421382708 Ldrag (-355,732) clicks=1 ud=100
+17.447439958 Lup (-355,732) clicks=0 ud=100
+# 按0.6后拖
+20.633844708 move (-540,980) ud=100
+20.634571542 Rdown (-540,980) clicks=1 ud=100
+20.635457458 Rup (-540,980) clicks=0 ud=100
+21.543736250 Lup (-540,980) clicks=0 ud=100
+# 按0.3后拖
+24.722900667 move (-479,980) ud=100
+24.723334458 move (-479,980) ud=100
+24.723594542 Ldown (-540,980) clicks=1 ud=100
+24.724673000 move (-479,1083) ud=100
+24.767608167 Ldrag (-479,1109) clicks=1 ud=100
+24.818432375 Ldrag (-479,1135) clicks=1 ud=100
+24.854677917 Ldrag (-479,1161) clicks=1 ud=100
+24.899136250 Ldrag (-479,1186) clicks=1 ud=100
+24.941591125 Ldrag (-479,1212) clicks=1 ud=100
+24.983492042 Ldrag (-479,1238) clicks=1 ud=100
+25.028143292 Ldrag (-479,1264) clicks=1 ud=100
+25.069413708 Ldrag (-479,1290) clicks=1 ud=100
+25.105804792 Ldrag (-479,1316) clicks=1 ud=100
+25.143836250 Ldrag (-479,1341) clicks=1 ud=100
+25.185492833 Ldrag (-479,1367) clicks=1 ud=100
+25.231321708 Ldrag (-479,1393) clicks=1 ud=100
+25.283873125 Ldrag (-479,1419) clicks=1 ud=100
+25.322564667 Ldrag (-479,1445) clicks=1 ud=100
+25.367954375 Lup (-479,1445) clicks=0 ud=100
+# 三指上
+28.332377417 scroll (-479,1445) lines=-1,0 px=-10,0 continuous=0 phase=0 momentum=0 ud=0
+28.385864208 scroll (-479,1445) lines=-1,0 px=-10,0 continuous=0 phase=0 momentum=0 ud=0
+28.430087833 scroll (-479,1445) lines=-1,0 px=-10,0 continuous=0 phase=0 momentum=0 ud=0
+28.471469958 scroll (-479,1445) lines=-1,0 px=-10,0 continuous=0 phase=0 momentum=0 ud=0
+28.515655958 scroll (-479,1445) lines=-1,0 px=-10,0 continuous=0 phase=0 momentum=0 ud=0
+28.561296125 scroll (-479,1445) lines=-1,0 px=-10,0 continuous=0 phase=0 momentum=0 ud=0
+28.607250500 scroll (-479,1445) lines=-1,0 px=-10,0 continuous=0 phase=0 momentum=0 ud=0
+28.646208208 scroll (-479,1445) lines=-1,0 px=-10,0 continuous=0 phase=0 momentum=0 ud=0
+28.691078500 scroll (-479,1445) lines=-1,0 px=-10,0 continuous=0 phase=0 momentum=0 ud=0
+28.729675458 scroll (-479,1445) lines=-1,0 px=-10,0 continuous=0 phase=0 momentum=0 ud=0
+28.766867958 scroll (-479,1445) lines=-1,0 px=-10,0 continuous=0 phase=0 momentum=0 ud=0
+28.835180042 scroll (-479,1445) lines=-1,0 px=-10,0 continuous=0 phase=0 momentum=0 ud=0
+28.874817458 scroll (-479,1445) lines=-1,0 px=-10,0 continuous=0 phase=0 momentum=0 ud=0
+28.911073500 scroll (-479,1445) lines=-1,0 px=-10,0 continuous=0 phase=0 momentum=0 ud=0
+28.953804375 scroll (-479,1445) lines=-1,0 px=-10,0 continuous=0 phase=0 momentum=0 ud=0
+29.016977583 scroll (-479,1445) lines=-1,0 px=-10,0 continuous=0 phase=0 momentum=0 ud=0
+29.062488250 scroll (-479,1445) lines=-1,0 px=-10,0 continuous=0 phase=0 momentum=0 ud=0
+29.115650500 scroll (-479,1445) lines=-1,0 px=-10,0 continuous=0 phase=0 momentum=0 ud=0
+29.159797458 scroll (-479,1445) lines=-1,0 px=-10,0 continuous=0 phase=0 momentum=0 ud=0
+29.210445167 scroll (-479,1445) lines=-1,0 px=-10,0 continuous=0 phase=0 momentum=0 ud=0
+29.247188417 scroll (-479,1445) lines=-1,0 px=-10,0 continuous=0 phase=0 momentum=0 ud=0
+29.290900458 scroll (-479,1445) lines=-1,0 px=-10,0 continuous=0 phase=0 momentum=0 ud=0
+29.334480708 scroll (-479,1445) lines=-1,0 px=-10,0 continuous=0 phase=0 momentum=0 ud=0
+29.371436667 scroll (-479,1445) lines=-1,0 px=-10,0 continuous=0 phase=0 momentum=0 ud=0
+29.418639292 scroll (-479,1445) lines=-1,0 px=-10,0 continuous=0 phase=0 momentum=0 ud=0
+29.457147542 scroll (-479,1445) lines=-1,0 px=-10,0 continuous=0 phase=0 momentum=0 ud=0
+29.510911125 scroll (-479,1445) lines=-1,0 px=-10,0 continuous=0 phase=0 momentum=0 ud=0
+29.560115292 scroll (-479,1445) lines=-1,0 px=-10,0 continuous=0 phase=0 momentum=0 ud=0
+29.605057292 scroll (-479,1445) lines=-1,0 px=-10,0 continuous=0 phase=0 momentum=0 ud=0
+29.656356833 scroll (-479,1445) lines=-1,0 px=-10,0 continuous=0 phase=0 momentum=0 ud=0
+29.702709792 scroll (-479,1445) lines=-1,0 px=-10,0 continuous=0 phase=0 momentum=0 ud=0
+29.754090000 scroll (-479,1445) lines=-1,0 px=-10,0 continuous=0 phase=0 momentum=0 ud=0
+29.794242708 scroll (-479,1445) lines=-1,0 px=-10,0 continuous=0 phase=0 momentum=0 ud=0
+29.834398333 scroll (-479,1445) lines=-1,0 px=-10,0 continuous=0 phase=0 momentum=0 ud=0
+29.883192542 scroll (-479,1445) lines=-1,0 px=-10,0 continuous=0 phase=0 momentum=0 ud=0
+29.929056750 scroll (-479,1445) lines=-1,0 px=-10,0 continuous=0 phase=0 momentum=0 ud=0
+29.972348000 scroll (-479,1445) lines=-1,0 px=-10,0 continuous=0 phase=0 momentum=0 ud=0
+30.016773375 scroll (-479,1445) lines=-1,0 px=-10,0 continuous=0 phase=0 momentum=0 ud=0
+30.059715167 scroll (-479,1445) lines=-1,0 px=-10,0 continuous=0 phase=0 momentum=0 ud=0
+30.113323542 scroll (-479,1445) lines=-1,0 px=-10,0 continuous=0 phase=0 momentum=0 ud=0
+30.155883167 scroll (-479,1445) lines=-1,0 px=-10,0 continuous=0 phase=0 momentum=0 ud=0
+30.208988542 scroll (-479,1445) lines=-1,0 px=-10,0 continuous=0 phase=0 momentum=0 ud=0
+30.253808750 scroll (-479,1445) lines=-1,0 px=-10,0 continuous=0 phase=0 momentum=0 ud=0
+30.306753250 scroll (-479,1445) lines=-1,0 px=-10,0 continuous=0 phase=0 momentum=0 ud=0
+30.355311000 scroll (-479,1445) lines=-1,0 px=-10,0 continuous=0 phase=0 momentum=0 ud=0
+30.410920125 scroll (-479,1445) lines=-1,0 px=-10,0 continuous=0 phase=0 momentum=0 ud=0
+30.453896375 scroll (-479,1445) lines=-1,0 px=-10,0 continuous=0 phase=0 momentum=0 ud=0
+30.498230833 scroll (-479,1445) lines=-1,0 px=-10,0 continuous=0 phase=0 momentum=0 ud=0
+30.541213500 scroll (-479,1445) lines=-1,0 px=-10,0 continuous=0 phase=0 momentum=0 ud=0
+30.575093583 scroll (-479,1445) lines=-1,0 px=-10,0 continuous=0 phase=0 momentum=0 ud=0
+30.615916833 scroll (-479,1445) lines=-1,0 px=-10,0 continuous=0 phase=0 momentum=0 ud=0
+30.660521917 scroll (-479,1445) lines=-1,0 px=-10,0 continuous=0 phase=0 momentum=0 ud=0
+30.703544958 scroll (-479,1445) lines=-1,0 px=-10,0 continuous=0 phase=0 momentum=0 ud=0
+30.748203750 scroll (-479,1445) lines=-1,0 px=-10,0 continuous=0 phase=0 momentum=0 ud=0
+# 双指上
+36.000677167 Lup (-479,1445) clicks=0 ud=100
+# 点按C
+39.047861208 move (-168,1414) ud=100
+39.048357292 Ldown (-479,1445) clicks=1 ud=100
+39.049888583 Lup (-479,1445) clicks=0 ud=100

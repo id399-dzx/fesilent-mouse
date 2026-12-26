@@ -15,7 +15,7 @@ use winit::window::Window;
 use crate::config;
 
 use super::tray::load_window_icon;
-use super::ui_preview_enabled;
+use super::{capturing, quiet_corner, ui_preview_enabled};
 
 pub(super) struct GlutinWindowContext {
     window: Window,
@@ -147,9 +147,24 @@ impl GlutinWindowContext {
                 win_attrs = win_attrs.with_position(winit::dpi::LogicalPosition::new(x, y));
             }
         }
+        if capturing()
+            && let Some(screen) = event_loop.primary_monitor()
+        {
+            let (pos, size) = (screen.position(), screen.size());
+            let (x, y) = quiet_corner(
+                (f64::from(pos.x), f64::from(pos.y)),
+                (f64::from(size.width), f64::from(size.height)),
+            );
+            win_attrs = win_attrs.with_position(winit::dpi::PhysicalPosition::new(x, y));
+        }
 
         // SAFETY: 同本函数约定。
-        unsafe { Self::new_with(event_loop, win_attrs, want_material, want_material, dark) }
+        let created =
+            unsafe { Self::new_with(event_loop, win_attrs, want_material, want_material, dark) }?;
+        if capturing() {
+            let _ = created.window.set_cursor_hittest(false);
+        }
+        Ok(created)
     }
 
     /// 按给定窗口属性创建 GL 窗口（主窗口与托盘面板共用）。

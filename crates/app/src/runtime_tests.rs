@@ -4,6 +4,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use super::*;
+use crate::auto_lock::Cause;
 use ms_platform::{
     Autostart, Button, EventSink, HidKey, PlatformError, ScreenInfo, SecureStore, VirtualScreen,
 };
@@ -194,6 +195,7 @@ struct Session {
     peer: Conn,
     state: Arc<FakeState>,
     status: Arc<ConnStatus>,
+    config: Arc<Mutex<Config>>,
     running: Arc<AtomicBool>,
     commands: mpsc::UnboundedSender<Msg>,
     task: JoinHandle<Result<(), String>>,
@@ -210,6 +212,15 @@ impl Session {
 
     /// `datagrams`：对端为新版，协商移动数据报（序号跨轮次连续）。
     async fn start_with(datagrams: bool) -> Self {
+        Self::start_on(Arc::new(ConnStatus::new()), datagrams, |_| {}).await
+    }
+
+    /// `status` 接着上一轮会话的用；`tune` 改这一轮的设置。
+    async fn start_on(
+        status: Arc<ConnStatus>,
+        datagrams: bool,
+        tune: impl FnOnce(&mut Config),
+    ) -> Self {
         let own_ep = Endpoint::new(
             "127.0.0.1:0".parse().unwrap(),
             &Identity::generate().unwrap(),
@@ -272,26 +283,30 @@ impl Session {
             let _ = reader.await;
         });
         let state = FakeState::new();
-        let status = Arc::new(ConnStatus::new());
         let running = Arc::new(AtomicBool::new(true));
+        let args = Args {
+            no_tray: true,
+            no_clipboard: true,
+            screen: (800.0, 600.0),
+            peer_screen: (800.0, 600.0),
+            side: "right".into(),
+            ..Args::default()
+        };
+        let mut config = Config::from_args(&args);
+        config.mac_control = true;
+        config.shortcuts_enabled = false;
+        // 前台应用是问系统要的：跑测试的人正开着全屏窗口，也不能影响结果
+        config.auto_lock_fullscreen = false;
+        tune(&mut config);
+        let config = Arc::new(Mutex::new(config));
         let task = {
             let conn = own.clone();
             let ep = own_ep.clone();
             let state = state.clone();
             let status = status.clone();
             let running = running.clone();
+            let config = config.clone();
             tokio::spawn(async move {
-                let args = Args {
-                    no_tray: true,
-                    no_clipboard: true,
-                    screen: (800.0, 600.0),
-                    peer_screen: (800.0, 600.0),
-                    side: "right".into(),
-                    ..Args::default()
-                };
-                let mut config = Config::from_args(&args);
-                config.mac_control = true;
-                config.shortcuts_enabled = false;
                 let files_link = Arc::new(crate::xfer::FileLink::new(conn.clone(), None));
                 run_session(
                     &conn,
@@ -299,7 +314,7 @@ impl Session {
                     &files_link,
                     &FakePlatform(state),
                     &args,
-                    &Arc::new(Mutex::new(config)),
+                    &config,
                     &running,
                     &status,
                     true,
@@ -315,6 +330,7 @@ impl Session {
             peer,
             state,
             status,
+            config,
             running,
             commands,
             task,
@@ -323,13 +339,41 @@ impl Session {
         }
     }
 
-    async fn grab(&self) {
-        self.state.sink.lock().unwrap().as_mut().unwrap()(InputEvent::MouseMove {
+    /// 本机的键鼠动了。
+    fn local(&self, event: InputEvent) {
+        self.state.sink.lock().unwrap().as_mut().unwrap()(event);
+    }
+
+    /// 朝对端那条边使劲推一下。
+    fn push(&self) {
+        self.local(InputEvent::MouseMove {
             dx: 200.0,
             dy: 0.0,
             ax: 799.0,
             ay: 300.0,
         });
+    }
+
+    /// 推几下都穿不过去。
+    async fn assert_stays(&self, why: &str) {
+        for _ in 0..3 {
+            self.push();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            self.status.control_state(),
+            ms_core::control::ControlState::Local,
+            "{why}"
+        );
+    }
+
+    async fn stop(self) {
+        self.running.store(false, Ordering::Release);
+        self.finish(None).await;
+    }
+
+    async fn grab(&self) {
+        self.push();
         until(|| self.status.control_state() == ms_core::control::ControlState::Remote).await;
         assert!(self.state.calls.lock().unwrap().contains(&"grab"));
     }
@@ -427,7 +471,171 @@ async fn 会话_显示器变化时退出旧坐标会话并释放输入() {
     let session = Session::start().await;
     session.grab().await;
     session.state.screen_width.store(1024, Ordering::Release);
+    // 手机连入时屏幕会连着变几次，先等它稳定
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(session.status.connected(), "刚变就断开了");
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while !session.task.is_finished() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("稳定后应当重连");
+    assert!(
+        session.status.screen_changed_at().is_some(),
+        "下一轮会话要知道屏幕刚变过"
+    );
     session.finish(Some("显示器排列或分辨率已变化")).await;
+}
+
+#[tokio::test]
+async fn 会话_屏幕刚变过又变_多等一会儿再断开() {
+    let status = Arc::new(ConnStatus::new());
+    // 上一轮会话刚因为屏幕变化断开
+    status.set_screen_changed_at(Some(std::time::Instant::now()));
+    let session = Session::start_on(status.clone(), false, |_| {}).await;
+    session.state.screen_width.store(1024, Ordering::Release);
+    tokio::time::sleep(Duration::from_millis(3700)).await;
+    assert!(status.connected(), "多半还会再变，不该这么快又断开");
+    session.stop().await;
+}
+
+#[tokio::test]
+async fn 会话_手机连入时收回控制并暂停穿屏_断开后恢复() {
+    let session = Session::start().await;
+    session.grab().await;
+    session.status.set_phone_remote(true);
+    until(|| session.status.local_locked()).await;
+    assert_eq!(
+        session.status.control_state(),
+        ms_core::control::ControlState::Local,
+        "正控制对端就先收回来"
+    );
+    assert_eq!(session.status.auto_lock_cause(), Some(Cause::Phone));
+    let release = Msg::ReleaseAll(ms_proto::ReleaseAll {}).msg_type();
+    until(|| session.peer_received.lock().unwrap().contains(&release)).await;
+    // 手机屏排在主屏旁边，在它上面怎么滑都不算往外推；真在主屏边上推才说明原因
+    for _ in 0..10 {
+        session.local(InputEvent::MouseMove {
+            dx: 50.0,
+            dy: 0.0,
+            ax: 1000.0,
+            ay: 300.0,
+        });
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(session.status.take_blocked_crossing(), None);
+    session.assert_stays("手机连着").await;
+    assert_eq!(
+        session.status.take_blocked_crossing(),
+        Some(ms_core::engine::BlockedCrossing::Locked)
+    );
+    session.status.set_phone_remote(false);
+    until(|| !session.status.local_locked()).await;
+    assert_eq!(session.status.auto_lock_cause(), None);
+    session.grab().await;
+    session.stop().await;
+}
+
+#[tokio::test]
+async fn 会话_手机连着时用户解锁_重连后仍不锁() {
+    let status = Arc::new(ConnStatus::new());
+    status.set_phone_remote(true);
+    let start = || Session::start_on(status.clone(), false, |_| {});
+    // 没解锁过：手机连着时换一轮会话，要接着锁
+    for _ in 0..2 {
+        let session = start().await;
+        until(|| status.local_locked()).await;
+        session.stop().await;
+    }
+    let session = start().await;
+    until(|| status.local_locked()).await;
+    status.request_local_lock(false);
+    until(|| !status.local_locked()).await;
+    session.grab().await;
+    session.stop().await;
+    let session = start().await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!status.local_locked(), "用户已经说了不要锁");
+    session.grab().await;
+    // 手机走了再来，是新的一次
+    status.set_phone_remote(false);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    status.set_phone_remote(true);
+    until(|| status.local_locked()).await;
+    session.stop().await;
+}
+
+#[tokio::test]
+async fn 会话_手机连着时按快捷键解锁_同样算数() {
+    let status = Arc::new(ConnStatus::new());
+    status.set_phone_remote(true);
+    let session = Session::start_on(status.clone(), false, |c| c.shortcuts_enabled = true).await;
+    until(|| status.local_locked()).await;
+    let lock = session.config.lock().unwrap().lock_shortcut.binding();
+    let modifiers = [
+        (lock.ctrl, 0xE0),
+        (lock.shift, 0xE1),
+        (lock.alt, 0xE2),
+        (lock.meta, 0xE3),
+    ];
+    let keys: Vec<u16> = modifiers
+        .into_iter()
+        .filter_map(|(used, hid)| used.then_some(hid))
+        .chain([lock.key])
+        .collect();
+    for down in [true, false] {
+        for &key in &keys {
+            session.local(InputEvent::Key {
+                key: HidKey(key),
+                down,
+            });
+        }
+    }
+    until(|| !status.local_locked()).await;
+    session.stop().await;
+    let session = Session::start_on(status.clone(), false, |_| {}).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!status.local_locked(), "重连后不能又锁上");
+    session.grab().await;
+    session.stop().await;
+}
+
+#[tokio::test]
+async fn 会话_用户自己锁上的_手机走了也不解开() {
+    let session = Session::start().await;
+    let status = session.status.clone();
+    status.request_local_lock(true);
+    until(|| status.local_locked()).await;
+    status.set_phone_remote(true);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        status.auto_lock_cause(),
+        None,
+        "说成「手机断开后自动恢复」就不对了"
+    );
+    status.set_phone_remote(false);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(status.local_locked());
+    session.assert_stays("还锁着").await;
+    session.stop().await;
+}
+
+#[tokio::test]
+async fn 会话_手机连着时改设置_仍锁着且不算手动锁定() {
+    let status = Arc::new(ConnStatus::new());
+    status.set_phone_remote(true);
+    let session = Session::start_on(status.clone(), false, |_| {}).await;
+    until(|| status.local_locked()).await;
+    session.config.lock().unwrap().display_offset = 0.25;
+    // 设置每秒看一次
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    session.assert_stays("手机连着").await;
+    assert_eq!(status.auto_lock_cause(), Some(Cause::Phone));
+    status.set_phone_remote(false);
+    until(|| !status.local_locked()).await;
+    session.grab().await;
+    session.stop().await;
 }
 
 #[tokio::test]

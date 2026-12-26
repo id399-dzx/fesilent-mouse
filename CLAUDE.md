@@ -72,7 +72,7 @@ app/网络层的**真机功能验证**仍归 H-2 批次（T-501/T-701）；但"�
 
 ## 4. 验证协议（"完成"的定义）
 
-- **每个任务的最低门槛**：`bash scripts/verify.sh` 全绿（= CI 同命令：fmt --check、`clippy --workspace --all-targets -D warnings`、Windows 目标 clippy（装了 zig 时查整个工作区，否则只查平台层）、任务编号检查、`test --workspace --no-fail-fast`）。不得用 `命令 | tail` 之类会吞退出码的写法自行拼凑校验；未跑通该脚本不得提交。（UI 为 egui + tray-icon 纯 Rust，无前端工程；UI 任务的额外验证是 `cargo build -p ms-app` 通过，**不涉及 pnpm/npm**。）
+- **每个任务的最低门槛**：`bash scripts/verify.sh` 全绿（= CI 同命令、同一个 Rust 版本：fmt --check、`clippy --workspace --all-targets -D warnings`、Windows 目标 clippy（装了 zig 时查整个工作区，否则只查平台层）、任务编号检查、`test --workspace --no-fail-fast`）。不得用 `命令 | tail` 之类会吞退出码的写法自行拼凑校验；未跑通该脚本不得提交。（UI 为 egui + tray-icon 纯 Rust，无前端工程；UI 任务的额外验证是 `cargo build -p ms-app` 通过，**不涉及 pnpm/npm**。）
 - **平台相关代码**：macOS 侧本机实测；Windows 侧编译通过 + 单测（可在 mac 上跑的逻辑部分）通过即可标 `已完成`，并自动在对应的 H-2 批次任务中登记待真机验证项。
 - **禁止**：跳过验证直接标完成；为让测试通过而放宽断言/删除测试；用 `#[ignore]` 掩盖失败（确需 ignore 必须在备注说明原因与恢复条件）。
 - 回归保障：修一个 bug 必须先写复现测试（能写的话），再修。
@@ -126,6 +126,7 @@ app/网络层的**真机功能验证**仍归 H-2 批次（T-501/T-701）；但"�
 
 **本机就能查出 CI 才报的错（R1 复发）**
 - 本机须装 `zig`（`brew install zig`）：`verify.sh` 据此对整个工作区跑 Windows 目标 clippy，含 `ms-app` 与 `ms-platform-macos` 的平台门控（verify.sh；12-14、12-16、12-12 三次只在 CI 暴露的错误已回放验证可在本机抓到）。
+- Rust 版本固定在 `rust-toolchain.toml`，本机与 CI 共用（verify.sh 第一步核对实际用的版本，不一致就停）。F-1093 就是 CI 自动换了新版，没改过的代码也报错。升级时改 `channel`，把新版多报的问题一起改完再提交；CI 里不要另外写版本号。
 
 **穿屏 / 收回 / 锁定 / 落点（R7）**
 - 改动引擎里消费本机位移的逻辑（蓄力、背离清零、收回、落点、锁定），或任一平台计算移动事件的代码，必须跑通并按需扩充 `crates/core/tests/crossing_matrix.rs`；修 Bug 先在矩阵里加一格看它失败（cargo test；平台契约见 TECH-REVIEW B-23）。

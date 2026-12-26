@@ -3,7 +3,8 @@
 
 APP_DST="/Applications/Fesilent Mouse.app"
 
-latest_log() { ls -t "$HOME/Library/Logs/FesilentMouse/"* 2>/dev/null | head -1; }
+# 只认主程序的日志：手机屏组件的 phone-screen.log 也在这个目录里，常常比它更新。
+latest_log() { ls -t "$HOME/Library/Logs/FesilentMouse/"mouseshare.log* 2>/dev/null | head -1; }
 
 # 本机此刻是否被对端控制（看最近一次进入/退出被控的日志）。
 controlled_now() {

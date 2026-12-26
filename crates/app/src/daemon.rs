@@ -18,6 +18,7 @@ use ms_net::{
 use ms_platform::{ClipboardAccess, InputCapture, InputEvent, InputInject, Platform, Rect};
 use ms_proto::{Edge, Layout, Msg, Ping, Pong};
 
+use crate::auto_lock::{self, Cause};
 use crate::cli::Args;
 use crate::clip;
 use crate::config::{Config, DEFAULT_PEER_PORT, normalize_peer_address};
@@ -185,45 +186,38 @@ pub fn open_input_permission_settings() {
     make_platform().open_input_permission_settings();
 }
 
-/// 查询当前前台应用名与是否处于全屏独占态（用于 Phase 1 自动防误触锁定）。
-fn foreground_app_state() -> (Option<String>, bool) {
-    #[cfg(target_os = "macos")]
-    {
-        ms_platform_macos::window::foreground_app_state()
-    }
-    #[cfg(target_os = "windows")]
-    {
-        ms_platform_windows::window::foreground_app_state()
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    {
-        (None, false)
+/// 用户自己锁上或解开了。解开时，此刻自动锁定的原因一并作罢，否则马上又锁上。
+fn user_locked(locked: bool, status: &ConnStatus) {
+    let mut auto = status.auto_lock();
+    tracing::info!(target: "mouseshare::app", locked, auto = ?auto.cause(), "用户切换临时锁定");
+    if !locked {
+        auto.dismiss();
     }
 }
 
-/// 纯函数：根据前台应用名与全屏标志，判断是否命中自动防误触锁定并返回提示原因。
-fn match_auto_lock(
-    app_name: Option<&str>,
-    fullscreen: bool,
-    auto_fullscreen: bool,
-    rules: &[String],
-) -> Option<String> {
-    if let Some(name) = app_name {
-        let lower = name.to_lowercase();
-        for rule in rules {
-            let trimmed = rule.trim();
-            if !trimmed.is_empty() && lower.contains(&trimmed.to_lowercase()) {
-                return Some(format!("前台应用「{name}」触发自动锁定"));
-            }
+/// 自动锁定的原因变了，记一行。`took_back`：手机连入时正控制对端，已经收回来了。
+fn log_auto_lock(change: &auto_lock::Change, took_back: bool, locked: bool) {
+    match (&change.from, &change.to) {
+        (_, Some(Cause::Phone)) => {
+            tracing::info!(target: "mouseshare::app", took_back, "手机连入：暂停向外穿屏");
         }
+        (_, Some(Cause::Rule(why))) => {
+            tracing::info!(target: "mouseshare::app", reason = %why, "自动锁定：只拦本机穿出，另一台仍可进入");
+        }
+        (Some(Cause::Phone), None) => {
+            tracing::info!(target: "mouseshare::app", locked, "手机已断开：恢复穿屏");
+        }
+        _ => tracing::info!(target: "mouseshare::app", locked, "自动锁定解除"),
     }
-    if auto_fullscreen && fullscreen {
-        return Some(match app_name {
-            Some(name) if !name.trim().is_empty() => format!("「{name}」全屏中，已自动锁在本机"),
-            _ => "检测到全屏场景，已自动锁在本机".into(),
-        });
-    }
-    None
+}
+
+/// 把锁定的情况说给界面。用户自己锁的不带原因：自动的原因消失了，它也不会解开。
+fn publish_lock(engine: &Engine, status: &ConnStatus) {
+    let cause = engine
+        .auto_locked()
+        .then(|| status.auto_lock().cause().cloned())
+        .flatten();
+    status.set_lock(engine.local_locked(), cause);
 }
 
 /// 把一条内容写回系统剪贴板（供设置窗剪贴板历史「回填」使用，T-808）。
@@ -1527,7 +1521,7 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
         None
     };
     let mut input_stats = InputPerformance::default();
-    let checker = SessionChecker::spawn(platform.clone(), own)
+    let checker = SessionChecker::spawn(platform.clone(), own, Arc::clone(status))
         .map_err(|e| format!("启动会话检查线程失败：{e}"))?;
     let mut receiver = InputReceiver::new(recv_stream);
     let mut key_stats = KeyLinkStats::default();
@@ -1535,8 +1529,8 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
     let mut capsule_tracker = ms_core::input_map::ShortcutTracker::default();
     let mut last_tension: f32 = 0.0;
     let mut auto_lock_ticks: u32 = 0;
-    let mut auto_locked = false;
-    let mut manual_locked = false;
+    let mut lock_rule: Option<String> = None;
+    status.auto_lock().restart();
 
     // 拖放图标：对端告知它正带着文件进入本机（DragCarry），或对端暂存的文件等本机松手。
     let mut peer_carry: Option<u32> = None;
@@ -1623,14 +1617,10 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
                     }
                 }
                 if let Some(locked) = status.take_lock_request() {
-                    manual_locked = locked;
-                    if !locked {
-                        auto_locked = false;
-                        status.set_auto_lock_reason(None);
-                    }
+                    user_locked(locked, status);
                     let out = engine.set_local_lock(locked);
                     apply(out, &mut capture, &mut inject, &mut sender, &mut key_stats, &mut input_stats, status).await?;
-                    status.set_local_locked(engine.local_locked());
+                    publish_lock(&engine, status);
                     status.set_control_state(engine.state());
                 }
                 // Phase 3：零拷贝文件中转架（File Shelf）一键直传对端队列。
@@ -1638,7 +1628,10 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
                 if !shelf_files.is_empty() && file_transfer {
                     xfer::spawn_send(files_link, shelf_files);
                 }
-                // Phase 1：全屏独占 / 按前台应用自动防误触锁定（约每 700ms 轮询一次，不覆盖用户手动锁定）。
+                // 自动锁定：手机连没连着每轮都看，前台应用约每 700ms 看一次。
+                if auto_lock_ticks.is_multiple_of(14) {
+                    lock_rule = auto_lock::current_rule(config);
+                }
                 auto_lock_ticks = auto_lock_ticks.wrapping_add(1);
                 // F-1078：本线程没有事件循环，系统返回的自动释放对象（前台应用、剪贴板等）
                 // 需每秒手动回收一次，否则一直堆到互控线程退出。
@@ -1646,35 +1639,22 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
                 if auto_lock_ticks.is_multiple_of(20) {
                     ms_platform_macos::pool::drain_thread_pool();
                 }
-                if auto_lock_ticks.is_multiple_of(14) && !manual_locked {
-                    let (check_fs, check_apps) = config
-                        .lock()
-                        .map(|c| (c.auto_lock_fullscreen, c.auto_lock_apps.clone()))
-                        .unwrap_or((false, Vec::new()));
-                    let reason = if check_fs || !check_apps.is_empty() {
-                        let (fg_name, fg_fs) = foreground_app_state();
-                        match_auto_lock(fg_name.as_deref(), fg_fs, check_fs, &check_apps)
-                    } else {
-                        None
+                let phone = status.phone_remote();
+                engine.set_phone_here(phone);
+                let change = status.auto_lock().update(phone, lock_rule.as_deref());
+                if let Some(change) = change {
+                    let prev = engine.state();
+                    let out = match &change.to {
+                        Some(Cause::Phone) => engine.lock_for_phone(),
+                        other => engine.set_auto_lock(other.is_some()),
                     };
-                    if let Some(why) = reason {
-                        if !auto_locked {
-                            auto_locked = true;
-                            tracing::info!(target: "mouseshare::app", reason = %why, "自动锁定：只拦本机穿出，另一台仍可进入");
-                            status.set_auto_lock_reason(Some(why));
-                            let out = engine.set_auto_lock(true);
-                            apply(out, &mut capture, &mut inject, &mut sender, &mut key_stats, &mut input_stats, status).await?;
-                            status.set_local_locked(engine.local_locked());
-                            status.set_control_state(engine.state());
-                        }
-                    } else if auto_locked {
-                        auto_locked = false;
-                        tracing::info!(target: "mouseshare::app", "自动锁定解除");
-                        status.set_auto_lock_reason(None);
-                        let out = engine.set_auto_lock(false);
-                        apply(out, &mut capture, &mut inject, &mut sender, &mut key_stats, &mut input_stats, status).await?;
-                        status.set_local_locked(engine.local_locked());
-                        status.set_control_state(engine.state());
+                    let now = engine.state();
+                    log_auto_lock(&change, prev != now, engine.local_locked());
+                    apply(out, &mut capture, &mut inject, &mut sender, &mut key_stats, &mut input_stats, status).await?;
+                    publish_lock(&engine, status);
+                    if prev != now {
+                        status.set_control_state(now);
+                        drag_tracker.on_transition(prev, now);
                     }
                 }
                 let drops = cap_dropped.load(Ordering::Relaxed);
@@ -1727,13 +1707,14 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
                 if cur != live {
                     // 布局/主控角色变化先安全返回，再热应用，避免旧影子坐标继续注入。
                     if cur.side != live.side || cur.display_offset != live.display_offset || cur.no_takeover != live.no_takeover {
+                        let (locked, auto_locked) = (engine.local_locked(), engine.auto_locked());
                         let out = engine.set_local_lock(true);
                         apply(out, &mut capture, &mut inject, &mut sender, &mut key_stats, &mut input_stats, status).await?;
                         // 恢复原锁定状态，并保留它是自动还是手动（F-1086：两者对另一台进入的处理不同）。
                         engine.set_local_lock(false);
                         if auto_locked {
                             engine.set_auto_lock(true);
-                        } else if status.local_locked() {
+                        } else if locked {
                             engine.set_local_lock(true);
                         }
                     }
@@ -1789,6 +1770,7 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
             }
             Some((captured_at, ev)) = rx.recv() => {
                 let prev = engine.state();
+                let was_locked = engine.local_locked();
                 if let InputEvent::Key { key, down } = ev
                     && prev == ms_core::control::ControlState::Local
                     && let Some(binding) = live.capsule_shortcut
@@ -1822,15 +1804,10 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
                 }
                 let now = engine.state();
                 apply(out, &mut capture, &mut inject, &mut sender, &mut key_stats, &mut input_stats, status).await?;
-                if !auto_locked {
-                    manual_locked = engine.local_locked();
-                } else if !engine.local_locked() {
-                    // 用户按快捷键手动解除了自动锁定。
-                    auto_locked = false;
-                    manual_locked = false;
-                    status.set_auto_lock_reason(None);
+                if engine.local_locked() != was_locked {
+                    user_locked(!was_locked, status);
+                    publish_lock(&engine, status);
                 }
-                status.set_local_locked(engine.local_locked());
                 // F-1085：首次使用时朝别的边持续推，可能是方位设错了，告诉界面给出建议。
                 if let Some(edge) = engine.take_side_hint() {
                     tracing::info!(target: "mouseshare::engine", ?edge, "方位建议：用户朝非对端方位的边持续推挤");
@@ -2011,7 +1988,6 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
                         let out = engine.feed_peer(msg);
                         let now = engine.state();
                         apply(out, &mut capture, &mut inject, &mut sender, &mut key_stats, &mut input_stats, status).await?;
-                status.set_local_locked(engine.local_locked());
                         if prev != now {
                             status.set_control_state(now);
                             drag_tracker.on_transition(prev, now);
@@ -3031,26 +3007,6 @@ mod tests {
             TrustDecision::Trusted,
             "回环自连不应被拒"
         );
-    }
-
-    #[test]
-    fn 全屏与应用名单自动防误触锁定判定() {
-        let apps = vec!["Valorant".to_owned(), "Counter-Strike".to_owned()];
-        assert_eq!(
-            match_auto_lock(Some("Bilibili"), true, true, &apps),
-            Some("「Bilibili」全屏中，已自动锁在本机".to_owned())
-        );
-        assert_eq!(
-            match_auto_lock(Some("Bilibili"), true, false, &apps),
-            None,
-            "关闭全屏自动锁时不应锁定普通全屏应用"
-        );
-        assert_eq!(
-            match_auto_lock(Some("VALORANT-Win64-Shipping"), false, false, &apps),
-            Some("前台应用「VALORANT-Win64-Shipping」触发自动锁定".to_owned()),
-            "按应用名单不区分大小写子串匹配"
-        );
-        assert_eq!(match_auto_lock(Some("Safari"), false, true, &apps), None);
     }
 }
 

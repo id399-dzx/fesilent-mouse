@@ -19,6 +19,9 @@ use std::time::{Duration, Instant};
 mod capsule_deck;
 #[path = "capsule_display.rs"]
 mod capsule_display;
+#[cfg(target_os = "macos")]
+#[path = "capsule_phone.rs"]
+mod capsule_phone;
 #[path = "capsule_screen.rs"]
 mod capsule_screen;
 #[path = "capsule_widgets.rs"]
@@ -26,6 +29,8 @@ mod capsule_widgets;
 use capsule_deck::*;
 use capsule_display::*;
 use capsule_screen::*;
+#[cfg(target_os = "macos")]
+pub(super) use capsule_widgets::draw_search_icon;
 pub(super) use capsule_widgets::truncate_chars;
 use capsule_widgets::*;
 
@@ -41,15 +46,19 @@ use winit::event_loop::ActiveEventLoop;
 use winit::raw_window_handle::HasWindowHandle as _;
 use winit::window::{Window, WindowId};
 
+use crate::auto_lock::Cause;
 use crate::cliphist::{self, Entry, Kind, SemanticKind};
 use crate::config::{CapsuleEdge, CapsuleMode, ClipClickAction};
 use crate::status::ConnectionPhase;
 use crate::transfers::{self, Dir, Phase};
 
+use super::anim_stats::AnimStats;
 use super::crossing_overlay::{
     GlWindow, create_capsule_gl_window, hide_native, log_gl_renderer, platform_cursor,
 };
-use super::install_cjk_font;
+#[cfg(target_os = "macos")]
+use super::phone_ui::{self, ModelPicker, PhoneAction};
+use super::{blocked_crossing_notice, capturing, install_cjk_font, quiet_corner};
 
 /// Windows 上 `set_outer_position` / `request_inner_size` 使用物理像素；macOS 使用逻辑点。
 const PHYSICAL_COORDS: bool = cfg!(target_os = "windows");
@@ -64,6 +73,8 @@ const BOTTOM_MARGIN: f64 = if cfg!(target_os = "macos") {
 const SIDE_MARGIN: f64 = 8.0;
 /// 触碰边界唤出轮询间隔（轻量，仅检查光标位置，零 GL 开销）。
 const EDGE_PEEK_POLL: Duration = Duration::from_millis(120);
+/// 多久核对一次胶囊还在不在原位（F-1099）。
+const PLACE_CHECK: Duration = Duration::from_secs(1);
 /// 触碰边界刚浮现后的宽限停留时间，给用户移入胶囊的余裕。
 const EDGE_PEEK_GRACE: Duration = Duration::from_millis(1_400);
 /// 胶囊与对端穿越边重合时的边界轻停防误触时长。
@@ -281,7 +292,8 @@ pub(super) struct CapsuleSnapshot {
     pub phase: ConnectionPhase,
     pub control_state: ControlState,
     pub locked: bool,
-    pub auto_lock_reason: Option<String>,
+    /// 自动锁着的原因；用户自己锁的、没锁都是 None。
+    pub auto_lock: Option<Cause>,
     pub rtt_ms: Option<u32>,
     pub peer: Option<[u8; 32]>,
     pub active_device_id: Option<String>,
@@ -297,6 +309,9 @@ pub(super) struct CapsuleSnapshot {
     pub keep_awake: bool,
     /// 分辨率 / 刷新率 / 方向 / HDR 与待确认的改动。
     pub display_modes: crate::display_settings::DisplayState,
+    /// 手机屏的状态与设置（只有 Mac 有，F-1103）。
+    #[cfg(target_os = "macos")]
+    pub phone: crate::phone_screen::Snapshot,
 }
 
 /// 胶囊面板回传给 App 执行的动作。
@@ -369,12 +384,26 @@ pub(super) enum CapsuleAction {
     },
     ToggleKeepAwake,
     SleepDisplay,
+    #[cfg(target_os = "macos")]
+    Phone(PhoneAction),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DeckTab {
     Clipboard,
     Screen,
+    #[cfg(target_os = "macos")]
+    Phone,
+}
+
+impl DeckTab {
+    /// 顶栏上从左到右的页签。
+    const ALL: &'static [(Self, &'static str)] = &[
+        (Self::Clipboard, "剪贴板"),
+        (Self::Screen, "屏幕与外设"),
+        #[cfg(target_os = "macos")]
+        (Self::Phone, "手机屏"),
+    ];
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -476,6 +505,9 @@ pub(super) struct StatusCapsule {
     focused: bool,
     placed_size: Option<(f64, f64)>,
     placed_pos: Option<(f64, f64)>,
+    /// 下次核对位置的时刻，以及上次核对时是不是离了位（只在刚离位时记日志）。
+    place_check_at: Instant,
+    out_of_place: bool,
     edge: CapsuleEdge,
     anchor_x: f32,
     monitor_name: Option<String>,
@@ -486,6 +518,9 @@ pub(super) struct StatusCapsule {
     deck_tab: DeckTab,
     expanded_display_id: Option<String>,
     pending_input_confirm: Option<(String, u16, Instant)>,
+    /// 手机屏页里展开着的型号名单（F-1103）。
+    #[cfg(target_os = "macos")]
+    phone_picker: Option<ModelPicker>,
     expand_spring: Spring,
     appear_spring: Spring,
     /// 正在进行的弹出 / 缩回动画：起点与方向（true = 展开）。
@@ -494,6 +529,8 @@ pub(super) struct StatusCapsule {
     pending_collapse: Option<CapsuleMode>,
     /// 预览「morph」：自动展开 / 收起的计时起点。
     preview_morph_start: Option<Instant>,
+    /// 弹出、缩回和页面里的动画画得顺不顺。
+    anim_stats: AnimStats,
     /// 预览逐帧存图的序号。
     preview_frame: u32,
     last_frame: Instant,
@@ -533,6 +570,9 @@ impl StatusCapsule {
             gl,
         } = unsafe { create_capsule_gl_window(event_loop, "Fesilent Capsule", COMPACT_WIN)? };
         log_gl_renderer(&gl, "状态胶囊");
+        if capturing() {
+            let _ = window.set_cursor_hittest(false);
+        }
         let gl = Arc::new(gl);
         let egui_glow = egui_glow::EguiGlow::new(event_loop, Arc::clone(&gl), None, None, true);
         install_cjk_font(&egui_glow.egui_ctx);
@@ -550,6 +590,8 @@ impl StatusCapsule {
             focused: false,
             placed_size: None,
             placed_pos: None,
+            place_check_at: now,
+            out_of_place: false,
             edge: CapsuleEdge::Top,
             anchor_x: 0.5,
             monitor_name: None,
@@ -560,11 +602,14 @@ impl StatusCapsule {
             deck_tab: DeckTab::Clipboard,
             expanded_display_id: None,
             pending_input_confirm: None,
+            #[cfg(target_os = "macos")]
+            phone_picker: None,
             expand_spring: Spring::new(0.0),
             appear_spring: Spring::new(0.0),
             pop_anim: None,
             pending_collapse: None,
             preview_morph_start: None,
+            anim_stats: AnimStats::default(),
             preview_frame: 0,
             last_frame: now,
             next_wake: None,
@@ -594,7 +639,7 @@ impl StatusCapsule {
         self.window.id()
     }
 
-    /// 预览模式专用初始化（`FESILENT_UI_PREVIEW_CAPSULE=expanded|screen|toast|compact`）。
+    /// 预览模式专用初始化（`FESILENT_UI_PREVIEW_CAPSULE=expanded|screen|phone|toast|compact`）。
     pub(super) fn apply_preview_override(&mut self, value: &str) {
         match value {
             "expanded" => {
@@ -608,6 +653,14 @@ impl StatusCapsule {
                 self.expanded_display_id = Some("a".into());
                 self.enter_expanded(false);
             }
+            // 手机屏页，样子由 FESILENT_UI_PREVIEW_PHONE 定。
+            #[cfg(target_os = "macos")]
+            "phone" => {
+                self.preview_locked = true;
+                self.deck_tab = DeckTab::Phone;
+                self.phone_picker = phone_ui::preview_picker();
+                self.enter_expanded(false);
+            }
             "toast" => {
                 self.preview_locked = true;
                 self.show_toast(
@@ -617,6 +670,19 @@ impl StatusCapsule {
                         "https://github.com/id399-dzx/fesilent-mouse",
                         ACCENT_PURPLE,
                     ),
+                    CapsuleMode::AlwaysVisible,
+                );
+            }
+            // 手机连着时往外推的提示，用的就是真的那句。
+            "toast-phone" => {
+                self.preview_locked = true;
+                let (badge, title, detail, _) = blocked_crossing_notice(
+                    ms_core::engine::BlockedCrossing::Locked,
+                    Some(Cause::Phone),
+                    "Ctrl + Alt + L",
+                );
+                self.show_toast(
+                    CapsuleToast::info(badge, title, detail, ACCENT_AMBER),
                     CapsuleMode::AlwaysVisible,
                 );
             }
@@ -633,6 +699,21 @@ impl StatusCapsule {
             }
             _ => {}
         }
+    }
+
+    /// 正在写东西：光标移开也不自动收起，免得写了一半没了。
+    fn typing(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        let searching = self
+            .phone_picker
+            .as_ref()
+            .is_some_and(|picker| !picker.query.is_empty());
+        #[cfg(not(target_os = "macos"))]
+        let searching = false;
+        searching
+            || self.adding_phrase
+            || self.editing_note.is_some()
+            || !self.search_query.is_empty()
     }
 
     fn compact_corner_radius(&self) -> f64 {
@@ -661,11 +742,8 @@ impl StatusCapsule {
             };
         }
         if changed && self.visible && self.drag_origin.is_none() {
-            let size = match self.stage {
-                Stage::Hidden => return,
-                Stage::Compact => self.compact_size,
-                Stage::Toast => TOAST_WIN,
-                Stage::Expanded => EXPANDED_WIN,
+            let Some(size) = self.stage_size() else {
+                return;
             };
             if let Some(px) = self.place_anchored(size) {
                 self.gl_surface.resize(
@@ -765,6 +843,10 @@ impl StatusCapsule {
         self.editing_note = None;
         self.search_open = false;
         self.search_query.clear();
+        #[cfg(target_os = "macos")]
+        {
+            self.phone_picker = None;
+        }
         let was_focused = self.focused;
         self.focused = false;
         if restore_focus || was_focused {
@@ -796,6 +878,7 @@ impl StatusCapsule {
 
     fn collapse_to_hidden(&mut self, restore_focus: bool) {
         self.stage = Stage::Hidden;
+        self.anim_stats.drop_run();
         self.visible = false;
         self.focused = false;
         self.pointer_inside = false;
@@ -888,14 +971,23 @@ impl StatusCapsule {
             .or_else(|| self.window.available_monitors().next())
     }
 
-    /// 按锚点摆放并设尺寸；尺寸当场生效时返回新的物理尺寸（此时不会再收到 Resized，
-    /// 调用方若正在绘制，要立即同步 GL 画布，见 TECH-REVIEW B-21）。
-    fn place_anchored(&mut self, size: (f64, f64)) -> Option<winit::dpi::PhysicalSize<u32>> {
+    /// 此刻这个形态有多大；藏着时没有。
+    fn stage_size(&self) -> Option<(f64, f64)> {
+        match self.stage {
+            Stage::Hidden => None,
+            Stage::Compact => Some(self.compact_size),
+            Stage::Toast => Some(TOAST_WIN),
+            Stage::Expanded => Some(EXPANDED_WIN),
+        }
+    }
+
+    /// 按锚点算出窗口该在哪、多大，以及那块屏的缩放。
+    fn target_frame(&self, size: (f64, f64)) -> Option<((f64, f64, f64, f64), f64)> {
         let monitor = self.dock_monitor()?;
         let scale = monitor.scale_factor();
         let mpos = monitor.position();
         let msize = monitor.size();
-        let (x, y, w, h) = place_capsule_anchored(
+        let frame = place_capsule_anchored(
             (f64::from(mpos.x), f64::from(mpos.y)),
             (f64::from(msize.width), f64::from(msize.height)),
             scale,
@@ -906,6 +998,56 @@ impl StatusCapsule {
             BOTTOM_MARGIN,
             PHYSICAL_COORDS,
         );
+        if capturing() {
+            let unit = if PHYSICAL_COORDS { 1.0 } else { scale };
+            let (x, y) = quiet_corner(
+                (f64::from(mpos.x) / unit, f64::from(mpos.y) / unit),
+                (
+                    f64::from(msize.width) / unit,
+                    f64::from(msize.height) / unit,
+                ),
+            );
+            return Some(((x, y, frame.2, frame.3), scale));
+        }
+        Some((frame, scale))
+    }
+
+    /// 屏幕改了分辨率或排列，系统会把窗口挪走，常常挪到屏幕外面，又没有事件告诉我们：
+    /// 隔一会儿核对一次，不在原位就摆回来（F-1099）。
+    fn keep_in_place(&mut self, now: Instant) {
+        if now < self.place_check_at || !self.visible || self.drag_origin.is_some() {
+            return;
+        }
+        self.place_check_at = now + PLACE_CHECK;
+        let Some(size) = self.stage_size() else {
+            return;
+        };
+        let (Some(((x, y, ..), _)), Ok(at)) =
+            (self.target_frame(size), self.window.outer_position())
+        else {
+            return;
+        };
+        let unit = if PHYSICAL_COORDS {
+            1.0
+        } else {
+            self.window.scale_factor()
+        };
+        let at = (f64::from(at.x) / unit, f64::from(at.y) / unit);
+        let moved = out_of_place((x, y), at);
+        if moved {
+            if !self.out_of_place {
+                tracing::info!(target: "mouseshare::ui", from_x = at.0, from_y = at.1, x, y, "胶囊被挪走了，摆回原位");
+            }
+            self.place_anchored(size);
+            self.request_frame();
+        }
+        self.out_of_place = moved;
+    }
+
+    /// 按锚点摆放并设尺寸；尺寸当场生效时返回新的物理尺寸（此时不会再收到 Resized，
+    /// 调用方若正在绘制，要立即同步 GL 画布，见 TECH-REVIEW B-21）。
+    fn place_anchored(&mut self, size: (f64, f64)) -> Option<winit::dpi::PhysicalSize<u32>> {
+        let ((x, y, w, h), scale) = self.target_frame(size)?;
         let resize = self.placed_size != Some((w, h));
         if PHYSICAL_COORDS {
             self.window
@@ -1004,11 +1146,8 @@ impl StatusCapsule {
         self.anchor_x = anchor_x;
         self.monitor_name = monitor_name.clone();
         self.compact_size = compact_size_for(edge, snap, has_transfer);
-        let logical = match self.stage {
-            Stage::Compact => self.compact_size,
-            Stage::Toast => TOAST_WIN,
-            Stage::Expanded => EXPANDED_WIN,
-            Stage::Hidden => return Some((edge, anchor_x, monitor_name)),
+        let Some(logical) = self.stage_size() else {
+            return Some((edge, anchor_x, monitor_name));
         };
         if let Some(new_size) = self.place_anchored(logical) {
             self.gl_surface.resize(
@@ -1114,10 +1253,7 @@ impl StatusCapsule {
                 if self.drag_origin.is_some() {
                     return;
                 }
-                let should_auto_close = (self.stage == Stage::Expanded
-                    && !self.adding_phrase
-                    && self.editing_note.is_none()
-                    && self.search_query.is_empty())
+                let should_auto_close = (self.stage == Stage::Expanded && !self.typing())
                     || (self.stage == Stage::Compact && mode == CapsuleMode::EdgePeek);
                 if should_auto_close && !self.preview_locked {
                     let due = Instant::now() + HOVER_CLOSE_DELAY;
@@ -1179,6 +1315,7 @@ impl StatusCapsule {
         hover_expand: bool,
         same_edge_as_peer: bool,
     ) {
+        self.keep_in_place(now);
         if mode == CapsuleMode::EdgePeek && !self.preview_locked {
             if self.stage == Stage::Hidden {
                 if self.cursor_touches_edge_peek(same_edge_as_peer) {
@@ -1225,11 +1362,7 @@ impl StatusCapsule {
         {
             self.hover_leave_at = None;
             if !self.pointer_inside && self.drag_origin.is_none() && !self.preview_locked {
-                if self.stage == Stage::Expanded
-                    && !self.adding_phrase
-                    && self.editing_note.is_none()
-                    && self.search_query.is_empty()
-                {
+                if self.stage == Stage::Expanded && !self.typing() {
                     self.collapse(mode, false);
                 } else if self.stage == Stage::Compact && mode == CapsuleMode::EdgePeek {
                     self.collapse_to_hidden(false);
@@ -1360,6 +1493,7 @@ impl StatusCapsule {
         let mut request_expand = false;
         let mut request_collapse = false;
         let mut request_focus = false;
+        let mut animating = false;
         let mut drag_started = false;
         let mut drag_active = false;
         let mut drag_stopped = false;
@@ -1408,6 +1542,8 @@ impl StatusCapsule {
         let deck_tab = &mut self.deck_tab;
         let expanded_display_id = &mut self.expanded_display_id;
         let pending_input_confirm = &mut self.pending_input_confirm;
+        #[cfg(target_os = "macos")]
+        let phone_picker = &mut self.phone_picker;
         if pending_input_confirm
             .as_ref()
             .is_some_and(|(_, _, due)| now >= *due)
@@ -1507,6 +1643,8 @@ impl StatusCapsule {
                                 deck_tab,
                                 expanded_display_id,
                                 pending_input_confirm,
+                                #[cfg(target_os = "macos")]
+                                phone_picker,
                                 now,
                                 search_open,
                                 search_query,
@@ -1522,6 +1660,7 @@ impl StatusCapsule {
                             action = out.action;
                             request_collapse = out.collapse;
                             request_focus = out.focus_input;
+                            animating = out.animating;
                             drag_started |= out.drag_started;
                             drag_active |= out.dragged;
                             drag_stopped |= out.drag_stopped;
@@ -1548,6 +1687,12 @@ impl StatusCapsule {
             let path = PathBuf::from(dir).join(format!("frame-{:03}.png", self.preview_frame));
             self.preview_frame += 1;
             capture_capsule_png(&self.gl, &self.window, path);
+        }
+        if let Some(report) = self
+            .anim_stats
+            .frame(now, now.elapsed(), popping || animating)
+        {
+            report.log("胶囊");
         }
         let _ = self.gl_surface.swap_buffers(&self.gl_context);
 
@@ -1581,6 +1726,7 @@ impl StatusCapsule {
 
         let needs_anim = moving_expand
             || moving_appear
+            || animating
             || popping
             || self.pop_anim.is_some()
             || self.drag_origin.is_some()
@@ -1627,13 +1773,19 @@ fn active_transfer_summary() -> Option<ActiveTransferBrief> {
     })
 }
 
+/// 锁着时的短标签。原因写全了会压到旁边的电量和页签，完整的放在锁按钮的提示里。
+fn lock_label(cause: Option<&Cause>) -> &'static str {
+    match cause {
+        Some(Cause::Phone) => "手机远程中",
+        _ => "已锁在本机",
+    }
+}
+
+/// 状态点的颜色、标签，以及偏高时才有的延迟。
 fn status_accent(snap: &CapsuleSnapshot) -> (Color32, String, Option<String>) {
     if snap.locked {
-        return (
-            ACCENT_AMBER,
-            "已锁在本机".into(),
-            snap.auto_lock_reason.clone(),
-        );
+        let label = lock_label(snap.auto_lock.as_ref());
+        return (ACCENT_AMBER, label.into(), None);
     }
     if !snap.running {
         return (c_muted(), "未启用互控".into(), None);
@@ -1951,8 +2103,6 @@ fn compact_width_for(snap: &CapsuleSnapshot, has_transfer: bool) -> f64 {
         } else {
             212.0
         }
-    } else if snap.locked && snap.auto_lock_reason.is_some() {
-        232.0
     } else {
         186.0
     };
@@ -2075,6 +2225,7 @@ fn draw_compact_pill_vertical(
             pct,
             charging,
             c_secondary(),
+            c_dark(),
             alpha,
         );
         painter.text(
@@ -2515,6 +2666,11 @@ fn snap_edge_for_drop(mb: MonitorBounds, drop_x: f64, drop_y: f64) -> CapsuleEdg
     }
 }
 
+/// 窗口该在 `want`，实际在 `at`：差得多了才算离位，取整的误差不算。
+fn out_of_place(want: (f64, f64), at: (f64, f64)) -> bool {
+    (want.0 - at.0).abs() > 2.0 || (want.1 - at.1).abs() > 2.0
+}
+
 /// 纯函数：计算胶囊按指定停靠边与锚点比例在目标显示器上的窗口位置与尺寸。
 /// 顶/底停靠时 `anchor_x` 为水平比例；左/右停靠时为垂直比例。
 #[allow(clippy::too_many_arguments)]
@@ -2804,6 +2960,14 @@ mod tests {
     }
 
     #[test]
+    fn 锁着时胶囊只写短标签() {
+        assert_eq!(lock_label(Some(&Cause::Phone)), "手机远程中");
+        let rule = Cause::Rule("「Keynote」全屏中，已自动锁在本机".into());
+        assert_eq!(lock_label(Some(&rule)), "已锁在本机");
+        assert_eq!(lock_label(None), "已锁在本机");
+    }
+
+    #[test]
     fn 环形徽章_低电量橙色高亮_其余绿色() {
         assert_eq!(battery_ring_color(LOW_BATTERY), battery_ring_color(0));
         assert_ne!(
@@ -2898,6 +3062,32 @@ mod tests {
         );
         assert_eq!((rx, rw, rh), (-1600.0 + 1600.0 - 38.0 - 8.0, 38.0, 120.0));
         assert_eq!(ry, -965.0 + 8.0 + ((2560.0 - 120.0 - 60.0) * 0.5));
+    }
+
+    /// 数字是 2026-12-24 在虚拟屏上实测的（F-1099）：胶囊停在 2560×1440 的屏顶部，改成 1280×720 后被
+    /// 系统挪到屏幕上沿之外，改回来又落到了主屏上。
+    #[test]
+    fn 屏幕改了分辨率_胶囊算离位() {
+        let want = |left: f64, w: f64, h: f64| {
+            let (x, y, ..) = place_capsule_anchored(
+                (left, 0.0),
+                (w, h),
+                1.0,
+                (355.0, 32.0),
+                CapsuleEdge::Top,
+                0.5,
+                28.0,
+                14.0,
+                false,
+            );
+            (x, y)
+        };
+        let big = want(-2560.0, 2560.0, 1440.0);
+        assert!(!out_of_place(big, (-1457.0, 28.0)), "没人动过");
+        assert!(!out_of_place(big, (-1456.0, 28.0)), "取整差一点不算");
+        let small = want(-1280.0, 1280.0, 720.0);
+        assert!(out_of_place(small, (-1280.0, -692.0)), "改小之后");
+        assert!(out_of_place(big, (960.0, 1804.0)), "改回来之后");
     }
 
     #[test]

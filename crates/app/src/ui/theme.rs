@@ -774,6 +774,7 @@ pub(super) fn paint_battery_icon(
     percent: u8,
     charging: bool,
     outline: Color32,
+    dark: bool,
     alpha: f32,
 ) {
     let pct = percent.min(100);
@@ -807,7 +808,7 @@ pub(super) fn paint_battery_icon(
         ERROR
     } else if pct <= 25 {
         AMBER
-    } else if is_dark() {
+    } else if dark {
         Color32::from_rgb(52, 211, 114)
     } else {
         GREEN
@@ -879,6 +880,7 @@ pub(super) fn battery_inline_pill(ui: &mut egui::Ui, percent: u8, charging: bool
             pct,
             charging,
             muted().gamma_multiply(0.9),
+            is_dark(),
             1.0,
         );
         let lbl_resp = ui.label(

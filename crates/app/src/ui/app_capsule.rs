@@ -226,6 +226,8 @@ impl App {
             .unwrap_or_default();
         status_capsule::CapsuleSnapshot {
             display_modes,
+            #[cfg(target_os = "macos")]
+            phone: self.phone_snapshot(),
             dark,
             mode: cfg.capsule_mode,
             edge: cfg.capsule_edge,
@@ -237,7 +239,7 @@ impl App {
             phase: self.handle.status.displayed_phase(),
             control_state: self.handle.status.control_state(),
             locked: self.handle.status.local_locked(),
-            auto_lock_reason: self.handle.status.auto_lock_reason(),
+            auto_lock: self.handle.status.auto_lock_cause(),
             rtt_ms: self.handle.status.rtt_ms(),
             peer,
             active_device_id: active_id,
@@ -557,6 +559,8 @@ impl App {
                     crate::brightness::sleep_display();
                 }
             }
+            #[cfg(target_os = "macos")]
+            CapsuleAction::Phone(action) => self.perform_phone_action(action),
         }
     }
 

@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
+  <key>CFBundleLocalizations</key><array><string>zh-Hans</string></array>
+  <key>CFBundleName</key><string>Fesilent Mouse 手机屏</string>
+  <key>CFBundleDisplayName</key><string>Fesilent Mouse 手机屏</string>
+  <key>CFBundleExecutable</key><string>fesilent-phone-screen</string>
+  <key>CFBundleIdentifier</key><string>com.fesilent.mouse.phone-screen</string>
+  <key>CFBundleVersion</key><string>@VERSION@</string>
+  <key>CFBundleShortVersionString</key><string>@VERSION@</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>LSMinimumSystemVersion</key><string>14.0</string>
+  <key>LSUIElement</key><true/>
+  <key>NSHighResolutionCapable</key><true/>
+  <key>NSHumanReadableCopyright</key><string>手机屏部分源自 Snug（MIT）© 2026 AoyamaShou、© 2026 zephyr4123</string>
+</dict>
+</plist>

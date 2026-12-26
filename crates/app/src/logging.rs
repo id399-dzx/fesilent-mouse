@@ -37,18 +37,19 @@ fn file_appender(
         .map_err(std::io::Error::other)
 }
 
+/// 记哪些：RUST_LOG 优先；默认 mouseshare=info（SPEC §7：target 统一以 mouseshare:: 前缀）。
+pub fn filter() -> EnvFilter {
+    EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("mouseshare=info"))
+}
+
 /// 初始化全局日志。返回的 guard 必须存活到进程结束，否则文件日志会丢尾。
 pub fn init(log_dir: &Path) -> std::io::Result<WorkerGuard> {
     std::fs::create_dir_all(log_dir)?;
     let file = file_appender(log_dir)?;
     let (file_writer, guard) = tracing_appender::non_blocking(file);
 
-    // RUST_LOG 优先；默认 mouseshare=info（SPEC §7：target 统一以 mouseshare:: 前缀）
-    let filter =
-        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("mouseshare=info"));
-
     tracing_subscriber::registry()
-        .with(filter)
+        .with(filter())
         .with(fmt::layer().with_writer(std::io::stderr))
         .with(fmt::layer().with_ansi(false).with_writer(file_writer))
         .init();

@@ -3,11 +3,13 @@
 //! daemon 后台线程在心跳里写入（已连/RTT/累计断连次数），托盘事件循环每秒读出并
 //! 刷新状态。频繁更新的数值使用原子量，低频错误文案使用 Mutex。
 
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use ms_core::control::ControlState;
+
+use crate::auto_lock::{AutoLock, Cause};
 
 /// RTT 未知哨兵（如尚未连上或刚断开）。
 const RTT_UNKNOWN: u32 = u32::MAX;
@@ -82,8 +84,14 @@ pub struct ConnStatus {
     capsule_listener: Mutex<Option<CapsuleListener>>,
     /// 边缘推挤蓄力回调（Phase 3：本机贴边推挤时实时汇报落点与 0..1 蓄力比）。
     tension_listener: Mutex<Option<TensionListener>>,
-    /// 全屏/按应用自动锁定时记录原因文案（None = 非自动锁定）。
-    auto_lock_reason: Mutex<Option<String>>,
+    /// 本机屏幕上次变化的时刻，重连后接着用（F-1097）。
+    screen_changed_at: Mutex<Option<Instant>>,
+    /// 手机正在远程这台 Mac（手机屏组件报来的，F-1097）。
+    phone_remote: AtomicBool,
+    /// 自动锁定此刻的原因和用户作罢了哪些；放在这里，重连后接着用。
+    auto_lock: Mutex<AutoLock>,
+    /// 给界面看的：为什么自动锁着。没锁、或是用户自己锁的都是 None。
+    auto_lock_cause: Mutex<Option<Cause>>,
     /// F-1080：最近一次「推够了却被拦下」的原因与时刻，界面取走后清空。
     blocked_crossing: Mutex<Option<ms_core::engine::BlockedCrossing>>,
     /// F-1085：引擎给出的方位建议（用户朝哪条边持续推了），界面取走后清空。
@@ -170,7 +178,10 @@ impl ConnStatus {
             drag_badge_listener: Mutex::new(None),
             capsule_listener: Mutex::new(None),
             tension_listener: Mutex::new(None),
-            auto_lock_reason: Mutex::new(None),
+            screen_changed_at: Mutex::new(None),
+            phone_remote: AtomicBool::new(false),
+            auto_lock: Mutex::new(AutoLock::default()),
+            auto_lock_cause: Mutex::new(None),
             blocked_crossing: Mutex::new(None),
             side_hint: Mutex::new(None),
             shelf_send_outbox: Mutex::new(Vec::new()),
@@ -225,7 +236,7 @@ impl ConnStatus {
                 .peer_fingerprint
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = None;
-            self.locked.store(false, Ordering::Release);
+            self.set_lock(false, None);
             self.rtt_ms.store(RTT_UNKNOWN, Ordering::Relaxed);
             self.control_state.store(0, Ordering::Relaxed);
             *self.peer_address.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -354,8 +365,41 @@ impl ConnStatus {
             _ => None,
         }
     }
-    pub(crate) fn set_local_locked(&self, locked: bool) {
+    /// 锁没锁，自动锁上的话是为什么。先写原因：界面看到锁上时，原因已经在了。
+    pub(crate) fn set_lock(&self, locked: bool, cause: Option<Cause>) {
+        *self
+            .auto_lock_cause
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = cause;
         self.locked.store(locked, Ordering::Release);
+    }
+    pub fn auto_lock_cause(&self) -> Option<Cause> {
+        self.auto_lock_cause
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+    pub(crate) fn auto_lock(&self) -> MutexGuard<'_, AutoLock> {
+        self.auto_lock.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    pub(crate) fn set_screen_changed_at(&self, at: Option<Instant>) {
+        *self
+            .screen_changed_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = at;
+    }
+    pub(crate) fn screen_changed_at(&self) -> Option<Instant> {
+        *self
+            .screen_changed_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn set_phone_remote(&self, on: bool) {
+        self.phone_remote.store(on, Ordering::Release);
+    }
+    pub fn phone_remote(&self) -> bool {
+        self.phone_remote.load(Ordering::Acquire)
     }
     pub fn allow_add_device(&self, allowed: bool) {
         self.add_device.store(allowed, Ordering::Release);
@@ -485,20 +529,6 @@ impl ConnStatus {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take()
-    }
-
-    pub fn set_auto_lock_reason(&self, reason: Option<String>) {
-        *self
-            .auto_lock_reason
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = reason;
-    }
-
-    pub fn auto_lock_reason(&self) -> Option<String> {
-        self.auto_lock_reason
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
     }
 
     pub fn queue_for_peer(&self, expected: [u8; 32], paths: Vec<std::path::PathBuf>) -> bool {

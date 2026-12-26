@@ -50,6 +50,12 @@ pub struct Args {
     /// 无头模式显式允许首次自动信任首个对端（TOFU）。默认关闭：未配对对端一律拒绝，
     /// 并在日志中打印配对码，核对两端一致后再带此参数启动以保存配对。
     pub trust_first_peer: bool,
+    /// 自检：打印手机屏组件有没有辅助功能权限后退出（从 App 包里运行才有组件）
+    #[cfg(target_os = "macos")]
+    pub phone_screen_check: bool,
+    /// 自检：不等手机连入，把手机屏建出来放几秒再撤掉，沿途打印状态
+    #[cfg(target_os = "macos")]
+    pub phone_screen_preview: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -108,6 +114,10 @@ pub fn parse(argv: impl Iterator<Item = String>) -> Result<Args, ArgError> {
             "--no-clipboard" => args.no_clipboard = true,
             "--tray" => args.tray = true,
             "--trust-first-peer" => args.trust_first_peer = true,
+            #[cfg(target_os = "macos")]
+            "--phone-screen-check" => args.phone_screen_check = true,
+            #[cfg(target_os = "macos")]
+            "--phone-screen-preview" => args.phone_screen_preview = true,
             "--screen" => args.screen = parse_wxh(&take_value(&mut it, &flag)?)?,
             "--peer-screen" => args.peer_screen = parse_wxh(&take_value(&mut it, &flag)?)?,
             other => return Err(ArgError(format!("未知参数 {other}"))),

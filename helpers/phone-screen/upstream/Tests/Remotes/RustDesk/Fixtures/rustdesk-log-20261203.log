@@ -1,0 +1,44 @@
+[2026-12-03 18:59:47.352293 -08:00] INFO [src/server/video_service.rs:1043] new video service: monitor0
+[2026-12-03 18:59:47.352341 -08:00] DEBUG [src/server/video_service.rs:487] #displays=3, current=0, origin: (0, 0), width=3024, height=1964, cpus=15/15, name:1
+[2026-12-03 18:59:47.377397 -08:00] INFO [src/server/display_service.rs:721] Displays changed
+[2026-12-03 18:59:47.481906 -08:00] INFO [src/server/video_service.rs:769] switch to refresh
+[2026-12-03 18:59:47.484841 -08:00] INFO [src/server/video_service.rs:1055] stop video service: monitor0
+[2026-12-03 18:59:47.646032 -08:00] INFO [src/server/video_service.rs:1043] new video service: monitor0
+[2026-12-03 18:59:47.646073 -08:00] DEBUG [src/server/video_service.rs:487] #displays=3, current=0, origin: (0, 0), width=3024, height=1964, cpus=15/15, name:1
+[2026-12-03 19:00:16.252131 -08:00] INFO [src/server/video_service.rs:1043] new video service: monitor2
+[2026-12-03 19:00:16.252200 -08:00] DEBUG [src/server/video_service.rs:487] #displays=3, current=2, origin: (-1080, 0), width=2160, height=4680, cpus=15/15, name:123
+[2026-12-03 19:00:16.322392 -08:00] INFO [src/server/video_service.rs:1055] stop video service: monitor0
+[2026-12-03 19:07:23.837968 -08:00] INFO [src/server/display_service.rs:721] Displays changed
+[2026-12-03 19:07:23.875164 -08:00] INFO [src/server/video_service.rs:769] switch to refresh
+[2026-12-03 19:07:23.909036 -08:00] INFO [src/server/video_service.rs:1055] stop video service: monitor2
+[2026-12-03 19:07:23.976258 -08:00] INFO [src/server/video_service.rs:1043] new video service: monitor2
+[2026-12-03 19:07:23.976341 -08:00] DEBUG [src/server/video_service.rs:487] #displays=4, current=2, origin: (-2260, 0), width=2160, height=4680, cpus=15/15, name:123
+[2026-12-03 19:07:24.232605 -08:00] INFO [src/server/display_service.rs:721] Displays changed
+[2026-12-03 19:07:24.254814 -08:00] INFO [src/server/video_service.rs:769] switch to refresh
+[2026-12-03 19:07:24.275858 -08:00] INFO [src/server/video_service.rs:1055] stop video service: monitor2
+[2026-12-03 19:07:24.373995 -08:00] INFO [src/server/video_service.rs:1043] new video service: monitor2
+[2026-12-03 19:07:24.374034 -08:00] DEBUG [src/server/video_service.rs:487] #displays=4, current=2, origin: (-2260, 0), width=2160, height=4680, cpus=15/15, name:123
+[2026-12-03 19:07:56.434696 -08:00] INFO [src/server/display_service.rs:721] Displays changed
+[2026-12-03 19:07:56.464245 -08:00] INFO [src/server/video_service.rs:769] switch to refresh
+[2026-12-03 19:07:56.503160 -08:00] INFO [src/server/video_service.rs:1055] stop video service: monitor2
+[2026-12-03 19:07:56.568108 -08:00] INFO [src/server/video_service.rs:1043] new video service: monitor2
+[2026-12-03 19:07:56.568228 -08:00] DEBUG [src/server/video_service.rs:487] #displays=3, current=2, origin: (-1180, 0), width=2360, height=1640, cpus=15/15, name:124
+[2026-12-03 19:09:01.181785 -08:00] INFO [src/server/connection.rs:5319] #168 Connection closed: Peer close
+[2026-12-03 19:09:01.298706 -08:00] INFO [src/server/video_service.rs:1055] stop video service: monitor2
+[2026-12-03 19:09:14.492724 -08:00] INFO [src/server/video_service.rs:1043] new video service: monitor0
+[2026-12-03 19:09:14.492922 -08:00] DEBUG [src/server/video_service.rs:487] #displays=3, current=0, origin: (0, 0), width=3024, height=1964, cpus=15/15, name:1
+[2026-12-03 19:09:35.132890 -08:00] INFO [src/server/connection.rs:5319] #169 Connection closed: Peer close
+[2026-12-03 19:09:35.182795 -08:00] INFO [src/server/video_service.rs:1055] stop video service: monitor0
+[2026-12-03 19:09:45.303908 -08:00] INFO [src/server/video_service.rs:1043] new video service: monitor0
+[2026-12-03 19:09:45.303972 -08:00] DEBUG [src/server/video_service.rs:487] #displays=4, current=0, origin: (0, 0), width=2160, height=4680, cpus=15/15, name:125
+[2026-12-03 19:09:45.319191 -08:00] INFO [src/server/display_service.rs:721] Displays changed
+[2026-12-03 19:10:04.213726 -08:00] INFO [src/server/display_service.rs:721] Displays changed
+[2026-12-03 19:10:04.246205 -08:00] INFO [src/server/video_service.rs:769] switch to refresh
+[2026-12-03 19:10:04.279983 -08:00] INFO [src/server/video_service.rs:1055] stop video service: monitor0
+[2026-12-03 19:10:04.344617 -08:00] INFO [src/server/video_service.rs:1043] new video service: monitor0
+[2026-12-03 19:10:04.345380 -08:00] DEBUG [src/server/video_service.rs:487] #displays=4, current=0, origin: (0, 0), width=3024, height=1964, cpus=15/15, name:1
+[2026-12-03 19:10:06.054301 -08:00] INFO [src/server/display_service.rs:721] Displays changed
+[2026-12-03 19:10:06.082850 -08:00] INFO [src/server/video_service.rs:769] switch to refresh
+[2026-12-03 19:10:06.143478 -08:00] INFO [src/server/video_service.rs:1055] stop video service: monitor0
+[2026-12-03 19:10:06.213083 -08:00] INFO [src/server/video_service.rs:1043] new video service: monitor0
+[2026-12-03 19:10:06.213140 -08:00] DEBUG [src/server/video_service.rs:487] #displays=3, current=0, origin: (0, 0), width=3024, height=1964, cpus=15/15, name:1

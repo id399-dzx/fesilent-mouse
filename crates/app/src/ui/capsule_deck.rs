@@ -6,9 +6,26 @@ pub(super) struct ExpandedOut {
     pub(super) action: CapsuleAction,
     pub(super) collapse: bool,
     pub(super) focus_input: bool,
+    /// 页面里有动画没走完，下一帧马上接着画。
+    pub(super) animating: bool,
     pub(super) drag_started: bool,
     pub(super) dragged: bool,
     pub(super) drag_stopped: bool,
+}
+
+impl ExpandedOut {
+    /// 什么都没做。
+    pub(super) const fn new() -> Self {
+        Self {
+            action: CapsuleAction::None,
+            collapse: false,
+            focus_input: false,
+            animating: false,
+            drag_started: false,
+            dragged: false,
+            drag_stopped: false,
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -24,6 +41,7 @@ pub(super) fn draw_expanded_deck(
     deck_tab: &mut DeckTab,
     expanded_display_id: &mut Option<String>,
     pending_input_confirm: &mut Option<(String, u16, Instant)>,
+    #[cfg(target_os = "macos")] phone_picker: &mut Option<ModelPicker>,
     now: Instant,
     search_open: &mut bool,
     search_query: &mut String,
@@ -36,14 +54,7 @@ pub(super) fn draw_expanded_deck(
     editing_note: &mut Option<(u64, String)>,
     thumb_cache: &mut HashMap<u64, egui::TextureHandle>,
 ) -> ExpandedOut {
-    let mut out = ExpandedOut {
-        action: CapsuleAction::None,
-        collapse: false,
-        focus_input: false,
-        drag_started: false,
-        dragged: false,
-        drag_stopped: false,
-    };
+    let mut out = ExpandedOut::new();
 
     let panel = if NATIVE_BLUR {
         screen
@@ -71,14 +82,22 @@ pub(super) fn draw_expanded_deck(
     }
 
     // 键盘全导航（Esc 分层收起，Tab 切类，↑/↓ 选条，Enter 一键直贴）
+    let clipboard = *deck_tab == DeckTab::Clipboard;
     let typing_modal = *adding_phrase || editing_note.is_some();
+    // 手机屏页的名单自己管退出键：先清搜索，再收名单
+    #[cfg(target_os = "macos")]
+    let choosing = *deck_tab == DeckTab::Phone && phone_picker.is_some();
+    #[cfg(not(target_os = "macos"))]
+    let choosing = false;
     let confirming = super::super::windows_ui::clearing(ui.ctx());
     ui.ctx().input(|input| {
         if confirming {
             return;
         }
-        if input.key_pressed(egui::Key::Escape) {
-            if *adding_phrase {
+        if input.key_pressed(egui::Key::Escape) && !choosing {
+            if !clipboard {
+                out.collapse = true;
+            } else if *adding_phrase {
                 *adding_phrase = false;
             } else if editing_note.is_some() {
                 *editing_note = None;
@@ -90,7 +109,7 @@ pub(super) fn draw_expanded_deck(
                 out.collapse = true;
             }
         }
-        if !typing_modal {
+        if clipboard && !typing_modal {
             if input.key_pressed(egui::Key::Tab) {
                 *filter = filter.next();
                 *selected_idx = 0;
@@ -122,8 +141,12 @@ pub(super) fn draw_expanded_deck(
     let inner = panel.shrink2(Vec2::new(22.0, 16.0));
     let (accent, status_label, rtt) = status_accent(snap);
 
-    // ── 1. 顶部极简导航栏（34pt）：左状态胶囊 | 中「剪贴板 / 屏幕与外设」切换 | 右四枚矢量图标 ──
+    // ── 1. 顶部极简导航栏：左状态胶囊 | 中间页签 | 右侧矢量图标 ──
     let top_bar = Rect::from_min_size(inner.min, Vec2::new(inner.width(), 32.0));
+    let (tab_bar, tabs) = place_tabs(ui.painter(), top_bar.center());
+    let charge = snap.active_device_battery.map(|(pct, _)| pct);
+    let room = tab_bar.left() - 8.0 - top_bar.left();
+    let label = fit_status(ui.painter(), &status_label, rtt.as_deref(), charge, room);
     // 只有左侧状态徽章能拖动胶囊。整条顶栏都可拖时，页签和图标按钮下面也是拖动区：
     // 点按钮时手一抖、或切页签后窗口重新定位让光标相对位置变化，都会被当成拖动，
     // 胶囊跟着光标跑（用户回报，2026-12-16）。
@@ -142,7 +165,7 @@ pub(super) fn draw_expanded_deck(
                         let (r_rect, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
                         paint_status_ring(ui.painter(), r_rect.center(), 5.5, 0.78, accent);
                         ui.label(
-                            RichText::new(truncate_chars(&status_label, 12))
+                            RichText::new(&label)
                                 .font(medium_font(12.5))
                                 .color(c_primary()),
                         );
@@ -156,7 +179,11 @@ pub(super) fn draw_expanded_deck(
                 })
                 .response
                 .interact(Sense::drag())
-                .on_hover_text("按住这里拖动胶囊位置")
+                .on_hover_text(if label == status_label {
+                    "按住这里拖动胶囊位置".to_owned()
+                } else {
+                    format!("{status_label}\n按住这里拖动胶囊位置")
+                })
                 .on_hover_cursor(egui::CursorIcon::Grab);
             out.drag_started |= status_resp.drag_started();
             out.dragged |= status_resp.dragged();
@@ -213,8 +240,8 @@ pub(super) fn draw_expanded_deck(
                     c_secondary()
                 };
                 let lock_tip = if snap.locked {
-                    if let Some(reason) = snap.auto_lock_reason.as_deref() {
-                        format!("{reason}（点击解锁）")
+                    if let Some(cause) = &snap.auto_lock {
+                        format!("{}（点击解锁）", cause.text())
                     } else {
                         "已锁在本机（点击解锁）".to_owned()
                     }
@@ -259,9 +286,9 @@ pub(super) fn draw_expanded_deck(
                             search_query.clear();
                         }
                     }
-                } else {
+                } else if *deck_tab == DeckTab::Screen
                     // 屏幕与外设页：一键刷新亮度与外设电量
-                    if icon_button(
+                    && icon_button(
                         ui,
                         "refresh_displays",
                         "刷新显示器参数与外设电量",
@@ -270,80 +297,38 @@ pub(super) fn draw_expanded_deck(
                         draw_refresh_icon,
                     )
                     .clicked()
-                    {
-                        out.action = CapsuleAction::RefreshDisplays;
-                    }
+                {
+                    out.action = CapsuleAction::RefreshDisplays;
                 }
             });
         });
     });
 
-    // 中部居中：液态玻璃双页签切换（剪贴板 | 屏幕与外设）
-    let seg_rect = Rect::from_center_size(top_bar.center(), Vec2::new(166.0, 26.0));
-    ui.painter()
-        .rect_filled(seg_rect, 13.0, c_glass_chip(false));
-    ui.painter().rect_stroke(
-        seg_rect,
-        13.0,
-        Stroke::new(1.0_f32, c_hairline()),
-        egui::StrokeKind::Inside,
-    );
-    ui.scope_builder(
-        egui::UiBuilder::new().max_rect(seg_rect.shrink(2.0)),
-        |ui| {
-            ui.horizontal_centered(|ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
-                for (tab, title) in [
-                    (DeckTab::Clipboard, "剪贴板"),
-                    (DeckTab::Screen, "屏幕与外设"),
-                ] {
-                    let active = *deck_tab == tab;
-                    let w = if tab == DeckTab::Clipboard {
-                        68.0
-                    } else {
-                        90.0
-                    };
-                    let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 22.0), Sense::click());
-                    if active {
-                        ui.painter().rect_filled(r, 11.0, c_glass_chip(true));
-                        ui.painter().rect_stroke(
-                            r,
-                            11.0,
-                            Stroke::new(1.0_f32, c_glass_rim()),
-                            egui::StrokeKind::Inside,
-                        );
-                    } else if resp.hovered() {
-                        ui.painter().rect_filled(r, 11.0, c_glass_chip(false));
-                    }
-                    ui.painter().text(
-                        r.center(),
-                        egui::Align2::CENTER_CENTER,
-                        title,
-                        medium_font(11.8),
-                        if active { c_primary() } else { c_muted() },
-                    );
-                    if resp
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .clicked()
-                    {
-                        *deck_tab = tab;
-                        if tab == DeckTab::Screen
-                            && (snap.displays.is_empty() || snap.peripherals.is_empty())
-                            && !snap.displays_loading
-                        {
-                            out.action = CapsuleAction::RefreshDisplays;
-                        }
-                        if tab == DeckTab::Screen
-                            && out.action == CapsuleAction::None
-                            && snap.local_read.is_some_and(|t| t.elapsed().as_secs() >= 60)
-                        {
-                            out.action = CapsuleAction::RefreshBatteries;
-                        }
-                    }
+    if let Some(tab) = draw_tabs(ui, tab_bar, &tabs, *deck_tab) {
+        *deck_tab = tab;
+        match tab {
+            DeckTab::Clipboard => {}
+            DeckTab::Screen => {
+                if (snap.displays.is_empty() || snap.peripherals.is_empty())
+                    && !snap.displays_loading
+                {
+                    out.action = CapsuleAction::RefreshDisplays;
+                } else if out.action == CapsuleAction::None
+                    && snap.local_read.is_some_and(|t| t.elapsed().as_secs() >= 60)
+                {
+                    out.action = CapsuleAction::RefreshBatteries;
                 }
-            });
-        },
-    );
+            }
+            #[cfg(target_os = "macos")]
+            DeckTab::Phone => out.action = CapsuleAction::Phone(PhoneAction::Peek),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    if *deck_tab == DeckTab::Phone {
+        capsule_phone::draw_phone_deck(ui, panel, &snap.phone, phone_picker, &mut out);
+        return out;
+    }
 
     // ── 2. 双栏内容区 ──
     let body = Rect::from_min_max(Pos2::new(inner.left(), top_bar.bottom() + 12.0), inner.max);
@@ -1107,6 +1092,7 @@ pub(super) fn draw_capsule_battery(ui: &mut egui::Ui, percent: u8, charging: boo
             pct,
             charging,
             c_secondary(),
+            c_dark(),
             alpha,
         );
         let r2 = ui.label(
@@ -1483,4 +1469,261 @@ pub(super) fn draw_shelf_row(
         });
     }
     action
+}
+
+/// 页签里的字离页签两边多远；三个都一样，切换时谁也不动。
+const TAB_PAD: f32 = 14.0;
+
+fn tab_font() -> FontId {
+    medium_font(14.0)
+}
+
+fn text_width(painter: &egui::Painter, text: &str, font: FontId) -> f32 {
+    let galley = painter.layout_no_wrap(text.to_owned(), font, Color32::WHITE);
+    galley.size().x
+}
+
+/// 整排页签的底和每个页签的位置，以 `center` 为中心，宽度按字量。
+fn place_tabs(painter: &egui::Painter, center: Pos2) -> (Rect, Vec<Rect>) {
+    let widths: Vec<f32> = DeckTab::ALL
+        .iter()
+        .map(|(_, title)| (text_width(painter, title, tab_font()) + 2.0 * TAB_PAD).round())
+        .collect();
+    let bar = Rect::from_center_size(center, Vec2::new(widths.iter().sum::<f32>() + 6.0, 36.0));
+    let mut left = bar.left() + 3.0;
+    let tabs = widths.into_iter().map(|width| {
+        let tab = Rect::from_min_size(Pos2::new(left, bar.top() + 3.0), Vec2::new(width, 30.0));
+        left = tab.right();
+        tab
+    });
+    let tabs = tabs.collect();
+    (bar, tabs)
+}
+
+/// 返回点到的页签。
+fn draw_tabs(ui: &egui::Ui, bar: Rect, tabs: &[Rect], current: DeckTab) -> Option<DeckTab> {
+    let painter = ui.painter();
+    let (track, thumb) = if c_dark() {
+        (rgba(255, 255, 255, 16), rgba(255, 255, 255, 40))
+    } else {
+        (rgba(20, 28, 60, 16), rgba(255, 255, 255, 235))
+    };
+    painter.rect_filled(bar, bar.height() / 2.0, track);
+    let mut clicked = None;
+    for (&(tab, title), &rect) in DeckTab::ALL.iter().zip(tabs) {
+        let resp = ui
+            .interact(rect, ui.id().with(("deck_tab", title)), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        let ink = if tab == current {
+            if !c_dark() {
+                let shadow = egui::epaint::Shadow {
+                    offset: [0, 2],
+                    blur: 9,
+                    spread: 0,
+                    color: rgba(23, 28, 60, 70),
+                };
+                painter.add(shadow.as_shape(rect.shrink(1.0), 15.0));
+            }
+            painter.rect_filled(rect, 15.0, thumb);
+            c_primary()
+        } else if resp.hovered() {
+            c_primary()
+        } else {
+            c_secondary()
+        };
+        let center = egui::Align2::CENTER_CENTER;
+        painter.text(rect.center(), center, title, tab_font(), ink);
+        if resp.clicked() {
+            clicked = Some(tab);
+        }
+    }
+    clicked
+}
+
+/// 状态徽章里的名字截到放得下：`room` 是徽章最多能多宽，圆环、延迟、电量先占掉它们的。
+fn fit_status(
+    painter: &egui::Painter,
+    label: &str,
+    rtt: Option<&str>,
+    charge: Option<u8>,
+    room: f32,
+) -> String {
+    const GAP: f32 = 7.0;
+    let mut room = room - 20.0 - 14.0 - GAP;
+    if let Some(rtt) = rtt {
+        room -= GAP + text_width(painter, rtt, FontId::monospace(11.0));
+    }
+    if let Some(charge) = charge {
+        let number = text_width(painter, &format!("{charge}%"), FontId::monospace(10.8));
+        room -= GAP + 17.5 + 3.5 + number;
+    }
+    fit_to_width(painter, label, medium_font(12.5), room)
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::super::super::headless::{Headless, click, key};
+    use super::*;
+
+    /// 不开窗口跑整个展开面板。
+    struct Deck {
+        screen: Headless,
+        snap: CapsuleSnapshot,
+        clips: Vec<Entry>,
+        tab: DeckTab,
+        picker: Option<ModelPicker>,
+        query: String,
+        out: ExpandedOut,
+    }
+
+    impl Deck {
+        fn new(tab: DeckTab) -> Self {
+            let snap = CapsuleSnapshot {
+                dark: false,
+                mode: CapsuleMode::AlwaysVisible,
+                edge: CapsuleEdge::Top,
+                anchor_x: 0.5,
+                monitor: None,
+                click_action: ClipClickAction::Paste,
+                shortcut_label: String::new(),
+                running: true,
+                phase: ConnectionPhase::Connected,
+                control_state: ControlState::Controlled,
+                locked: false,
+                auto_lock: None,
+                rtt_ms: Some(38),
+                peer: None,
+                active_device_id: None,
+                active_device_name: Some("书房里那台很大的电脑".into()),
+                active_device_battery: Some((100, true)),
+                devices: Vec::new(),
+                shelf_items: Vec::new(),
+                displays: Vec::new(),
+                displays_loading: true,
+                peripherals: Vec::new(),
+                peripherals_loading: false,
+                local_read: None,
+                keep_awake: false,
+                display_modes: Default::default(),
+                phone: Default::default(),
+            };
+            let mut deck = Self {
+                screen: Headless::new(Vec2::new(680.0, 368.0)),
+                snap,
+                clips: vec![cliphist::test_entry("要粘贴的字")],
+                tab,
+                picker: None,
+                query: String::new(),
+                out: ExpandedOut::new(),
+            };
+            deck.frame(vec![]);
+            deck
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>) {
+            self.out = self.screen.frame(events, |ui| {
+                draw_expanded_deck(
+                    ui,
+                    ui.max_rect(),
+                    &self.snap,
+                    &self.clips,
+                    None,
+                    &[],
+                    1.0,
+                    false,
+                    &mut self.tab,
+                    &mut None,
+                    &mut None,
+                    &mut self.picker,
+                    Instant::now(),
+                    &mut false,
+                    &mut self.query,
+                    &mut ClipFilter::All,
+                    &mut 0,
+                    &mut false,
+                    &mut false,
+                    &mut String::new(),
+                    &mut String::new(),
+                    &mut None,
+                    &mut HashMap::new(),
+                )
+            });
+        }
+
+        fn click(&mut self, text: &str) {
+            for events in click(self.screen.find(text).center()) {
+                self.frame(events);
+            }
+        }
+    }
+
+    #[test]
+    fn 回车只在剪贴板页粘贴() {
+        for &(tab, title) in DeckTab::ALL {
+            let mut deck = Deck::new(tab);
+            deck.frame(key(egui::Key::Enter));
+            let pasted = matches!(deck.out.action, CapsuleAction::PasteClip { .. });
+            assert_eq!(pasted, tab == DeckTab::Clipboard, "{title}");
+        }
+    }
+
+    #[test]
+    fn 切到手机屏页就去问现在的设置() {
+        let mut deck = Deck::new(DeckTab::Clipboard);
+        deck.click("手机屏");
+        assert_eq!(deck.out.action, CapsuleAction::Phone(PhoneAction::Peek));
+        assert_eq!(deck.tab, DeckTab::Phone);
+        deck.frame(vec![]);
+        assert!(deck.screen.shows("手机屏关着"));
+    }
+
+    #[test]
+    fn 退出键先清搜索_再收名单_最后收胶囊() {
+        let mut deck = Deck::new(DeckTab::Phone);
+        deck.snap.phone = crate::phone_screen::Snapshot {
+            phase: crate::phone_screen::Phase::Waiting,
+            settings: Some(Default::default()),
+            ..Default::default()
+        };
+        deck.picker = Some(ModelPicker {
+            query: "mate".into(),
+            ..ModelPicker::open()
+        });
+        deck.frame(key(egui::Key::Escape));
+        assert_eq!(deck.picker.as_ref().map(|p| p.query.as_str()), Some(""));
+        deck.frame(vec![egui::Event::Text("17".into())]);
+        assert_eq!(
+            deck.picker.as_ref().map(|p| p.query.as_str()),
+            Some("17"),
+            "清掉以后还能接着打字"
+        );
+        deck.frame(key(egui::Key::Escape));
+        deck.frame(key(egui::Key::Escape));
+        assert!(deck.picker.is_none());
+        assert!(!deck.out.collapse);
+        deck.frame(key(egui::Key::Escape));
+        assert!(deck.out.collapse);
+    }
+
+    #[test]
+    fn 切页签时顶栏不动_左边的名字不压到页签() {
+        let places = |tab| {
+            let deck = Deck::new(tab);
+            let tabs = DeckTab::ALL.iter().map(|(_, title)| {
+                // 「剪贴板」下面还有同名的小标题，页签先画
+                let rect = deck.screen.find(title);
+                (rect.min.x, rect.center().y)
+            });
+            (tabs.collect::<Vec<_>>(), deck)
+        };
+        let (first, deck) = places(DeckTab::Clipboard);
+        for &(tab, title) in DeckTab::ALL {
+            assert_eq!(places(tab).0, first, "{title}");
+        }
+        let battery = deck.screen.find("100%");
+        assert!(
+            battery.max.x + 16.0 <= first[0].0,
+            "名字再长也要给页签让出来：{battery:?} {first:?}"
+        );
+    }
 }

@@ -1,0 +1,52 @@
+[2026-12-10 05:50:27.591872 -08:00] INFO [src/ipc.rs:776] Started ipc server at path: /tmp/RustDesk-501/ipc
+[2026-12-10 06:02:05.708634 -08:00] INFO [src/server/video_service.rs:1043] new video service: monitor0
+[2026-12-10 06:02:05.708663 -08:00] DEBUG [src/server/video_service.rs:487] #displays=2, current=0, origin: (0, 0), width=3024, height=1964, cpus=15/15, name:1
+[2026-12-10 06:02:05.824711 -08:00] INFO [src/server/video_service.rs:1055] stop video service: monitor0
+[2026-12-10 06:02:05.984601 -08:00] INFO [src/server/video_service.rs:1043] new video service: monitor0
+[2026-12-10 06:02:05.984645 -08:00] DEBUG [src/server/video_service.rs:487] #displays=2, current=0, origin: (0, 0), width=3024, height=1964, cpus=15/15, name:1
+[2026-12-10 06:02:06.461727 -08:00] INFO [src/server/video_service.rs:1055] stop video service: monitor0
+[2026-12-10 06:02:06.627481 -08:00] INFO [src/server/video_service.rs:1043] new video service: monitor0
+[2026-12-10 06:02:06.627534 -08:00] DEBUG [src/server/video_service.rs:487] #displays=3, current=0, origin: (0, 0), width=3024, height=1964, cpus=15/15, name:1
+[2026-12-10 06:02:08.040350 -08:00] INFO [src/server/video_service.rs:1055] stop video service: monitor0
+[2026-12-10 06:02:08.134080 -08:00] INFO [src/server/video_service.rs:1043] new video service: monitor0
+[2026-12-10 06:02:08.134125 -08:00] DEBUG [src/server/video_service.rs:487] #displays=4, current=0, origin: (0, 0), width=3024, height=1964, cpus=15/15, name:1
+[2026-12-10 06:02:08.313350 -08:00] INFO [src/server/video_service.rs:1055] stop video service: monitor0
+[2026-12-10 06:02:08.409238 -08:00] INFO [src/server/video_service.rs:1043] new video service: monitor0
+[2026-12-10 06:02:08.437355 -08:00] DEBUG [src/server/video_service.rs:487] #displays=4, current=0, origin: (0, 0), width=3024, height=1964, cpus=15/15, name:1
+[2026-12-10 06:02:09.854055 -08:00] INFO [src/server/video_service.rs:1055] stop video service: monitor0
+[2026-12-10 06:02:09.920025 -08:00] INFO [src/server/video_service.rs:1043] new video service: monitor0
+[2026-12-10 06:02:09.920149 -08:00] DEBUG [src/server/video_service.rs:487] #displays=4, current=0, origin: (0, 0), width=3024, height=1964, cpus=15/15, name:1
+[2026-12-10 06:02:46.413769 -08:00] INFO [src/server/video_service.rs:1043] new video service: monitor2
+[2026-12-10 06:02:46.413869 -08:00] DEBUG [src/server/video_service.rs:487] #displays=4, current=2, origin: (-813, 0), width=1080, height=2160, cpus=15/15, name:53
+[2026-12-10 06:02:46.447933 -08:00] INFO [src/server/video_service.rs:1055] stop video service: monitor0
+[2026-12-10 06:02:59.298366 -08:00] INFO [src/server/video_service.rs:1055] stop video service: monitor2
+[2026-12-10 06:02:59.368330 -08:00] INFO [src/server/video_service.rs:1043] new video service: monitor2
+[2026-12-10 06:02:59.368405 -08:00] DEBUG [src/server/video_service.rs:487] #displays=3, current=2, origin: (-813, 0), width=1080, height=2160, cpus=15/15, name:53
+[2026-12-10 06:02:59.573895 -08:00] INFO [src/server/video_service.rs:1043] new video service: monitor0
+[2026-12-10 06:02:59.573940 -08:00] DEBUG [src/server/video_service.rs:487] #displays=2, current=0, origin: (0, 0), width=3024, height=1964, cpus=15/15, name:1
+[2026-12-10 06:02:59.815113 -08:00] INFO [src/server/video_service.rs:1055] stop video service: monitor2
+[2026-12-10 06:03:05.994217 -08:00] INFO [src/server/video_service.rs:1055] stop video service: monitor0
+[2026-12-10 06:03:06.062499 -08:00] INFO [src/server/video_service.rs:1043] new video service: monitor0
+[2026-12-10 06:03:06.062558 -08:00] DEBUG [src/server/video_service.rs:487] #displays=3, current=0, origin: (0, 0), width=3024, height=1964, cpus=15/15, name:1
+[2026-12-10 06:03:07.520146 -08:00] INFO [src/server/video_service.rs:1055] stop video service: monitor0
+[2026-12-10 06:03:07.611792 -08:00] INFO [src/server/video_service.rs:1043] new video service: monitor0
+[2026-12-10 06:03:07.611825 -08:00] DEBUG [src/server/video_service.rs:487] #displays=4, current=0, origin: (0, 0), width=3024, height=1964, cpus=15/15, name:1
+[2026-12-10 06:03:07.761894 -08:00] INFO [src/server/video_service.rs:1055] stop video service: monitor0
+[2026-12-10 06:03:07.859793 -08:00] INFO [src/server/video_service.rs:1043] new video service: monitor0
+[2026-12-10 06:03:07.859851 -08:00] DEBUG [src/server/video_service.rs:487] #displays=4, current=0, origin: (0, 0), width=3024, height=1964, cpus=15/15, name:1
+[2026-12-10 06:03:45.864749 -08:00] INFO [src/server/video_service.rs:1055] stop video service: monitor0
+[2026-12-10 06:03:52.209443 -08:00] INFO [src/server/video_service.rs:1043] new video service: monitor0
+[2026-12-10 06:03:52.209488 -08:00] DEBUG [src/server/video_service.rs:487] #displays=4, current=0, origin: (0, 0), width=3024, height=1964, cpus=15/15, name:1
+[2026-12-10 06:04:15.721141 -08:00] INFO [src/server/video_service.rs:1055] stop video service: monitor0
+[2026-12-10 06:04:36.101030 -08:00] INFO [src/server/video_service.rs:1043] new video service: monitor0
+[2026-12-10 06:04:36.101123 -08:00] DEBUG [src/server/video_service.rs:487] #displays=2, current=0, origin: (0, 0), width=3024, height=1964, cpus=15/15, name:1
+[2026-12-10 06:04:36.758452 -08:00] INFO [src/server/video_service.rs:1055] stop video service: monitor0
+[2026-12-10 06:04:36.914756 -08:00] INFO [src/server/video_service.rs:1043] new video service: monitor0
+[2026-12-10 06:04:36.914814 -08:00] DEBUG [src/server/video_service.rs:487] #displays=3, current=0, origin: (0, 0), width=3024, height=1964, cpus=15/15, name:1
+[2026-12-10 06:04:38.007742 -08:00] INFO [src/server/video_service.rs:1055] stop video service: monitor0
+[2026-12-10 06:04:38.076126 -08:00] INFO [src/server/video_service.rs:1043] new video service: monitor0
+[2026-12-10 06:04:38.076181 -08:00] DEBUG [src/server/video_service.rs:487] #displays=4, current=0, origin: (0, 0), width=3024, height=1964, cpus=15/15, name:1
+[2026-12-10 06:04:59.719811 -08:00] INFO [src/server/video_service.rs:1043] new video service: monitor2
+[2026-12-10 06:04:59.719873 -08:00] DEBUG [src/server/video_service.rs:487] #displays=4, current=2, origin: (-813, 0), width=1080, height=2160, cpus=15/15, name:57
+[2026-12-10 06:04:59.770335 -08:00] INFO [src/server/video_service.rs:1055] stop video service: monitor0
+[2026-12-10 06:06:13.273214 -08:00] INFO [src/ipc.rs:776] Started ipc server at path: /tmp/RustDesk-501/ipc
