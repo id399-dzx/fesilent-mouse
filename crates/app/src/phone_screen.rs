@@ -261,6 +261,7 @@ impl PhoneScreen {
             exits: Vec::new(),
             restart_at: None,
             started: 0,
+            spare: false,
             asked_until: None,
         };
         let spawned = std::thread::Builder::new()
@@ -380,6 +381,8 @@ struct Supervisor {
     restart_at: Option<Instant>,
     /// 一共启动过几份，用来认出是哪一份说的话
     started: u64,
+    /// 眼下这块屏是提前备好的，还没人用过
+    spare: bool,
     /// 请它办的事等到什么时候
     asked_until: Option<Instant>,
 }
@@ -639,9 +642,12 @@ impl Supervisor {
         });
     }
 
-    fn publish_state(&self, state: StateLine) {
-        let occupied = matches!(state.phase.as_str(), "connected" | "reconnecting")
-            || !state.prepared && matches!(state.screen.as_str(), "preparing" | "ready");
+    fn publish_state(&mut self, state: StateLine) {
+        let connected = matches!(state.phase.as_str(), "connected" | "reconnecting");
+        let present = matches!(state.screen.as_str(), "preparing" | "ready");
+        // 备着的屏撤掉时，组件先说不备了，屏过一会儿才没：这一会儿也没人在用
+        self.spare = present && !connected && (state.prepared || self.spare);
+        let occupied = connected || present && !self.spare;
         let phase = match (&state.conflict, state.trusted, state.phase.as_str()) {
             (Some(name), ..) if state.closing => Phase::Clearing(name.clone()),
             (Some(name), ..) => Phase::Conflict(name.clone()),
@@ -1301,6 +1307,44 @@ fi"#
         assert!(!at("waiting", "preparing"));
         assert!(at("connected", "ready"));
         assert!(at("reconnecting", "ready"));
+    }
+
+    /// 2026-12-25 17:29:50 装机实测：CrossDesk 退出，备着的屏正在撤，主程序以为「手机连入」。
+    /// 那一刻 Mac 正控制着另一台的话，鼠标会被抢回来。
+    #[test]
+    fn 备着的屏撤掉时也不算手机连着_用过的才算() {
+        let steps = [
+            ("waiting", "ready", true, false),
+            ("waiting", "ready", false, false), // 远控退出了，屏还没撤完
+            ("waiting", "off", false, false),
+            ("waiting", "ready", true, false),
+            ("connected", "ready", true, true), // 手机用上了备着的屏
+            ("connected", "ready", false, true), // 连着的时候另一家退出
+            ("waiting", "ready", false, true),  // 手机断开，窗口正放回去
+            ("waiting", "off", false, false),
+        ];
+        let script: String = steps
+            .iter()
+            .enumerate()
+            .map(|(i, (phase, screen, prepared, _))| {
+                format!(
+                    "while [ ! -e {i} ]; do sleep 0.02; done\necho '{{\"kind\":\"state\",\"trusted\":true,\"phase\":\"{phase}\",\"settings\":{{\"device\":\"第 {i} 条\"}},\"screen\":\"{screen}\",\"prepared\":{prepared}}}'\n"
+                )
+            })
+            .collect();
+        let fake = Fake::new(&format!("{script}cat > /dev/null"));
+        fake.phone.set_enabled(true);
+        for (i, (phase, screen, prepared, expected)) in steps.iter().enumerate() {
+            std::fs::write(fake.dir.join(i.to_string()), "").unwrap();
+            fake.wait("下一条状态", |f| {
+                device(&f.phone) == Some(format!("第 {i} 条"))
+            });
+            let occupied = fake.phone.snapshot().occupied;
+            assert_eq!(
+                occupied, *expected,
+                "第 {i} 条：{phase} {screen} {prepared}"
+            );
+        }
     }
 
     #[test]
