@@ -56,6 +56,20 @@ pub enum NetError {
     Discovery(#[from] mdns_sd::Error),
 }
 
+impl NetError {
+    /// 是不是对方自己停下的：放弃了这条流，或不再接收。网络断开不算。
+    pub fn stopped_by_peer(&self) -> bool {
+        match self {
+            NetError::Stopped | NetError::Write(quinn::WriteError::Stopped(_)) => true,
+            NetError::Read(error) => error
+                .get_ref()
+                .and_then(|error| error.downcast_ref::<quinn::ReadError>())
+                .is_some_and(|error| matches!(error, quinn::ReadError::Reset(_))),
+            _ => false,
+        }
+    }
+}
+
 impl From<quinn::ConnectionError> for NetError {
     fn from(error: quinn::ConnectionError) -> Self {
         use quinn::ConnectionError::{ConnectionClosed, TransportError};

@@ -7,19 +7,14 @@ use std::time::Duration;
 
 use common::*;
 use ms_net::NetError;
-use ms_proto::{DeviceName, FileChunk, MAX_MESSAGE, Msg, Ping, Uuid};
+use ms_proto::{Chunk, DeviceName, MAX_MESSAGE, Msg, Ping};
 
 fn ping(seq: u32) -> Msg {
     Ping { seq, t0: 42 }.into()
 }
 
 fn chunk(len: usize) -> Msg {
-    FileChunk {
-        id: Uuid::nil(),
-        offset: 0,
-        data: vec![7; len],
-    }
-    .into()
+    Chunk { data: vec![7; len] }.into()
 }
 
 #[tokio::test]
@@ -260,4 +255,43 @@ async fn 文件连接最多排四兆等着发() {
         queued += 1;
     }
     assert_eq!(queued, 3, "每条都比 1 MiB 多一个消息头，第 4 条放不完");
+}
+
+#[tokio::test]
+async fn 分得清对端自己停下和断网() {
+    let p = pair().await;
+    let mut tx = p.dialed.open_msg_stream().await.unwrap();
+    tx.send(&ping(1)).await.unwrap();
+    let mut rx = soon(p.accepted.accept_msg_stream()).await.unwrap();
+    soon(rx.recv()).await.unwrap();
+    tx.reset();
+    assert!(soon(rx.recv()).await.unwrap_err().stopped_by_peer());
+
+    let mut tx = p.dialed.open_msg_stream().await.unwrap();
+    tx.send(&ping(1)).await.unwrap();
+    drop(soon(p.accepted.accept_msg_stream()).await.unwrap());
+    let error = soon(async {
+        loop {
+            if let Err(error) = tx.send(&chunk(1 << 20)).await {
+                return error;
+            }
+        }
+    })
+    .await;
+    assert!(error.stopped_by_peer(), "{error:?}");
+
+    let mut tx = p.dialed.open_msg_stream().await.unwrap();
+    tx.send(&ping(1)).await.unwrap();
+    drop(soon(p.accepted.accept_msg_stream()).await.unwrap());
+    assert!(soon(tx.finish()).await.unwrap_err().stopped_by_peer());
+
+    // 换一条连接：上面灌满过，quinn 被拥塞控制挡住时，关闭连接发不出通知，对端要等超时。
+    let p = pair().await;
+    let mut tx = p.dialed.open_msg_stream().await.unwrap();
+    tx.send(&ping(1)).await.unwrap();
+    let mut rx = soon(p.accepted.accept_msg_stream()).await.unwrap();
+    soon(rx.recv()).await.unwrap();
+    p.dialed.close();
+    assert!(!soon(rx.recv()).await.unwrap_err().stopped_by_peer());
+    assert!(!tx.send(&ping(2)).await.unwrap_err().stopped_by_peer());
 }

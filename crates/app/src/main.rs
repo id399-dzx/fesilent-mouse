@@ -13,7 +13,6 @@ mod auto_lock;
 mod battery;
 mod brightness;
 mod cli;
-mod clip;
 mod cliphist;
 mod config;
 mod daemon;
@@ -36,15 +35,17 @@ mod record;
 mod screen_settle;
 mod selftest;
 mod session_safety;
+mod share;
 mod shelf;
 mod single_instance;
 mod status;
-mod transfers;
 mod ui;
 mod updater;
-mod xfer;
 
 use std::process::ExitCode;
+
+/// 正在传的和最近传过的文件：后台写，界面读。
+pub static TRANSFERS: share::Transfers = share::Transfers::new();
 
 fn main() -> ExitCode {
     // Windows：进程一启动就声明 Per-Monitor DPI 感知，统一坐标系为物理像素，

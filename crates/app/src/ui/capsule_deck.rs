@@ -35,7 +35,7 @@ pub(super) fn draw_expanded_deck(
     snap: &CapsuleSnapshot,
     clips: &[Entry],
     transfer: Option<&ActiveTransferBrief>,
-    recent_transfers: &[transfers::HistoryItem],
+    recent_transfers: &[Transfer],
     alpha: f32,
     file_drop_hover: bool,
     deck_tab: &mut DeckTab,
@@ -1174,7 +1174,7 @@ pub(super) fn draw_obsidian_device_row(
             } else {
                 "当前目标".into()
             }
-        } else if transfers::center().has_active() {
+        } else if TRANSFERS.has_active() {
             "传输中，暂不可切换".into()
         } else if busy {
             "使用中，暂不可切换".into()
@@ -1214,7 +1214,7 @@ pub(super) fn draw_obsidian_device_row(
         );
     }
 
-    if !active && (busy || transfers::center().has_active()) {
+    if !active && (busy || TRANSFERS.has_active()) {
         return false;
     }
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -1239,7 +1239,11 @@ pub(super) fn draw_obsidian_active_transfer(
     ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
         ui.spacing_mut().item_spacing.y = 5.0;
         ui.horizontal(|ui| {
-            let dir = if tr.dir == Dir::Send { "↑" } else { "↓" };
+            let dir = if tr.dir == Dir::Outgoing {
+                "↑"
+            } else {
+                "↓"
+            };
             ui.label(RichText::new(dir).color(c_blue()).size(12.0));
             ui.add(
                 egui::Label::new(
@@ -1250,7 +1254,7 @@ pub(super) fn draw_obsidian_active_transfer(
                 .truncate(),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if tr.phase == Phase::Confirm {
+                if tr.phase == Phase::Asking {
                     if dark_pill_button(ui, "发送", true) {
                         *action = CapsuleAction::DecideTransfer(tr.id, true);
                     }
@@ -1296,12 +1300,12 @@ pub(super) fn draw_obsidian_active_transfer(
     });
 }
 
-pub(super) fn draw_obsidian_recent_transfer(ui: &mut egui::Ui, item: &transfers::HistoryItem) {
+pub(super) fn draw_obsidian_recent_transfer(ui: &mut egui::Ui, item: &Transfer) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 38.0), Sense::hover());
     draw_file_icon(
         ui.painter(),
         Pos2::new(rect.left() + 14.0, rect.center().y),
-        match item.outcome {
+        match item.phase {
             Phase::Done => c_primary(),
             Phase::Failed => ACCENT_RED,
             _ => c_muted(),
@@ -1321,15 +1325,18 @@ pub(super) fn draw_obsidian_recent_transfer(ui: &mut egui::Ui, item: &transfers:
             )
             .truncate(),
         );
-        let dir = if item.dir == Dir::Send {
+        let dir = if item.dir == Dir::Outgoing {
             "已发送"
         } else {
             "已接收"
         };
         ui.label(
-            RichText::new(format!("{} · {dir}", super::super::human_size(item.bytes)))
-                .size(11.0)
-                .color(c_muted()),
+            RichText::new(format!(
+                "{} · {dir}",
+                super::super::human_size(item.transferred)
+            ))
+            .size(11.0)
+            .color(c_muted()),
         );
     });
 }

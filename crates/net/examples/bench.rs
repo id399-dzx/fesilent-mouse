@@ -5,7 +5,7 @@ use std::hint::black_box;
 use std::time::{Duration, Instant};
 
 use ms_net::{Endpoint, FilesEndpoint, Identity};
-use ms_proto::{FileChunk, MouseMove, Msg, Uuid};
+use ms_proto::{Chunk, MouseMove, Msg};
 
 const MIB: usize = 1024 * 1024;
 const CHUNKS: usize = 512;
@@ -41,9 +41,7 @@ fn main() {
         time.as_secs_f64() * 1e9 / f64::from(ROUNDS)
     );
 
-    let chunk = Msg::from(FileChunk {
-        id: Uuid::nil(),
-        offset: 0,
+    let chunk = Msg::from(Chunk {
         data: vec![0x5a; MIB],
     });
     let time = median(|| {
@@ -53,7 +51,7 @@ fn main() {
         start.elapsed()
     });
     println!(
-        "1 MiB FileChunk 编码（复用缓冲）：{:.1} µs",
+        "1 MiB 数据块 编码（复用缓冲）：{:.1} µs",
         time.as_secs_f64() * 1e6
     );
     let time = median(|| {
@@ -63,7 +61,7 @@ fn main() {
         drop(msg);
         elapsed
     });
-    println!("1 MiB FileChunk 解码：{:.1} µs", time.as_secs_f64() * 1e6);
+    println!("1 MiB 数据块 解码：{:.1} µs", time.as_secs_f64() * 1e6);
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -90,7 +88,7 @@ async fn transfer(chunk: &Msg) -> f64 {
         let mut bytes = 0;
         while let Some(msg) = stream.recv().await.unwrap() {
             match msg {
-                Msg::FileChunk(chunk) => bytes += chunk.data.len(),
+                Msg::Chunk(chunk) => bytes += chunk.data.len(),
                 other => panic!("{other:?}"),
             }
         }

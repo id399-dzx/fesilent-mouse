@@ -19,7 +19,7 @@ fn control_text(status: &ConnStatus) -> String {
 
 impl App {
     pub(super) fn apply_connection(&mut self, cfg: &mut Config, restart: bool) -> bool {
-        if transfers::center().has_active() {
+        if TRANSFERS.has_active() {
             self.form_error = Some("请先完成或取消文件传输，再更改连接。".into());
             return false;
         }
@@ -229,7 +229,7 @@ impl App {
             let mut actions = |ui: &mut egui::Ui| {
                 ui.horizontal_wrapped(|ui| {
                     if phase == ConnectionPhase::Reconnecting
-                        && !transfers::center().has_active()
+                        && !TRANSFERS.has_active()
                         && secondary_button(ui, "立即重试").clicked()
                     {
                         self.apply_connection(cfg, true);
@@ -256,7 +256,7 @@ impl App {
                         } else {
                             "连接设备"
                         };
-                        let enabled = running || !transfers::center().has_active();
+                        let enabled = running || !TRANSFERS.has_active();
                         if ui
                             .add_enabled_ui(enabled, |ui| {
                                 if running {
@@ -594,7 +594,7 @@ impl App {
         now: f64,
         reduced_motion: bool,
     ) {
-        let transferring = transfers::center().has_active();
+        let transferring = TRANSFERS.has_active();
         surface_well(ui, |ui| {
             ui.allocate_ui_with_layout(
                 Vec2::new(ui.available_width(), 32.0),
@@ -699,7 +699,7 @@ impl App {
     }
 
     pub(super) fn draw_pairing_reset_panel(&mut self, ui: &mut egui::Ui) {
-        let transferring = transfers::center().has_active();
+        let transferring = TRANSFERS.has_active();
         surface_well(ui, |ui| {
             ui.allocate_ui_with_layout(
                 Vec2::new(ui.available_width(), 32.0),

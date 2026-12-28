@@ -71,10 +71,9 @@ impl Msg {
 | `MouseButton` | `btn: u8, down: bool, shadow: (f32, f32)` | 鼠标按键 |
 | `Scroll` | `dx: f32, dy: f32, precise: bool` | 滚动；`precise` 为触控板式的连续滚动 |
 | `MouseMove` | `seq: u32, x: f32, y: f32, sent_us: u32` | 光标的绝对位置；`sent_us` 是发送方计时的微秒数，会回绕 |
-| `ClipboardData` | `mime: String, total: u32, chunk: Vec<u8>` | 剪贴板内容的一段；`total` 是总字节数 |
-| `FileOffer` | `id: Uuid, name: String, size: u64` | 要发的文件 |
-| `FileChunk` | `id: Uuid, offset: u64, data: Vec<u8>` | 文件的一段 |
-| `FileDone` | `id: Uuid` | 这个文件发完了 |
+| `ClipboardOffer` | `copy: u64, format: ClipboardFormat`（`Text`、`Html`、`Png`）, `size: u32` | 一份剪贴板内容的开头 |
+| `FileOffer` | `id: Uuid, name: String, size: u64, copy: u64, dropped: bool` | 一个文件的开头 |
+| `Chunk` | `data: Vec<u8>` | 接着上面两种开头的一段数据（F-1115 改成这样，细节见 `3-sharing.md`） |
 | `DragDrop` | `files: Vec<Uuid>` | 带过来的文件在对端松手 |
 | `DragHold` | `files: Vec<Uuid>` | 这批文件先放在原处，等对方松手 |
 | `DragPull` | `files: Vec<Uuid>` | 对方已松手，请发这批文件 |

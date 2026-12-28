@@ -46,11 +46,12 @@ use winit::event_loop::ActiveEventLoop;
 use winit::raw_window_handle::HasWindowHandle as _;
 use winit::window::{Window, WindowId};
 
+use crate::TRANSFERS;
 use crate::auto_lock::Cause;
 use crate::cliphist::{self, Entry, Kind, SemanticKind};
 use crate::config::{CapsuleEdge, CapsuleMode, ClipClickAction};
+use crate::share::{Dir, Phase, Transfer};
 use crate::status::ConnectionPhase;
-use crate::transfers::{self, Dir, Phase};
 
 use super::anim_stats::AnimStats;
 use super::crossing_overlay::{
@@ -1535,7 +1536,7 @@ impl StatusCapsule {
             }
         }
         let recent_transfers = if stage == Stage::Expanded {
-            transfers::center().history()
+            TRANSFERS.recent()
         } else {
             Vec::new()
         };
@@ -1770,10 +1771,10 @@ struct ActiveTransferBrief {
 }
 
 fn active_transfer_summary() -> Option<ActiveTransferBrief> {
-    let list = transfers::center().snapshot();
+    let list = TRANSFERS.list();
     let item = list
         .into_iter()
-        .find(|v| matches!(v.phase, Phase::Active | Phase::Confirm))?;
+        .find(|v| matches!(v.phase, Phase::Running | Phase::Asking))?;
     let progress = if item.total == 0 {
         0.0
     } else {

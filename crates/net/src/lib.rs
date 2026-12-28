@@ -9,7 +9,6 @@ mod pairing;
 mod socket;
 mod timing;
 mod tls;
-pub mod transfer;
 
 pub use conn::{Conn, MsgRecvStream, MsgSendStream};
 pub use discovery::{Advertisement, Browser, Discovery, DiscoveryEvent, PeerInfo};

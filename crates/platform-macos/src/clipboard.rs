@@ -1,368 +1,546 @@
-//! macOS 剪贴板读写（NSPasteboard；DEVELOPMENT.md §3.2，FR-401/405）。
-//!
-//! 仅在 macOS 编译。三类中立内容 ↔ NSPasteboard 类型；机密内容
-//! （`org.nspasteboard.ConcealedType`，密码管理器标记）跳过不读（FR-405）。
-//! 变更检测用 `changeCount`（上层 200ms 轮询，FR-402）。
+//! Mac 剪贴板。
 
 use std::path::{Path, PathBuf};
 
-use ms_platform::{ClipboardAccess, ClipboardContent, PlatformError, Result};
-
-use objc2::rc::Retained;
+use ms_platform::{ClipboardAccess, ClipboardContent, PlatformError, Result, html_to_text};
+use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::ProtocolObject;
 use objc2_app_kit::{
-    NSPasteboard, NSPasteboardItem, NSPasteboardTypeFileURL, NSPasteboardTypeHTML,
-    NSPasteboardTypePNG, NSPasteboardTypeString, NSPasteboardWriting,
+    NSBitmapImageFileType, NSBitmapImageRep, NSPasteboard, NSPasteboardItem, NSPasteboardWriting,
 };
-use objc2_foundation::{NSArray, NSData, NSString};
+use objc2_foundation::{NSArray, NSData, NSDictionary, NSString, NSURL, ns_string};
 
-/// 密码管理器等标记的"机密"剪贴板类型（FR-405）。
-const CONCEALED_TYPE: &str = "org.nspasteboard.ConcealedType";
+const TEXT: &str = "public.utf8-plain-text";
+const HTML: &str = "public.html";
+const PNG: &str = "public.png";
+const TIFF: &str = "public.tiff";
 
-pub struct MacClipboard;
+/// 不写明编码，系统自带的软件会把中文读成乱码；浏览器也是这样写的。
+const CHARSET: &str = "<meta charset='utf-8'>";
+
+/// 系统剪贴板。
+///
+/// 只记名字，用的时候再取对象：苹果没有保证同一个 `NSPasteboard` 可以在线程之间传。
+#[derive(Default)]
+pub struct MacClipboard {
+    /// `None` 是通用剪贴板。
+    name: Option<String>,
+}
 
 impl MacClipboard {
     pub fn new() -> Self {
-        Self
+        Self::default()
     }
 
-    fn general() -> objc2::rc::Retained<NSPasteboard> {
-        NSPasteboard::generalPasteboard()
-    }
-
-    /// 当前剪贴板是否被标记为机密。
-    fn is_concealed(pb: &NSPasteboard) -> bool {
-        let Some(types) = pb.types() else {
-            return false;
-        };
-        types.iter().any(|t| t.to_string() == CONCEALED_TYPE)
-    }
-}
-
-impl Default for MacClipboard {
-    fn default() -> Self {
-        Self::new()
+    /// 后台线程没有自动释放池，不包起来临时对象会一直堆积。
+    fn with_pasteboard<T>(&self, job: impl FnOnce(&NSPasteboard) -> T) -> T {
+        autoreleasepool(|_| {
+            let pb = match &self.name {
+                Some(name) => NSPasteboard::pasteboardWithName(&NSString::from_str(name)),
+                None => NSPasteboard::generalPasteboard(),
+            };
+            job(&pb)
+        })
     }
 }
 
 impl ClipboardAccess for MacClipboard {
-    fn read(&mut self) -> Result<Option<ClipboardContent>> {
-        let pb = Self::general();
-        if Self::is_concealed(&pb) {
-            return Ok(None); // 机密内容不读（FR-405）
-        }
-        // SAFETY: NSPasteboardType* 是 AppKit 导出的不可变全局字符串常量，读取安全
-        let (png_t, html_t, str_t) = unsafe {
-            (
-                NSPasteboardTypePNG,
-                NSPasteboardTypeHTML,
-                NSPasteboardTypeString,
-            )
-        };
-        // 优先级：图片 > HTML > 文本
-        if let Some(data) = pb.dataForType(png_t) {
-            return Ok(Some(ClipboardContent::Png(data.to_vec())));
-        }
-        if let Some(s) = pb.stringForType(html_t) {
-            return Ok(Some(ClipboardContent::Html(s.to_string())));
-        }
-        if let Some(s) = pb.stringForType(str_t) {
-            return Ok(Some(ClipboardContent::Text(s.to_string())));
-        }
-        Ok(None)
-    }
-
-    fn write(&mut self, content: &ClipboardContent) -> Result<()> {
-        let pb = Self::general();
-        pb.clearContents();
-        // SAFETY: NSPasteboardType* 为 AppKit 导出的不可变全局字符串常量，读取安全
-        let (str_t, html_t, png_t) = unsafe {
-            (
-                NSPasteboardTypeString,
-                NSPasteboardTypeHTML,
-                NSPasteboardTypePNG,
-            )
-        };
-        let ok = match content {
-            ClipboardContent::Text(s) => pb.setString_forType(&NSString::from_str(s), str_t),
-            ClipboardContent::Html(s) => {
-                // 同时写 HTML 与纯文本：富文本控件用 HTML，地址栏/搜索栏等只认纯文本的
-                // 目标用退化文本（否则只写 HTML 时这些控件无内容可粘）。
-                let html_ok = pb.setString_forType(&NSString::from_str(s), html_t);
-                let plain = ms_platform::html_to_text(s);
-                let text_ok = pb.setString_forType(&NSString::from_str(&plain), str_t);
-                html_ok && text_ok
-            }
-            ClipboardContent::Png(bytes) => {
-                let data = NSData::with_bytes(bytes);
-                pb.setData_forType(Some(&data), png_t)
-            }
-        };
-        if !ok {
-            return Err(PlatformError::Api("写入剪贴板失败".into()));
-        }
-        Ok(())
-    }
-
     fn change_count(&mut self) -> Result<u64> {
-        let pb = Self::general();
-        let c = pb.changeCount();
-        Ok(c as u64)
+        let count = self.with_pasteboard(|pb| pb.changeCount());
+        u64::try_from(count).map_err(|error| PlatformError::Api(error.to_string()))
     }
 
     fn read_files(&mut self) -> Result<Vec<PathBuf>> {
-        Ok(files_on(&Self::general()))
+        Ok(self.with_pasteboard(files_on))
     }
 
     fn write_files(&mut self, paths: &[PathBuf]) -> Result<()> {
         if paths.is_empty() {
             return Ok(());
         }
-        let pb = Self::general();
-        // SAFETY: NSPasteboardTypeFileURL 是 AppKit 导出的不可变全局字符串常量
-        let file_url_t = unsafe { NSPasteboardTypeFileURL };
-        let mut items: Vec<Retained<ProtocolObject<dyn NSPasteboardWriting>>> =
-            Vec::with_capacity(paths.len());
-        for p in paths {
-            let url = NSString::from_str(&path_to_file_url(p));
-            let item = NSPasteboardItem::new();
-            if !item.setString_forType(&url, file_url_t) {
-                return Err(PlatformError::Api("设置剪贴板文件 URL 失败".into()));
-            }
-            items.push(ProtocolObject::from_retained(item));
-        }
-        let array = NSArray::from_retained_slice(&items);
-        pb.clearContents();
-        if !pb.writeObjects(&array) {
-            return Err(PlatformError::Api("写入剪贴板文件失败".into()));
-        }
-        Ok(())
+        self.with_pasteboard(|pb| {
+            let items: Option<Vec<_>> = paths.iter().map(|path| file_item(path)).collect();
+            let items = items.ok_or_else(|| PlatformError::Api("文件路径转不成地址".into()))?;
+            pb.clearContents();
+            accepted(pb.writeObjects(&NSArray::from_retained_slice(&items)))
+        })
+    }
+
+    fn read(&mut self) -> Result<Option<ClipboardContent>> {
+        Ok(self.with_pasteboard(content_on))
+    }
+
+    fn write(&mut self, content: &ClipboardContent) -> Result<()> {
+        let items = match content {
+            ClipboardContent::Text(text) => vec![(TEXT, text.clone().into_bytes())],
+            ClipboardContent::Html(html) => vec![
+                (HTML, format!("{CHARSET}{html}").into_bytes()),
+                (TEXT, html_to_text(html).into_bytes()),
+            ],
+            ClipboardContent::Png(png) => vec![(PNG, png.clone())],
+        };
+        self.with_pasteboard(|pb| {
+            pb.clearContents();
+            items.iter().try_for_each(|(kind, data)| {
+                let (kind, data) = (NSString::from_str(kind), NSData::with_bytes(data));
+                accepted(pb.setData_forType(Some(&data), &kind))
+            })
+        })
     }
 }
 
-/// 本地路径 → `file://` URL（百分号编码路径中的非安全字节）。
-fn path_to_file_url(path: &Path) -> String {
-    let s = path.to_string_lossy();
-    let mut out = String::from("file://");
-    for &b in s.as_bytes() {
-        // 路径分隔符与 RFC 3986 unreserved 字符原样保留，其余百分号编码
-        if b == b'/' || b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
+fn accepted(done: bool) -> Result<()> {
+    let refused = || PlatformError::Api("剪贴板没有接受写入的数据".into());
+    done.then_some(()).ok_or_else(refused)
 }
 
-/// 把 `file://` URL 还原为本地路径（去 scheme + 百分号解码）。非 file URL 返回 None。
-fn file_url_to_path(url: &str) -> Option<PathBuf> {
-    let rest = url.strip_prefix("file://")?;
-    // 可能为 file://localhost/path 或 file:///path
-    let rest = rest.strip_prefix("localhost").unwrap_or(rest);
-    let decoded = percent_decode(rest);
-    if decoded.is_empty() {
-        None
-    } else {
-        Some(PathBuf::from(decoded))
-    }
-}
-
-/// 最小百分号解码（%XX → 字节），用于还原文件 URL 中的空格等转义。
-fn percent_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            let hi = (bytes[i + 1] as char).to_digit(16);
-            let lo = (bytes[i + 2] as char).to_digit(16);
-            if let (Some(h), Some(l)) = (hi, lo) {
-                out.push((h * 16 + l) as u8);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-/// 读一个 pasteboard 上的文件引用（真实绝对路径）。剪贴板与拖放板共用。
+/// 剪贴板里的本机文件；拖放时文件也放在这样一块剪贴板里。
+///
+/// 调用的线程要有自动释放池。
 pub(crate) fn files_on(pb: &NSPasteboard) -> Vec<PathBuf> {
-    // 优先 NSFilenamesPboardType：Finder 提供的**真实绝对路径**数组。
-    // ⚠ Finder 的 `public.file-url` 是文件引用形式 `file:///.file/id=NNN.MMM`（不可直接当
-    // 路径用，打开会失败/读错——曾导致传过去文件名与内容全错，TECH-REVIEW B-10）。
-    let names_t = NSString::from_str("NSFilenamesPboardType");
-    if let Some(plist) = pb.propertyListForType(&names_t)
-        && let Ok(arr) = plist.downcast::<NSArray>()
+    // 旧格式给的是真实路径，访达放进 `public.file-url` 的只是引用。
+    let old_format = pb.propertyListForType(ns_string!("NSFilenamesPboardType"));
+    if let Some(paths) = old_format.and_then(|list| list.downcast::<NSArray>().ok()) {
+        let paths = paths
+            .iter()
+            .filter_map(|path| path.downcast::<NSString>().ok());
+        return paths.map(|path| path.to_string().into()).collect();
+    }
+    let items = pb.pasteboardItems().map(|items| items.to_vec());
+    let path =
+        |item: &NSPasteboardItem| local_path(&*item.stringForType(ns_string!("public.file-url"))?);
+    items
+        .iter()
+        .flatten()
+        .filter_map(|item| path(item))
+        .collect()
+}
+
+/// `file:///.file/id=…` 是引用，不能直接当路径；换成真实路径要靠系统，文件没了就换不出来。
+fn local_path(url: &NSString) -> Option<PathBuf> {
+    let url = NSURL::URLWithString(url)?.filePathURL()?;
+    let host = url.host().map(|host| host.to_string()).unwrap_or_default();
+    matches!(host.as_str(), "" | "localhost").then(|| url.to_file_path())?
+}
+
+fn file_item(path: &Path) -> Option<Retained<ProtocolObject<dyn NSPasteboardWriting>>> {
+    let url = NSURL::from_file_path(path)?.absoluteString()?;
+    let item = NSPasteboardItem::new();
+    let done = item.setString_forType(&url, ns_string!("public.file-url"));
+    done.then(|| ProtocolObject::from_retained(item))
+}
+
+fn content_on(pb: &NSPasteboard) -> Option<ClipboardContent> {
+    // 密码管理器用它标记不该被别的软件记下来的内容。
+    if pb
+        .types()?
+        .containsObject(ns_string!("org.nspasteboard.ConcealedType"))
     {
-        let mut out = Vec::with_capacity(arr.count());
-        for i in 0..arr.count() {
-            if let Ok(s) = arr.objectAtIndex(i).downcast::<NSString>() {
-                out.push(PathBuf::from(s.to_string()));
-            }
-        }
-        if !out.is_empty() {
-            return out;
-        }
+        return None;
     }
-    // 回退：逐条 file-url（osascript/其它应用可能用真实路径形式的 file-url）。
-    // SAFETY: NSPasteboardTypeFileURL 是 AppKit 导出的不可变全局字符串常量
-    let file_url_t = unsafe { NSPasteboardTypeFileURL };
-    let Some(items) = pb.pasteboardItems() else {
-        return Vec::new();
+    let data = |kind| {
+        let data = pb.dataForType(&NSString::from_str(kind));
+        data.filter(|data| !data.is_empty())
     };
-    let mut out = Vec::new();
-    for i in 0..items.count() {
-        let item = items.objectAtIndex(i);
-        if let Some(s) = item.stringForType(file_url_t)
-            && let Some(p) = file_url_to_path(&s.to_string())
-        {
-            out.push(p);
-        }
+    let text = |kind| {
+        let text = pb.stringForType(&NSString::from_str(kind))?.to_string();
+        (!text.is_empty()).then_some(text)
+    };
+    let png = data(PNG).map(|png| ClipboardContent::Png(png.to_vec()));
+    png.or_else(|| Some(ClipboardContent::Html(html_fragment(&text(HTML)?))))
+        .or_else(|| Some(ClipboardContent::Text(text(TEXT)?)))
+        // 有的软件复制图片只给 TIFF。
+        .or_else(|| Some(ClipboardContent::Png(tiff_to_png(&*data(TIFF)?)?)))
+}
+
+fn tiff_to_png(tiff: &NSData) -> Option<Vec<u8>> {
+    let image = NSBitmapImageRep::imageRepWithData(tiff)?;
+    // SAFETY: 属性字典是空的，里面没有类型不对的值。
+    let png = unsafe {
+        image.representationUsingType_properties(NSBitmapImageFileType::PNG, &NSDictionary::new())
+    };
+    Some(png?.to_vec())
+}
+
+/// 有的软件放的是整张网页：去掉外壳的标签，留下里面的 `<style>`，颜色和字体都写在那里。
+fn html_fragment(html: &str) -> String {
+    const SHELL: [&str; 4] = ["!doctype", "html", "head", "body"];
+    let html = html.strip_prefix(CHARSET).unwrap_or(html);
+    let mut fragment = String::with_capacity(html.len());
+    for piece in html.split_inclusive('>') {
+        let (text, tag) = piece.rsplit_once('<').unwrap_or((piece, ""));
+        let mut words = tag
+            .trim_start_matches('/')
+            .split([' ', '\t', '\r', '\n', '>']);
+        let name = words.next().unwrap_or_default();
+        let is_shell = SHELL.iter().any(|shell| shell.eq_ignore_ascii_case(name));
+        fragment.push_str(if is_shell { text } else { piece });
     }
-    out
+    fragment
 }
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used)]
     use super::*;
 
-    #[test]
-    fn file_url_还原路径() {
-        assert_eq!(
-            file_url_to_path("file:///Users/me/a.txt"),
-            Some(PathBuf::from("/Users/me/a.txt"))
-        );
-        // 百分号解码：空格、中文
-        assert_eq!(
-            file_url_to_path("file:///Users/me/my%20file.txt"),
-            Some(PathBuf::from("/Users/me/my file.txt"))
-        );
-        assert_eq!(
-            file_url_to_path("file://localhost/tmp/x"),
-            Some(PathBuf::from("/tmp/x"))
-        );
-        // 非 file URL
-        assert_eq!(file_url_to_path("https://x/y"), None);
-    }
-
-    // 调试：打印当前系统剪贴板的所有类型 + read_files 结果（排查 Finder 复制文件读不到）。
-    #[ignore = "手动：先在 Finder 复制文件，再 cargo test -p ms-platform-macos -- --ignored --nocapture 调试_打印剪贴板"]
-    #[test]
-    fn 调试_打印剪贴板() {
-        let pb = MacClipboard::general();
-        if let Some(types) = pb.types() {
-            println!("=== 剪贴板类型 ({}) ===", types.count());
-            for i in 0..types.count() {
-                println!("  type[{i}] = {}", types.objectAtIndex(i));
+    impl MacClipboard {
+        fn named(name: &NSString) -> Self {
+            Self {
+                name: Some(name.to_string()),
             }
-        } else {
-            println!("=== 剪贴板无类型 ===");
         }
-        let mut c = MacClipboard::new();
-        println!("read_files() = {:?}", c.read_files());
     }
 
-    // 真实 NSPasteboard 文件读写往返（验证 write_files/read_files FFI）。沙箱无 AppKit，标 ignore。
-    #[ignore = "需 macOS AppKit 运行环境；非沙箱本机实测：cargo test -p ms-platform-macos -- --ignored"]
+    type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
+
+    /// 临时剪贴板：用户正在用的通用剪贴板绝不能碰。
+    struct Scratch {
+        pb: Retained<NSPasteboard>,
+        clipboard: MacClipboard,
+    }
+
+    impl Scratch {
+        fn new() -> Self {
+            let pb = NSPasteboard::pasteboardWithUniqueName();
+            let clipboard = MacClipboard::named(&pb.name());
+            Self { pb, clipboard }
+        }
+
+        /// 像别的软件那样放几种数据进去。
+        fn put(&self, items: &[(&str, &[u8])]) {
+            self.pb.clearContents();
+            for (kind, data) in items {
+                let data = NSData::with_bytes(data);
+                assert!(
+                    self.pb
+                        .setData_forType(Some(&data), &NSString::from_str(kind))
+                );
+            }
+        }
+
+        fn put_file_urls(&self, urls: &[&str]) {
+            self.pb.clearContents();
+            let items: Vec<_> = urls
+                .iter()
+                .map(|url| {
+                    let item = NSPasteboardItem::new();
+                    let kind = NSString::from_str("public.file-url");
+                    assert!(item.setString_forType(&NSString::from_str(url), &kind));
+                    ProtocolObject::from_retained(item)
+                })
+                .collect();
+            assert!(self.pb.writeObjects(&NSArray::from_retained_slice(&items)));
+        }
+
+        fn text(&self, kind: &str) -> Option<String> {
+            let text = self.pb.stringForType(&NSString::from_str(kind))?;
+            Some(text.to_string())
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            // SAFETY: 这个方法没有参数，也没有返回值。
+            unsafe { objc2::msg_send![&*self.pb, releaseGlobally] }
+        }
+    }
+
+    /// 用完就删的文件夹。
+    struct TempFolder(PathBuf);
+
+    impl TempFolder {
+        fn new(name: &str) -> std::io::Result<Self> {
+            let path = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
+            std::fs::create_dir_all(&path)?;
+            // `/var` 是 `/private/var` 的符号链接，引用换出来的是后者。
+            Ok(Self(path.canonicalize()?))
+        }
+
+        fn file(&self, name: &str) -> std::io::Result<PathBuf> {
+            let path = self.0.join(name);
+            std::fs::write(&path, name)?;
+            Ok(path)
+        }
+    }
+
+    impl Drop for TempFolder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// 访达用的 `file:///.file/id=…`。
+    fn reference_url(path: &Path) -> Option<Retained<NSString>> {
+        NSURL::from_file_path(path)?
+            .fileReferenceURL()?
+            .absoluteString()
+    }
+
     #[test]
-    fn 文件读写往返() {
-        let mut c = MacClipboard::new();
-        let paths = vec![
-            PathBuf::from("/tmp/ms-test-a.txt"),
-            PathBuf::from("/tmp/ms test 你好.png"),
+    fn empty_pasteboard_has_nothing() -> TestResult {
+        let mut scratch = Scratch::new();
+        assert_eq!(scratch.clipboard.read()?, None);
+        assert_eq!(scratch.clipboard.read_files()?, Vec::<PathBuf>::new());
+        scratch.put(&[("public.png", b""), ("public.utf8-plain-text", b"")]);
+        assert_eq!(scratch.clipboard.read()?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn content_round_trips() -> TestResult {
+        let mut scratch = Scratch::new();
+        for content in [
+            ClipboardContent::Text("一\r\n二\n\t三 😀".into()),
+            ClipboardContent::Html("<b>中文</b> &amp; <i>x</i>".into()),
+            ClipboardContent::Png(vec![0x89, b'P', b'N', b'G', 0, 255]),
+        ] {
+            scratch.clipboard.write(&content)?;
+            assert_eq!(scratch.clipboard.read()?, Some(content));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn works_from_a_background_thread() -> TestResult {
+        let scratch = Scratch::new();
+        let mut clipboard = MacClipboard::named(&scratch.pb.name());
+        let read = std::thread::spawn(move || {
+            clipboard.write(&ClipboardContent::Text("后台".into()))?;
+            clipboard.read()
+        });
+        let read = read.join().map_err(|_| "后台线程崩溃")??;
+        assert_eq!(read, Some(ClipboardContent::Text("后台".into())));
+        Ok(())
+    }
+
+    /// 本进程占用的内存，单位 KiB。
+    fn resident_kib() -> std::result::Result<u64, Box<dyn std::error::Error>> {
+        let pid = std::process::id().to_string();
+        let output = std::process::Command::new("ps")
+            .args(["-o", "rss=", "-p", &pid])
+            .output()?;
+        Ok(String::from_utf8(output.stdout)?.trim().parse()?)
+    }
+
+    #[test]
+    fn repeated_reads_do_not_pile_up() -> TestResult {
+        let scratch = Scratch::new();
+        scratch.put(&[("public.utf8-plain-text", &vec![b'x'; 4 << 20])]);
+        let mut clipboard = MacClipboard::named(&scratch.pb.name());
+        let reads = std::thread::spawn(move || {
+            let before = resident_kib().map_err(|error| error.to_string())?;
+            for _ in 0..100 {
+                clipboard.read().map_err(|error| error.to_string())?;
+            }
+            // 要在线程结束前量：线程一结束，堆积的对象就会放掉。
+            let after = resident_kib().map_err(|error| error.to_string())?;
+            Ok::<_, String>(after.saturating_sub(before))
+        });
+        let grown = reads.join().map_err(|_| "后台线程崩溃")??;
+        assert!(grown < 100 << 10, "读 100 次 4 MiB，多占 {grown} KiB");
+        Ok(())
+    }
+
+    #[test]
+    fn writing_replaces_everything() -> TestResult {
+        let mut scratch = Scratch::new();
+        scratch.clipboard.write(&ClipboardContent::Png(vec![1]))?;
+        scratch
+            .clipboard
+            .write(&ClipboardContent::Text("新的".into()))?;
+        assert_eq!(
+            scratch.pb.dataForType(&NSString::from_str("public.png")),
+            None
+        );
+        assert_eq!(
+            scratch.clipboard.read()?,
+            Some(ClipboardContent::Text("新的".into()))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn html_brings_plain_text_and_its_encoding() -> TestResult {
+        let mut scratch = Scratch::new();
+        let html = "<p>第一行</p><p>a &lt; b</p>";
+        scratch
+            .clipboard
+            .write(&ClipboardContent::Html(html.into()))?;
+        assert_eq!(
+            scratch.text("public.utf8-plain-text").as_deref(),
+            Some("第一行\na < b")
+        );
+        let written = scratch.text("public.html").unwrap_or_default();
+        assert_eq!(written, format!("<meta charset='utf-8'>{html}"));
+        Ok(())
+    }
+
+    #[test]
+    fn whole_pages_become_fragments() -> TestResult {
+        let mut scratch = Scratch::new();
+        let page = "<!DOCTYPE html PUBLIC \"-//W3C//DTD HTML 4.01//EN\">\n<HTML lang=zh><head><style>p.p1 {color: red}</style></head>\
+                    <body class=\"a\"><header>题</header><p class=\"p1\">1 < 2</p></body></html>";
+        scratch.put(&[("public.html", page.as_bytes())]);
+        let fragment =
+            "\n<style>p.p1 {color: red}</style><header>题</header><p class=\"p1\">1 < 2</p>";
+        assert_eq!(
+            scratch.clipboard.read()?,
+            Some(ClipboardContent::Html(fragment.into()))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn concealed_content_is_not_read() -> TestResult {
+        let mut scratch = Scratch::new();
+        scratch.put(&[
+            ("public.utf8-plain-text", b"password"),
+            ("org.nspasteboard.ConcealedType", b""),
+        ]);
+        assert_eq!(scratch.clipboard.read()?, None);
+        Ok(())
+    }
+
+    /// 一黑一白两个像素。
+    fn sample_tiff() -> Vec<u8> {
+        // 每项是（标签，值）：宽、高、位深、不压缩、0 是黑、像素的位置、每像素一个数、行数、字节数。
+        let tags: [(u16, u32); 9] = [
+            (256, 2),
+            (257, 1),
+            (258, 8),
+            (259, 1),
+            (262, 1),
+            (273, 8),
+            (277, 1),
+            (278, 1),
+            (279, 2),
         ];
-        c.write_files(&paths).unwrap();
-        let got = c.read_files().unwrap();
-        assert_eq!(got, paths, "写入剪贴板的文件路径应能原样读回");
-    }
-
-    // 回归：写 HTML 后剪贴板应同时有纯文本格式，否则地址栏/搜索栏粘不上（用户回报）。
-    #[ignore = "需 macOS AppKit 运行环境；非沙箱本机实测"]
-    #[test]
-    fn 写html也带纯文本格式() {
-        let mut c = MacClipboard::new();
-        c.write(&ClipboardContent::Html(
-            r#"<a href="https://example.com">链接文本</a>"#.into(),
-        ))
-        .unwrap();
-        let pb = MacClipboard::general();
-        // SAFETY: AppKit 导出的全局常量
-        let str_t = unsafe { NSPasteboardTypeString };
-        let plain = pb.stringForType(str_t).map(|s| s.to_string());
-        assert_eq!(
-            plain.as_deref(),
-            Some("链接文本"),
-            "写 HTML 后应有纯文本回退格式，地址栏才能粘"
-        );
-    }
-
-    // 临时调试：write_files() 后，用【系统级 pbcopy】（不经过我们代码）复制新文本，
-    // 看 read_files()/read() 是否正确反映新文本（排查"我们写的文件引用是否会被真实
-    // 系统复制正确覆盖"——之前的测试只验证了"我们自己的 write() 覆盖"，未验证真实场景）。
-    #[ignore = "手动实测：需系统剪贴板 + pbcopy"]
-    #[test]
-    fn 调试_写文件后系统级pbcopy复制文本() {
-        let mut c = MacClipboard::new();
-        c.write_files(&[PathBuf::from("/tmp/ms-probe.txt")])
-            .unwrap();
-        println!("write_files 后 read_files = {:?}", c.read_files());
-        println!("write_files 后 change_count = {:?}", c.change_count());
-
-        // 用系统级 osascript（真实模拟用户 Cmd+C，不经过我们任何代码；比 pbcopy 更可靠，
-        // 不受当前 shell locale 影响，见调试记录：沙箱 shell LANG=C 导致 pbcopy 对多字节
-        // UTF-8 处理异常，osascript 走 AppleScript 层不受影响）覆盖为纯文本
-        use std::process::Command;
-        let status = Command::new("osascript")
-            .arg("-e")
-            .arg("set the clipboard to \"系统级新文本\"")
-            .status()
-            .unwrap();
-        assert!(status.success(), "osascript 设置剪贴板失败");
-
-        println!("pbcopy 后 read_files   = {:?}", c.read_files());
-        println!("pbcopy 后 change_count = {:?}", c.change_count());
-        println!("pbcopy 后 read         = {:?}", c.read());
-        assert!(
-            c.read_files().unwrap().is_empty(),
-            "系统级复制文本后 read_files 应为空"
-        );
-        assert_eq!(
-            c.read().unwrap(),
-            Some(ClipboardContent::Text("系统级新文本".into())),
-            "系统级复制文本后 read 应拿到新文本"
-        );
-    }
-
-    #[test]
-    fn 路径与url往返() {
-        for p in ["/Users/me/a.txt", "/tmp/my file 你好.png", "/x/y~z-1._2"] {
-            let url = path_to_file_url(Path::new(p));
-            assert_eq!(
-                file_url_to_path(&url),
-                Some(PathBuf::from(p)),
-                "round-trip 失败: {url}"
-            );
+        let mut tiff = b"II*\0\x0a\0\0\0\x00\xff\x09\0".to_vec();
+        for (tag, value) in tags {
+            tiff.extend(tag.to_le_bytes());
+            tiff.extend([3, 0, 1, 0, 0, 0]);
+            tiff.extend(value.to_le_bytes());
         }
+        tiff.extend([0; 4]);
+        tiff
     }
 
-    // 读写系统剪贴板，本机可跑（无需权限）。沙箱可能无 AppKit 环境，标 ignore。
-    #[ignore = "需 macOS AppKit 运行环境；非沙箱本机实测"]
     #[test]
-    fn 文本往返与changecount变化() {
-        let mut c = MacClipboard::new();
-        let before = c.change_count().unwrap();
-        c.write(&ClipboardContent::Text("你好 MouseShare".into()))
-            .unwrap();
-        let after = c.change_count().unwrap();
-        assert!(after > before, "写入后 changeCount 应增大");
-        match c.read().unwrap() {
-            Some(ClipboardContent::Text(s)) => assert_eq!(s, "你好 MouseShare"),
-            other => panic!("应读回文本，得到 {other:?}"),
+    fn best_format_wins_and_tiff_is_last() -> TestResult {
+        let mut scratch = Scratch::new();
+        let tiff = sample_tiff();
+        let all: [(&str, &[u8]); 4] = [
+            ("public.tiff", &tiff),
+            ("public.utf8-plain-text", b"text"),
+            ("public.html", b"<b>html</b>"),
+            ("public.png", b"png"),
+        ];
+        let mut kinds = Vec::new();
+        for count in (1..=all.len()).rev() {
+            scratch.put(all.get(..count).unwrap_or_default());
+            kinds.push(scratch.clipboard.read()?);
+        }
+        let last = kinds.pop().flatten();
+        assert_eq!(
+            kinds,
+            [
+                Some(ClipboardContent::Png(b"png".into())),
+                Some(ClipboardContent::Html("<b>html</b>".into())),
+                Some(ClipboardContent::Text("text".into())),
+            ]
+        );
+        let Some(ClipboardContent::Png(png)) = last else {
+            return Err(format!("只有 TIFF 时应当得到 PNG，得到 {last:?}").into());
+        };
+        let image =
+            NSBitmapImageRep::imageRepWithData(&NSData::with_bytes(&png)).ok_or("PNG 打不开")?;
+        assert!(png.starts_with(b"\x89PNG"));
+        assert_eq!((image.pixelsWide(), image.pixelsHigh()), (2, 1));
+        Ok(())
+    }
+
+    #[test]
+    fn change_count_moves_with_every_write() -> TestResult {
+        let mut scratch = Scratch::new();
+        let before = scratch.clipboard.change_count()?;
+        assert_eq!(scratch.clipboard.change_count()?, before);
+        scratch
+            .clipboard
+            .write(&ClipboardContent::Text("同样的内容".into()))?;
+        let once = scratch.clipboard.change_count()?;
+        scratch
+            .clipboard
+            .write(&ClipboardContent::Text("同样的内容".into()))?;
+        let twice = scratch.clipboard.change_count()?;
+        assert!(before != once && once != twice);
+        Ok(())
+    }
+
+    #[test]
+    fn file_names_survive_unchanged() -> TestResult {
+        let folder = TempFolder::new("clipboard-names")?;
+        let mut paths = vec![folder.0.clone()];
+        for name in [
+            "空 格.txt",
+            "中文é.txt",
+            "a#b?c%d%20.txt",
+            "a&b='\"<>;:.txt",
+        ] {
+            paths.push(folder.file(name)?);
+        }
+        let mut scratch = Scratch::new();
+        scratch.clipboard.write_files(&paths)?;
+        assert_eq!(scratch.clipboard.read_files()?, paths);
+        let items = scratch.pb.pasteboardItems().ok_or("没有条目")?;
+        assert_eq!(items.len(), paths.len());
+        Ok(())
+    }
+
+    #[test]
+    fn writing_no_files_changes_nothing() -> TestResult {
+        let mut scratch = Scratch::new();
+        scratch
+            .clipboard
+            .write(&ClipboardContent::Text("留着".into()))?;
+        let before = scratch.clipboard.change_count()?;
+        scratch.clipboard.write_files(&[])?;
+        assert_eq!(scratch.clipboard.change_count()?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn finder_references_become_real_paths() -> TestResult {
+        let folder = TempFolder::new("clipboard-reference")?;
+        let (kept, gone) = (folder.file("中 文#?%.txt")?, folder.file("gone.txt")?);
+        let kept_url = reference_url(&kept).ok_or("没有引用地址")?;
+        let gone_url = reference_url(&gone).ok_or("没有引用地址")?;
+        assert!(kept_url.to_string().starts_with("file:///.file/id="));
+        std::fs::remove_file(&gone)?;
+
+        assert_eq!(local_path(&kept_url), Some(kept.clone()));
+        assert_eq!(local_path(&gone_url), None);
+
+        let mut scratch = Scratch::new();
+        scratch.put_file_urls(&[&gone_url.to_string(), &kept_url.to_string()]);
+        assert_eq!(scratch.clipboard.read_files()?, [kept]);
+        scratch.put_file_urls(&[&gone_url.to_string()]);
+        assert_eq!(scratch.clipboard.read_files()?, Vec::<PathBuf>::new());
+        Ok(())
+    }
+
+    #[test]
+    fn only_local_files_have_a_path() {
+        let path = |url: &str| local_path(&NSString::from_str(url));
+        assert_eq!(path("file:///tmp/a%20b"), Some("/tmp/a b".into()));
+        assert_eq!(path("file://localhost/tmp/a"), Some("/tmp/a".into()));
+        for url in [
+            "file://server/share/a",
+            "https://example.com/tmp/a",
+            "/tmp/a",
+            "乱写 %zz",
+            "",
+        ] {
+            assert_eq!(path(url), None, "{url}");
         }
     }
 }

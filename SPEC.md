@@ -45,7 +45,7 @@
 | QUIC DSCP 标记 | **EF（DSCP 46 / IP_TOS 0xB8）** | NFR-08 QoS 优先级；macOS/Linux 经 `socket2::set_tos`，Windows 经 qWAVE `QOSTrafficTypeVoice`（自动 EF）。|
 | 文件专用连接 DSCP | **CS1（DSCP 8 / IP_TOS 0x20）** | F-1053：大文件在网络拥塞时让路给键鼠（EF）；Windows 经 qWAVE `QOSTrafficTypeBackground`。|
 | 重连退避 | 0.5, 1, 2, 4, 8, 10, 10, …（秒，封顶 10） | FR-602 |
-| 剪贴板单次上限 | 10 MiB（压缩前） | FR-403 |
+| 剪贴板单次上限 | 10 MiB | FR-403 |
 | 剪贴板分块大小 | 256 KiB | |
 | 文件传输分块大小 | 1 MiB | |
 
@@ -64,8 +64,9 @@
 | AlignGuide | 对齐参考线 | 可靠流 |
 | KeyEvent、MouseButton、Scroll | 键盘、鼠标按键、滚轮 | 可靠流 |
 | MouseMove | 移动，带发送时刻 | 没按住按键时走数据报，按住时走可靠流 |
-| ClipboardData | 剪贴板 | 单独的可靠流 |
-| FileOffer、FileChunk、FileDone | 文件；取消就是重置这条流 | 文件专用连接，每个文件一条流 |
+| ClipboardOffer | 剪贴板内容的开头 | 每份内容一条可靠流 |
+| FileOffer | 文件的开头；取消就是重置这条流 | 文件专用连接，每个文件一条流 |
+| Chunk | 上面两种开头之后的数据，总量正好等于开头报的大小 | 同一条流 |
 | DragDrop、DragHold、DragPull、DragCarry | 跨屏拖放 | 可靠流 |
 | PairCommit、PairReveal | 键鼠连接刚建立时核对配对码（F-1119） | 可靠流 |
 
@@ -106,7 +107,7 @@ tokio 1、quinn 0.11+、rustls 0.23+、bincode 2、serde/serde_json 1、mdns-sd 
 windows 0.6x（windows-rs）、objc2 0.6+、core-graphics 0.25+、core-foundation 0.10+/core-foundation-sys 0.8+、
 tray-icon 0.23+/tao 0.35+/muda 0.19+（系统托盘，替代 tauri——见下），
 tracing/tracing-subscriber/tracing-appender 0.x、crossbeam 0.8、uuid 1、thiserror 2、
-anyhow 1（仅 app 层）、proptest 1（dev）、zstd 0.13、ed25519-dalek 2、rcgen 0.13、
+anyhow 1（仅 app 层）、proptest 1（dev）、ed25519-dalek 2、rcgen 0.13、
 sha2 0.10、bytes 1（quinn datagram API）、rustls-pki-types 1、futures-util 0.3、crossbeam-queue 0.3、
 socket2 0.5（QUIC DSCP socket，与 tokio 同版复用）、
 security-framework 3（macOS Keychain）、windows 0.59（DPAPI 等 Win32；qWAVE 需 feature `Win32_NetworkManagement_QoS`/`Win32_Networking_WinSock`）。
@@ -129,8 +130,8 @@ security-framework 3（macOS Keychain）、windows 0.59（DPAPI 等 Win32；qWAV
 - 错误处理：库 crate 用 `thiserror` 定义错误，`ms-app` 才允许 `anyhow`；禁止 `unwrap`/`expect` 出现在非测试代码（平台层 FFI 边界确有不变量时允许 `expect` + 注释）。
 - `unsafe`：仅 platform-* crate **及 ms-app 的 ui.rs（GUI 的 GL 上下文创建经 glutin 必须 unsafe，集中隔离在 `GlutinWindowContext`）**，必须 `// SAFETY:` 注释；clippy 开 `undocumented_unsafe_blocks` lint。ms-app 因此单独配 lints（unsafe_code=allow + 上述 clippy deny），不继承 workspace 的 unsafe_code=deny（2026-06-16 winit UI 重构引入，CLAUDE.md §5 红线相应放宽）。
 - CLI 调试参数（`ms-app`）：`--loopback`、`--port <u16>`、`--record <path>`、`--replay <path>`、`--no-tray`（headless 测试用）、`--no-clipboard`（关闭剪贴板同步**与文件传输**，二者同走"切换时读剪贴板"机制，FR-404）。
-- 日志开关：`RUST_LOG=mouseshare=debug`（所有 crate 的 tracing target 统一以 `mouseshare::<crate>` 为前缀）。
-- **文件传输（T-504）**：实现位于 `ms-net::transfer`（开源核心），默认构建即可用，无需 feature/license。**注**：付费/分发模型（曾试验的闭源 `premium/ms-premium` + license 门控）已**暂缓**——按用户决定先把软件做到完全可用，发布与商业化模式留待后续。`premium/` 目录保留但当前**不参与**开源构建，`crates/premium-api` 暂为未接线的预留 crate。
+- 日志开关：`RUST_LOG`，不设时记 `mouseshare`、`ms_`、`fesilent_mouse` 开头的 info 及以上。新写的代码不用写 target，默认就是所在模块的名字；旧代码里的 `mouseshare::…` 等 F-1117 一起去掉。
+- **剪贴板与文件**：实现在 `crates/app/src/share/`，功能说明见 `docs/rewrite/3-sharing.md`。
 
 ## 8. 坐标与单位约定
 

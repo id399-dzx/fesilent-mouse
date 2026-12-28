@@ -22,14 +22,15 @@ use winit::event::{StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::window::{Window, WindowId};
 
+use crate::TRANSFERS;
 use crate::auto_lock::Cause;
 use crate::cli::Args;
 use crate::cliphist;
 use crate::config::{self, Config};
 use crate::daemon;
 use crate::diag;
+use crate::share::{Dir, Phase, Transfer};
 use crate::status::{ConnStatus, ConnectionPhase};
-use crate::transfers::{self, Dir, Phase};
 
 mod align_guide;
 mod anim_stats;
@@ -2371,6 +2372,13 @@ pub fn run(
     event_loop.run_app(&mut app).is_ok()
 }
 
+/// 刚结束的那条传输；`shown` 记着上次提示过的是哪条。
+/// 不能数条数：已结束的只留最近几条，满了以后条数就不再变。
+fn just_finished<'a>(shown: &mut Option<u64>, recent: &'a [Transfer]) -> Option<&'a Transfer> {
+    let newest = recent.first()?;
+    (shown.replace(newest.id) != Some(newest.id)).then_some(newest)
+}
+
 /// 后台轮询传输中心：有大文件待确认时请求弹出设置窗口（隐藏态也能弹），
 /// 并在有进行中传输时驱动窗口重绘以刷新进度。
 fn spawn_transfer_watcher(
@@ -2386,7 +2394,7 @@ fn spawn_transfer_watcher(
         let mut locked_shown = status.local_locked();
         // 锁上那一刻的原因，解开时用它判断要不要提示
         let mut lock_cause: Option<Cause> = None;
-        let mut last_history_count = crate::transfers::center().history().len();
+        let mut finished_shown = TRANSFERS.recent().first().map(|item| item.id);
         #[cfg(target_os = "windows")]
         let mut tick: u32 = 0;
         loop {
@@ -2475,38 +2483,31 @@ fn spawn_transfer_watcher(
                     return;
                 }
             }
-            let center = crate::transfers::center();
-            let hist = center.history();
-            if hist.len() != last_history_count {
-                if hist.len() > last_history_count
-                    && let Some(newest) = hist.first()
+            if let Some(newest) = just_finished(&mut finished_shown, &TRANSFERS.recent()) {
+                let (badge, title, accent_kind) = match newest.phase {
+                    Phase::Done => (
+                        if newest.dir == Dir::Incoming {
+                            "已接收"
+                        } else {
+                            "已发送"
+                        },
+                        "文件传输完成",
+                        1,
+                    ),
+                    Phase::Failed => ("传输失败", "文件传输失败", 3),
+                    _ => ("已取消", "传输已取消", 2),
+                };
+                if proxy
+                    .send_event(UserEvent::CapsuleNotice {
+                        badge: badge.into(),
+                        title: title.into(),
+                        detail: format!("{} · {}", newest.name, human_size(newest.transferred)),
+                        accent_kind,
+                    })
+                    .is_err()
                 {
-                    let (badge, title, accent_kind) = match newest.outcome {
-                        Phase::Done => (
-                            if newest.dir == Dir::Recv {
-                                "已接收"
-                            } else {
-                                "已发送"
-                            },
-                            "文件传输完成",
-                            1,
-                        ),
-                        Phase::Failed => ("传输失败", "文件传输失败", 3),
-                        _ => ("已取消", "传输已取消", 2),
-                    };
-                    if proxy
-                        .send_event(UserEvent::CapsuleNotice {
-                            badge: badge.into(),
-                            title: title.into(),
-                            detail: format!("{} · {}", newest.name, human_size(newest.bytes)),
-                            accent_kind,
-                        })
-                        .is_err()
-                    {
-                        return;
-                    }
+                    return;
                 }
-                last_history_count = hist.len();
             }
             let pairing_pending = status.pending_pairing();
             if pairing_pending.is_some()
@@ -2516,10 +2517,10 @@ fn spawn_transfer_watcher(
                 return;
             }
             pairing_shown = pairing_pending;
-            if center.take_show_request() && proxy.send_event(UserEvent::ShowWindow).is_err() {
+            if TRANSFERS.take_show_request() && proxy.send_event(UserEvent::ShowWindow).is_err() {
                 return;
             }
-            if center.has_active()
+            if TRANSFERS.has_active()
                 && proxy
                     .send_event(UserEvent::Repaint(Duration::ZERO))
                     .is_err()
@@ -2612,6 +2613,36 @@ fn blocked_crossing_notice(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 传完一直有提示_记录满了也一样() {
+        // 已结束的只留 10 条，最后结束的在最前。
+        let recent = |newest: u64| -> Vec<Transfer> {
+            (newest.saturating_sub(9).max(1)..=newest)
+                .rev()
+                .map(|id| Transfer {
+                    id,
+                    name: format!("{id}.txt"),
+                    dir: Dir::Incoming,
+                    phase: Phase::Done,
+                    total: 1,
+                    transferred: 1,
+                    rate_bps: 0.0,
+                    eta_secs: None,
+                    secs: 0,
+                    error: None,
+                })
+                .collect()
+        };
+        let mut shown = None;
+        assert!(just_finished(&mut shown, &[]).is_none());
+        for id in 1..=12 {
+            let list = recent(id);
+            let newest = just_finished(&mut shown, &list).map(|item| item.id);
+            assert_eq!(newest, Some(id), "第 {id} 个传完没有提示");
+            assert!(just_finished(&mut shown, &list).is_none(), "只提示一次");
+        }
+    }
 
     #[test]
     fn 方位建议提示_当前方位相同则不提示() {

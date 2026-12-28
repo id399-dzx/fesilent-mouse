@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use ms_core::control::ControlState;
 use ms_core::engine::{EdgeConfig, Engine, EngineOut};
 use ms_core::input_map::{ModifierMode, Shortcut};
 use ms_core::layout::Layout;
@@ -16,18 +17,16 @@ use ms_net::{
     Backoff, Conn, DisconnectReason, Endpoint, FilesEndpoint, Heartbeat, Identity, MsgSendStream,
     NetError, TrustStore, discovery_id,
 };
-use ms_platform::{ClipboardAccess, InputCapture, InputEvent, InputInject, Platform, Rect};
+use ms_platform::{InputCapture, InputEvent, InputInject, Platform, Rect};
 use ms_proto::{Edge, Msg, Ping, Pong};
 
 use crate::auto_lock::{self, Cause};
 use crate::cli::Args;
-use crate::clip;
 use crate::config::{Config, DEFAULT_PEER_PORT, normalize_peer_address};
 use crate::input_transport::InputReceiver;
 use crate::session_safety;
+use crate::share::{Setup, Share};
 use crate::status::{ConnStatus, ConnectionPhase, PairingRequest};
-use crate::transfers;
-use crate::xfer;
 
 /// 引擎相关的「可实时调整」设置（设置界面改动后无需重启互控即生效）。
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -319,9 +318,7 @@ pub fn run_until(
         }
     };
     let result = rt.block_on(run_async(&args, &config, running, Arc::clone(&status)));
-    // 先停止运行时中的后台传输任务，随后统一写取消终态，避免任务被 drop 后留下永久进度。
     drop(rt);
-    transfers::center().cancel_active();
     finish_run(result, &status)
 }
 
@@ -668,17 +665,8 @@ async fn run_async(
             };
 
         let priority = id.fingerprint() < peer_fp;
-        let files_link = Arc::new(crate::xfer::FileLink::new(conn.clone(), files_ep.clone()));
         match run_session(
-            &conn,
-            &ep,
-            &files_link,
-            &platform,
-            args,
-            config,
-            &running,
-            &status,
-            priority,
+            &conn, &ep, &files_ep, &platform, args, config, &running, &status, priority,
         )
         .await
         {
@@ -704,8 +692,6 @@ async fn run_async(
             );
             service.set_busy(false);
         }
-        // 网络会话结束后旧传输不应跟随下一次连接继续等待确认。
-        transfers::center().cancel_active();
         status.set_connected(false);
         if running.load(Ordering::Acquire) {
             tracing::warn!(target: "mouseshare::app", "连接断开，自动重连中");
@@ -1118,7 +1104,7 @@ use daemon_input::*;
 async fn run_session<P: Platform + Clone + Send + 'static>(
     conn: &Conn,
     ep: &Endpoint,
-    files_link: &Arc<crate::xfer::FileLink>,
+    files_ep: &Option<Arc<FilesEndpoint>>,
     platform: &P,
     args: &Args,
     config: &Arc<Mutex<Config>>,
@@ -1340,38 +1326,11 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
         "引擎设置已应用（设置界面改动即时生效）"
     );
 
-    // 文件传输（T-504，FR-501~505）：默认开启。复制文件后切换控制权即发往对端接收目录。
-    let file_transfer = !args.no_clipboard;
-    // 跨屏拖放（T-508）源端状态机：识别拖着文件穿过边缘。
+    // 拖放的状态机：看出用户拖着文件穿过了边缘。
     let mut drag_tracker = crate::drag::DragTracker::new(platform.drag());
-    // 拖放文件落地后：在文件管理器里选中 / 桌面摆到松手处（阻塞线程，尽力而为）。
-    {
-        // 钩子须 Sync：平台句柄只需 Send，用互斥锁包一层，每次克隆出来再交给阻塞线程。
-        let platform = Mutex::new(platform.clone());
-        crate::xfer::set_after_drop_hook(Some(Box::new(move |path, target, index| {
-            let platform = platform.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            tokio::task::spawn_blocking(move || platform.drag().after_drop(&path, &target, index));
-        })));
-    }
-    if file_transfer {
-        xfer::spawn_stale_cleanup();
-        tracing::info!(target: "mouseshare::app", "文件传输已启用：复制文件后切换控制权即发往对端「下载/MouseShare」");
-    }
-
-    // 剪贴板同步（T-405，FR-401~405）：控制权切换时经独立流同步，与键鼠流隔离。
-    // 接收任务必须在控制流已 accept（上面 recv_stream）之后启动，避免抢走控制流。
-    let clip_state = clip::shared_state(!args.no_clipboard);
-    let mut clip_read: Option<Box<dyn ClipboardAccess>> = None;
-    if args.no_clipboard {
-        tracing::info!(target: "mouseshare::app", "剪贴板同步已关闭（--no-clipboard）");
-    } else {
-        match platform.clipboard() {
-            Ok(c) => clip_read = Some(c),
-            Err(e) => {
-                tracing::warn!(target: "mouseshare::app", error = %e, "剪贴板读句柄不可用，已禁用同步")
-            }
-        }
-    }
+    // 要在上面取走控制流之后：之后对端再开的流都归它收。
+    let share = start_share(conn, ep, files_ep, platform, args);
+    let file_transfer = share.is_some();
 
     // 捕获 → tokio 通道。丢弃计数（T-613 取证）：通道满时 try_send 静默丢事件，
     // 原子自增无堆分配无锁，符合热路径红线（DEVELOPMENT §6.2）。
@@ -1399,29 +1358,6 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
             false,
         )
         .map_err(|e| format!("启动捕获失败: {e}（macOS 需辅助功能授权）"))?;
-
-    let receiver_handle = if !args.no_clipboard {
-        match clip::spawn_receiver(conn.clone(), platform, clip_state.clone(), running.clone()) {
-            Ok(handle) => Some(handle),
-            Err(error) => {
-                tracing::warn!(target: "mouseshare::app", %error, "剪贴板接收不可用");
-                None
-            }
-        }
-    } else {
-        None
-    };
-    // 会话期间接受对端拨入的文件专用连接，与主连接共享剪贴板去重状态，
-    // 收到的文件同样写回剪贴板且不会回弹。会话结束时连同其接收任务一起中止。
-    let file_link_acceptor = (!args.no_clipboard).then(|| {
-        spawn_file_link_acceptor(
-            ep.clone(),
-            conn.peer_fingerprint(),
-            platform.clone(),
-            clip_state.clone(),
-            running.clone(),
-        )
-    });
 
     tracing::info!(target: "mouseshare::app", side = %args.side, "MouseShare 运行中：鼠标移到该侧边缘即可穿越到对端");
     // 连接质量：标记已连，初始记一次 RTT（供托盘显示，FR-606）
@@ -1473,7 +1409,7 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
     let mut landed = false;
     let session_result: Result<(), String> = async {
     while running.load(Ordering::Acquire) {
-        if engine.state() != ms_core::control::ControlState::Controlled {
+        if engine.state() != ControlState::Controlled {
             peer_carry = None;
         }
         let badge = drag_tracker.awaiting_files().or(peer_carry);
@@ -1553,8 +1489,10 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
                 }
                 // Phase 3：零拷贝文件中转架（File Shelf）一键直传对端队列。
                 let shelf_files = status.take_shelf_send();
-                if !shelf_files.is_empty() && file_transfer {
-                    xfer::spawn_send(files_link, shelf_files);
+                if let Some(share) = &share
+                    && !shelf_files.is_empty()
+                {
+                    share.send(shelf_files);
                 }
                 // 自动锁定：手机连没连着每轮都看，前台应用约每 700ms 看一次。
                 if auto_lock_ticks.is_multiple_of(14) {
@@ -1698,7 +1636,7 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
                 let prev = engine.state();
                 let was_locked = engine.local_locked();
                 if let InputEvent::Key { key, down } = ev
-                    && prev == ms_core::control::ControlState::Local
+                    && prev == ControlState::Local
                     && let Some(binding) = live.capsule_shortcut
                     && capsule_tracker.update(key.0, down, binding)
                 {
@@ -1758,7 +1696,11 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
                     status.set_control_state(now);
                     drag_tracker.on_transition(prev, now);
                 }
-                clip::on_transition(prev, now, conn, files_link, clip_read.as_mut(), &clip_state, file_transfer);
+                if let Some(share) = &share
+                    && cursor_left(prev, now)
+                {
+                    share.cursor_left();
+                }
                 // 刚带着文件进入对端：让对端在光标旁显示文件图标。
                 if let Some(files) = drag_tracker.take_carry_started() {
                     sender.send(&Msg::from(ms_proto::DragCarry { files }), &mut input_stats).await?;
@@ -1766,18 +1708,26 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
                 // 在对端松手：左键抬起已随上面的 apply 发出，再告知落点并发送文件。
                 match dropped {
                     Some(crate::drag::LocalOutcome::Drop(files)) => {
-                        send_drag_drop(files_link, &mut sender, &mut input_stats, files).await?;
+                        // 先告诉对端是哪几个文件，它才来得及问光标下面是哪个文件夹。
+                        let files: Vec<_> = files.into_iter().map(|path| (path, uuid::Uuid::new_v4())).collect();
+                        let ids = files.iter().map(|(_, id)| *id).collect();
+                        sender.send(&Msg::from(ms_proto::DragDrop { files: ids }), &mut input_stats).await?;
+                        if let Some(share) = &share {
+                            share.send_dropped(files);
+                        }
                     }
                     Some(crate::drag::LocalOutcome::Pull(ids)) => {
                         // 对端暂存的拖放文件在本机松手：先登记并解析落点，再请对端发送。
                         landed = true;
-                        resolve_drop_here(platform, ids.clone());
+                        if let Some(share) = &share {
+                            share.drop_here(ids.clone());
+                        }
                         sender.send(&Msg::from(ms_proto::DragPull { files: ids }), &mut input_stats).await?;
                     }
                     None => {}
                 }
             }
-            r = receiver.recv(engine.peer_motion_sequence(), engine.state() == ms_core::control::ControlState::Controlled) => {
+            r = receiver.recv(engine.peer_motion_sequence(), engine.state() == ControlState::Controlled) => {
                 let r = r.map(|received| received.map(|received| {
                     if let Msg::MouseMove(motion) = &received.message {
                         input_stats.merged = input_stats.merged.saturating_add(received.coalesced);
@@ -1815,7 +1765,9 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
                         // 对端拖着文件在本机松手：先登记，再在阻塞线程上求光标下的文件夹。
                         peer_carry = None;
                         landed = true;
-                        resolve_drop_here(platform, drop.files);
+                        if let Some(share) = &share {
+                            share.drop_here(drop.files);
+                        }
                     }
                     Ok(Some(Msg::DragCarry(carry))) => {
                         peer_carry = (carry.files > 0).then_some(carry.files);
@@ -1827,8 +1779,8 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
                     Ok(Some(Msg::DragPull(pull))) => {
                         let files = drag_tracker.take_held(&pull.files);
                         tracing::info!(target: "mouseshare::clip", files = files.len(), "对端已松手，发送暂存的拖放文件");
-                        if !files.is_empty() {
-                            crate::xfer::spawn_send_with_ids(files_link, files);
+                        if let Some(share) = &share {
+                            share.send_dropped(files);
                         }
                     }
                     Ok(Some(Msg::PlatformInfo(info))) => {
@@ -1909,7 +1861,11 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
                             status.set_control_state(now);
                             drag_tracker.on_transition(prev, now);
                         }
-                        clip::on_transition(prev, now, conn, files_link, clip_read.as_mut(), &clip_state, file_transfer);
+                        if let Some(share) = &share
+                            && cursor_left(prev, now)
+                        {
+                            share.cursor_left();
+                        }
                     }
                     _ => {
                         tracing::warn!(target: "mouseshare::app", reason = ?DisconnectReason::PeerShutdown, "接收流结束");
@@ -1935,18 +1891,7 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
     }
     input_stats.report(conn);
     conn.close();
-    if let Some(handle) = file_link_acceptor {
-        handle.abort();
-        let _ = handle.await;
-    }
-    if let Some(mut handle) = receiver_handle
-        && tokio::time::timeout(std::time::Duration::from_secs(1), &mut handle)
-            .await
-            .is_err()
-    {
-        handle.abort();
-        let _ = handle.await;
-    }
+    drop(share);
     status.set_connected(false);
     status.set_peer_os(None);
     status.set_crossing_mode(None);
@@ -1979,87 +1924,69 @@ async fn send_measured(
     result
 }
 
-/// 拖放文件将落在本机光标处：立即登记（文件先到也会等待），再在阻塞线程上求光标下
-/// 的文件夹（Windows 资源管理器 / 桌面；解析不到落默认接收目录）。
-fn resolve_drop_here<P: Platform + Clone + Send + 'static>(platform: &P, ids: Vec<uuid::Uuid>) {
-    crate::xfer::begin_drop(&ids);
-    let platform = platform.clone();
-    tokio::spawn(async move {
-        let target = tokio::task::spawn_blocking(move || platform.drag().drop_target_at_cursor())
-            .await
-            .ok()
-            .flatten();
-        tracing::info!(
-            target: "mouseshare::clip",
-            files = ids.len(),
-            folder = ?target.as_ref().map(|t| &t.folder),
-            kind = ?target.as_ref().map(|t| t.kind),
-            "跨屏拖放落点"
-        );
-        crate::xfer::finish_drop(&ids, target);
-    });
+/// 光标是不是刚离开本机：从本机推去对端，或对端的光标从本机走了。
+fn cursor_left(prev: ControlState, now: ControlState) -> bool {
+    prev != now && (prev == ControlState::Controlled || now == ControlState::Remote)
 }
 
-/// 在对端松手交出拖着的文件：先发 DragDrop 告知文件 id，再按同一批 id 发文件，
-/// 对端落到光标下的文件夹。
-async fn send_drag_drop(
-    files_link: &Arc<crate::xfer::FileLink>,
-    sender: &mut InputSender,
-    stats: &mut InputPerformance,
-    files: Vec<PathBuf>,
-) -> Result<(), String> {
-    let files: Vec<(PathBuf, uuid::Uuid)> = files
-        .into_iter()
-        .map(|path| (path, uuid::Uuid::new_v4()))
-        .collect();
-    let ids = files.iter().map(|(_, id)| *id).collect();
-    sender
-        .send(&Msg::from(ms_proto::DragDrop { files: ids }), stats)
-        .await?;
-    crate::xfer::spawn_send_with_ids(files_link, files);
-    Ok(())
-}
-
-/// 接受对端拨入的文件专用连接：只认本次会话对端的证书指纹，其余（含其他设备的
-/// 主连接请求）关闭，对端稍后自动重试。每条文件连接复用剪贴板接收分发器。
-fn spawn_file_link_acceptor<P: Platform + Clone + Send + 'static>(
-    ep: Endpoint,
-    peer: [u8; 32],
-    platform: P,
-    clip_state: clip::SharedClipState,
-    running: Arc<AtomicBool>,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut receivers = ReceiverSet(Vec::new());
-        while let Some(accepted) = ep.accept().await {
-            let Ok(conn) = accepted else { continue };
-            if !conn.is_file_link() || conn.peer_fingerprint() != peer {
-                tracing::debug!(target: "mouseshare::app", remote = %conn.remote_addr(), "会话期间拒绝非本对端文件连接的入站连接");
-                conn.close();
-                continue;
-            }
-            match clip::spawn_receiver(conn, &platform, clip_state.clone(), running.clone()) {
-                Ok(handle) => {
-                    receivers.0.retain(|h| !h.is_finished());
-                    receivers.0.push(handle);
-                }
-                Err(error) => {
-                    tracing::warn!(target: "mouseshare::app", %error, "文件专用连接接收不可用");
-                }
-            }
-        }
-    })
-}
-
-/// 文件连接接收任务集合：接受任务被 abort 时随之 drop，逐个中止接收任务。
-struct ReceiverSet(Vec<tokio::task::JoinHandle<()>>);
-
-impl Drop for ReceiverSet {
-    fn drop(&mut self) {
-        for handle in &self.0 {
-            handle.abort();
-        }
+/// 剪贴板和文件共享。`--no-clipboard`，或拿不到剪贴板时没有。
+fn start_share<P: Platform + Clone + Send + 'static>(
+    conn: &Conn,
+    ep: &Endpoint,
+    files: &Option<Arc<FilesEndpoint>>,
+    platform: &P,
+    args: &Args,
+) -> Option<Share> {
+    if args.no_clipboard {
+        tracing::info!("剪贴板和文件共享已关闭（--no-clipboard）");
+        return None;
     }
+    let clipboard = platform
+        .clipboard()
+        .inspect_err(|error| tracing::warn!(%error, "拿不到剪贴板，本次不共享"))
+        .ok()?;
+    let Some(receive_dir) = receive_dir() else {
+        tracing::warn!("找不到用户目录，本次不共享");
+        return None;
+    };
+    // 平台句柄不能同时给几个线程用，所以包一层锁。
+    let platform = Mutex::new(platform.clone());
+    Some(Share::start(Setup {
+        main: conn.clone(),
+        listener: ep.clone(),
+        files: files.clone(),
+        clipboard,
+        drag: Arc::new(move || platform.lock().unwrap_or_else(|e| e.into_inner()).drag()),
+        receive_dir,
+        transfers: &crate::TRANSFERS,
+        limit: crate::input_activity::file_rate_limit,
+        record: crate::cliphist::record,
+        link_ready,
+    }))
+}
+
+/// 收到的文件放哪。跑测试时不能往用户的下载文件夹里放。
+fn receive_dir() -> Option<PathBuf> {
+    if cfg!(test) {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/share-tests/会话");
+        return Some(dir.into());
+    }
+    crate::share::default_receive_dir()
+}
+
+/// 文件连接拨通了：Windows 上要另外设成低优先级，别的系统建端口时已经设好。
+fn link_ready(files: &FilesEndpoint, conn: &Conn) {
+    #[cfg(target_os = "windows")]
+    match ms_platform_windows::qos::add_socket_to_background_flow(
+        files.raw_socket(),
+        conn.remote_addr(),
+    ) {
+        // 要一直留着才有效；一个端口只连同一台电脑，不会越积越多。
+        Ok(flow) => std::mem::forget(flow),
+        Err(error) => tracing::debug!(%error, "文件连接没能设成低优先级"),
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = (files, conn);
 }
 
 /// 本机动作先执行，再进行有界网络发送；本机恢复不等待已死连接。
@@ -2176,6 +2103,21 @@ mod tests {
             busy,
             battery: None,
             peripherals: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn 光标离开本机的每种情形() {
+        use ControlState::{Controlled, Local, Remote};
+        let left = [(Local, Remote), (Controlled, Local), (Controlled, Remote)];
+        for prev in [Local, Remote, Controlled] {
+            for now in [Local, Remote, Controlled] {
+                assert_eq!(
+                    cursor_left(prev, now),
+                    left.contains(&(prev, now)),
+                    "{prev:?} → {now:?}"
+                );
+            }
         }
     }
 

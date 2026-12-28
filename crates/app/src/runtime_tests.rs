@@ -1,12 +1,13 @@
 //! 真实 QUIC 会话驱动假平台，验证 capture 启动后的错误、撤权、暂停与屏幕变化。
-//! 不调用系统捕获、注入、剪贴板，也不初始化日志或持久化配置。
+//! 不调用系统捕获、注入、剪贴板，也不初始化日志或持久化配置；收到的文件放在 target 里。
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use super::*;
 use crate::auto_lock::Cause;
 use ms_platform::{
-    Autostart, Button, EventSink, HidKey, PlatformError, ScreenInfo, SecureStore, VirtualScreen,
+    Autostart, Button, ClipboardAccess, ClipboardContent, EventSink, HidKey, PlatformError,
+    ScreenInfo, SecureStore, VirtualScreen,
 };
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -21,6 +22,8 @@ struct FakeState {
     permission: AtomicBool,
     fail_key: AtomicBool,
     screen_width: AtomicU64,
+    /// 剪贴板的变更序号和内容。
+    clipboard: Mutex<(u64, Option<ClipboardContent>)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -41,11 +44,18 @@ impl FakeState {
             permission: AtomicBool::new(true),
             fail_key: AtomicBool::new(false),
             screen_width: AtomicU64::new(800),
+            clipboard: Mutex::default(),
         })
     }
 
     fn record(&self, call: &'static str) {
         self.calls.lock().unwrap().push(call);
+    }
+
+    /// 剪贴板换成这个内容。
+    fn copy(&self, content: ClipboardContent) {
+        let mut clipboard = self.clipboard.lock().unwrap();
+        *clipboard = (clipboard.0 + 1, Some(content));
     }
 }
 
@@ -128,6 +138,31 @@ impl InputInject for FakeInject {
     }
 }
 
+struct FakeClipboard(Arc<FakeState>);
+
+impl ClipboardAccess for FakeClipboard {
+    fn change_count(&mut self) -> ms_platform::Result<u64> {
+        Ok(self.0.clipboard.lock().unwrap().0)
+    }
+
+    fn read_files(&mut self) -> ms_platform::Result<Vec<PathBuf>> {
+        Ok(Vec::new())
+    }
+
+    fn write_files(&mut self, _: &[PathBuf]) -> ms_platform::Result<()> {
+        panic!("这里的测试只拖文件，拖来的不进剪贴板")
+    }
+
+    fn read(&mut self) -> ms_platform::Result<Option<ClipboardContent>> {
+        Ok(self.0.clipboard.lock().unwrap().1.clone())
+    }
+
+    fn write(&mut self, content: &ClipboardContent) -> ms_platform::Result<()> {
+        self.0.copy(content.clone());
+        Ok(())
+    }
+}
+
 struct FakeScreen(Arc<FakeState>);
 
 impl ScreenInfo for FakeScreen {
@@ -162,7 +197,7 @@ impl Platform for FakePlatform {
         Ok(Box::new(FakeInject(self.0.clone())))
     }
     fn clipboard(&self) -> ms_platform::Result<Box<dyn ClipboardAccess>> {
-        panic!("no_clipboard 会话不可访问系统剪贴板")
+        Ok(Box::new(FakeClipboard(self.0.clone())))
     }
     fn screen_info(&self) -> ms_platform::Result<Box<dyn ScreenInfo>> {
         Ok(Box::new(FakeScreen(self.0.clone())))
@@ -216,6 +251,19 @@ impl Session {
 
     /// `status` 接着上一轮会话的用；`tune` 改这一轮的设置。
     async fn start_on(status: Arc<ConnStatus>, tune: impl FnOnce(&mut Config)) -> Self {
+        Self::launch(status, tune, false).await
+    }
+
+    /// 剪贴板和文件共享也开着的会话。
+    async fn start_sharing() -> Self {
+        Self::launch(Arc::new(ConnStatus::new()), |_| {}, true).await
+    }
+
+    async fn launch(
+        status: Arc<ConnStatus>,
+        tune: impl FnOnce(&mut Config),
+        sharing: bool,
+    ) -> Self {
         let own_ep = Endpoint::new(
             "127.0.0.1:0".parse().unwrap(),
             &Identity::generate().unwrap(),
@@ -276,7 +324,7 @@ impl Session {
         let running = Arc::new(AtomicBool::new(true));
         let args = Args {
             no_tray: true,
-            no_clipboard: true,
+            no_clipboard: !sharing,
             screen: (800.0, 600.0),
             peer_screen: (800.0, 600.0),
             side: "right".into(),
@@ -297,11 +345,10 @@ impl Session {
             let running = running.clone();
             let config = config.clone();
             tokio::spawn(async move {
-                let files_link = Arc::new(crate::xfer::FileLink::new(conn.clone(), None));
                 run_session(
                     &conn,
                     &ep,
-                    &files_link,
+                    &None,
                     &FakePlatform(state),
                     &args,
                     &config,
@@ -408,6 +455,88 @@ impl Session {
             .expect("假对端任务应退出")
             .unwrap();
     }
+}
+
+#[tokio::test]
+async fn 会话_光标推去对端时剪贴板跟着过去() {
+    let session = Session::start_sharing().await;
+    session
+        .state
+        .copy(ClipboardContent::Text("本机复制的".into()));
+    session.grab().await;
+    let receiving = async {
+        let mut stream = session.peer.accept_msg_stream().await.unwrap();
+        let mut got = Vec::new();
+        while let Some(msg) = stream.recv().await.unwrap() {
+            got.push(msg);
+        }
+        got
+    };
+    let got = tokio::time::timeout(Duration::from_secs(2), receiving)
+        .await
+        .expect("光标过去了，剪贴板没有跟过去");
+    let data = "本机复制的".as_bytes().to_vec();
+    assert_eq!(
+        got,
+        [
+            Msg::from(ms_proto::ClipboardOffer {
+                copy: 1,
+                format: ms_proto::ClipboardFormat::Text,
+                size: 15,
+            }),
+            ms_proto::Chunk { data }.into(),
+        ]
+    );
+    session.stop().await;
+}
+
+#[tokio::test]
+async fn 会话_对端的光标离开时本机新复制的跟着走() {
+    let session = Session::start_sharing().await;
+    let enter = ms_proto::EnterScreen {
+        entry_edge: Edge::Left,
+        ratio: 0.5,
+    };
+    session.commands.send(enter.into()).unwrap();
+    until(|| session.status.control_state() == ControlState::Controlled).await;
+    session
+        .state
+        .copy(ClipboardContent::Text("在这边复制的".into()));
+    session.commands.send(ms_proto::LeaveScreen.into()).unwrap();
+    let mut stream = tokio::time::timeout(Duration::from_secs(2), session.peer.accept_msg_stream())
+        .await
+        .expect("光标走了，剪贴板没有跟过去")
+        .unwrap();
+    let first = stream.recv().await.unwrap();
+    assert!(matches!(first, Some(Msg::ClipboardOffer(_))), "{first:?}");
+    session.stop().await;
+}
+
+#[tokio::test]
+async fn 会话_对端拖来的文件松手后马上落地() {
+    let session = Session::start_sharing().await;
+    let id = uuid::Uuid::new_v4();
+    let name = format!("{id}.txt");
+    let drop = ms_proto::DragDrop { files: vec![id] };
+    session.commands.send(drop.into()).unwrap();
+    let mut stream = session.peer.open_msg_stream().await.unwrap();
+    let offer = ms_proto::FileOffer {
+        id,
+        name: name.clone(),
+        size: 2,
+        copy: 1,
+        dropped: true,
+    };
+    stream.send(&offer.into()).await.unwrap();
+    let data = b"ok".to_vec();
+    stream.send(&ms_proto::Chunk { data }.into()).await.unwrap();
+    let finishing = tokio::spawn(async move { stream.finish().await });
+    // 不知道松手在哪的文件要等 3 秒才放；2 秒内落地，说明松手的消息接上了。
+    let path = receive_dir().unwrap().join(name);
+    until(|| std::fs::read(&path).is_ok_and(|data| data == b"ok")).await;
+    finishing.await.unwrap().unwrap();
+    std::fs::remove_file(&path).unwrap();
+    session.stop().await;
 }
 
 #[tokio::test]

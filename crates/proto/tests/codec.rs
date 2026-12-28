@@ -29,16 +29,15 @@ fn number(msg: &Msg) -> u8 {
         Msg::MouseButton(_) => 14,
         Msg::Scroll(_) => 15,
         Msg::MouseMove(_) => 16,
-        Msg::ClipboardData(_) => 17,
+        Msg::ClipboardOffer(_) => 17,
         Msg::FileOffer(_) => 18,
-        Msg::FileChunk(_) => 19,
-        Msg::FileDone(_) => 20,
-        Msg::DragDrop(_) => 21,
-        Msg::DragHold(_) => 22,
-        Msg::DragPull(_) => 23,
-        Msg::DragCarry(_) => 24,
-        Msg::PairCommit(_) => 25,
-        Msg::PairReveal(_) => 26,
+        Msg::Chunk(_) => 19,
+        Msg::DragDrop(_) => 20,
+        Msg::DragHold(_) => 21,
+        Msg::DragPull(_) => 22,
+        Msg::DragCarry(_) => 23,
+        Msg::PairCommit(_) => 24,
+        Msg::PairReveal(_) => 25,
     }
 }
 
@@ -130,25 +129,21 @@ fn samples() -> Vec<Msg> {
             sent_us: u32::MAX,
         }
         .into(),
-        ClipboardData {
-            mime: "text/plain".into(),
-            total: 3,
-            chunk: vec![1, 2, 3],
+        ClipboardOffer {
+            copy: 1,
+            format: ClipboardFormat::Png,
+            size: 3,
         }
         .into(),
         FileOffer {
             id,
             name: "照片.jpg".into(),
             size: u64::MAX,
+            copy: 2,
+            dropped: true,
         }
         .into(),
-        FileChunk {
-            id,
-            offset: 1 << 40,
-            data: vec![9; 40],
-        }
-        .into(),
-        FileDone { id }.into(),
+        Chunk { data: vec![9; 40] }.into(),
         DragDrop {
             files: vec![id, id],
         }
@@ -164,7 +159,7 @@ fn samples() -> Vec<Msg> {
 #[test]
 fn 每种消息的线上编号固定() {
     let numbers: Vec<u8> = samples().iter().map(number).collect();
-    assert_eq!(numbers, (0..27).collect::<Vec<u8>>(), "样例要覆盖全部消息");
+    assert_eq!(numbers, (0..26).collect::<Vec<u8>>(), "样例要覆盖全部消息");
     for msg in samples() {
         assert_eq!(encode(&msg)[0], number(&msg), "{msg:?}");
     }
@@ -179,20 +174,20 @@ fn 线上格式固定() {
     });
     assert_eq!(encode(&msg), [13, 4, 1, 0, 0, 128, 63, 0, 0, 0, 0]);
     let id = Uuid::from_bytes([7; 16]);
-    let mut expected = vec![19, 16];
-    expected.extend([7; 16]);
-    expected.extend([5, 2, 8, 9]);
     assert_eq!(
         encode(
-            &FileChunk {
+            &FileOffer {
                 id,
-                offset: 5,
-                data: vec![8, 9]
+                name: "a".into(),
+                size: 5,
+                copy: 3,
+                dropped: true,
             }
             .into()
         ),
-        expected
+        [[18, 16].as_slice(), &[7; 16], &[1, b'a', 5, 3, 1],].concat()
     );
+    assert_eq!(encode(&Chunk { data: vec![8, 9] }.into()), [19, 2, 8, 9]);
 }
 
 #[test]
@@ -222,7 +217,7 @@ fn 截断和多余尾巴都报错() {
 
 #[test]
 fn 未知分支报错() {
-    for number in [27, 28, 250] {
+    for number in [26, 27, 250] {
         assert!(Msg::decode(&[number, 0, 0, 0, 0, 0, 0, 0, 0]).is_err());
     }
 }
@@ -233,14 +228,12 @@ fn 伪造的长度只报错() {
     for claimed in [3, 1 << 20, MAX_MESSAGE as u64, 1 << 32, 1 << 40, u64::MAX] {
         let mut length = vec![253];
         length.extend(claimed.to_le_bytes());
-        let id = [[16].as_slice(), &[7; 16]].concat();
         for prefix in [
-            [&[19], id.as_slice(), &[0]].concat(), // FileChunk 的数据
-            vec![17, 0, 0],                        // ClipboardData 的数据
-            vec![1, 0],                            // DeviceInfo 的文字
-            vec![4],                               // DisplayPhysical 的显示器
-            vec![5, 0],                            // PeripheralBattery 的外设
-            vec![21],                              // DragDrop 的文件
+            vec![19],   // Chunk 的数据
+            vec![1, 0], // DeviceInfo 的文字
+            vec![4],    // DisplayPhysical 的显示器
+            vec![5, 0], // PeripheralBattery 的外设
+            vec![20],   // DragDrop 的文件
         ] {
             let bytes = [prefix, length.clone(), vec![0, 0]].concat();
             assert!(Msg::decode(&bytes).is_err(), "声称 {claimed} 项");
@@ -251,10 +244,8 @@ fn 伪造的长度只报错() {
 #[test]
 fn 超过上限的消息编不出也解不开() {
     let mut out = vec![1, 2, 3];
-    let big = Msg::from(ClipboardData {
-        mime: String::new(),
-        total: 0,
-        chunk: vec![0; MAX_MESSAGE],
+    let big = Msg::from(Chunk {
+        data: vec![0; MAX_MESSAGE],
     });
     assert!(matches!(
         big.encode_into(&mut out),
@@ -269,13 +260,7 @@ fn 超过上限的消息编不出也解不开() {
 
 #[test]
 fn 恰好到上限的消息能往返() {
-    let chunk = |len| {
-        Msg::from(FileChunk {
-            id: Uuid::nil(),
-            offset: 0,
-            data: vec![5; len],
-        })
-    };
+    let chunk = |len| Msg::from(Chunk { data: vec![5; len] });
     let overhead = encode(&chunk(1 << 20)).len() - (1 << 20);
     let msg = chunk(MAX_MESSAGE - overhead);
     let bytes = encode(&msg);
@@ -291,29 +276,13 @@ fn 恰好到上限的消息能往返() {
 #[test]
 fn 数据块整段复制() {
     let data: Vec<u8> = (0..1 << 20).map(|i: u32| (i % 251) as u8).collect();
-    let file = encode(
-        &FileChunk {
-            id: Uuid::nil(),
-            offset: 0,
-            data: data.clone(),
-        }
-        .into(),
-    );
-    assert!(file.ends_with(&data));
-    let clipboard = ClipboardData {
-        mime: "image/png".into(),
-        total: 1 << 20,
-        chunk: data.clone(),
-    };
-    assert!(encode(&clipboard.into()).ends_with(&data));
+    assert!(encode(&Chunk { data: data.clone() }.into()).ends_with(&data));
 }
 
 #[test]
 #[ignore = "计时测试：用 release 手动跑"]
 fn 一兆数据块的编解码在十分之一毫秒左右() {
-    let msg = Msg::from(FileChunk {
-        id: Uuid::nil(),
-        offset: 0,
+    let msg = Msg::from(Chunk {
         data: vec![1; 1 << 20],
     });
     let mut out = Vec::new();
@@ -453,17 +422,27 @@ fn any_msg() -> impl Strategy<Value = Msg> {
             sent_us
         }
         .into()),
-        (text(), any::<u32>(), data()).prop_map(|(mime, total, chunk)| ClipboardData {
-            mime,
-            total,
-            chunk
-        }
-        .into()),
-        (id(), text(), any::<u64>())
-            .prop_map(|(id, name, size)| FileOffer { id, name, size }.into()),
-        (id(), any::<u64>(), data())
-            .prop_map(|(id, offset, data)| FileChunk { id, offset, data }.into()),
-        id().prop_map(|id| FileDone { id }.into()),
+        (
+            prop_oneof![
+                Just(ClipboardFormat::Text),
+                Just(ClipboardFormat::Html),
+                Just(ClipboardFormat::Png)
+            ],
+            any::<u64>(),
+            any::<u32>()
+        )
+            .prop_map(|(format, copy, size)| ClipboardOffer { copy, format, size }.into()),
+        (id(), text(), any::<u64>(), any::<u64>(), any::<bool>()).prop_map(
+            |(id, name, size, copy, dropped)| FileOffer {
+                id,
+                name,
+                size,
+                copy,
+                dropped
+            }
+            .into()
+        ),
+        data().prop_map(|data| Chunk { data }.into()),
         ids().prop_map(|files| DragDrop { files }.into()),
         ids().prop_map(|files| DragHold { files }.into()),
         ids().prop_map(|files| DragPull { files }.into()),

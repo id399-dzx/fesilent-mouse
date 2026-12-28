@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use common::*;
 use ms_net::{Endpoint, FilesEndpoint, Identity, NetError, discovery_id};
-use ms_proto::{ClipboardData, DeviceName, MouseMove, Msg, Ping};
+use ms_proto::{Chunk, DeviceName, MouseMove, Msg, Ping};
 use sha2::{Digest, Sha256};
 use tokio::net::UdpSocket;
 
@@ -119,10 +119,8 @@ async fn 数据报双向收发() {
 #[tokio::test]
 async fn 太大的数据报报错() {
     let p = pair().await;
-    let msg = ClipboardData {
-        mime: String::new(),
-        total: 0,
-        chunk: vec![0; 4000],
+    let msg = Chunk {
+        data: vec![0; 4000],
     };
     assert!(matches!(
         p.dialed.send_datagram(&msg.into()),
@@ -134,10 +132,8 @@ async fn 太大的数据报报错() {
 async fn 网络过得去时包会自动变大() {
     let p = pair().await;
     // 一开始按 1200 字节发，装不下这条；探测到更大的包也能到以后就装得下。
-    let msg = Msg::from(ClipboardData {
-        mime: String::new(),
-        total: 0,
-        chunk: vec![0; 1300],
+    let msg = Msg::from(Chunk {
+        data: vec![0; 1300],
     });
     assert!(p.dialed.send_datagram(&msg).is_err());
     soon(async {

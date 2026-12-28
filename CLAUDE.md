@@ -60,7 +60,7 @@
 
 **当前开发环境假设**：主开发机为 macOS（本机）。Windows 侧代码先保证交叉编译通过，真机验证统一归入 H-2 批次执行，不阻塞后续任务。
 
-**Windows 交叉编译（mac→Windows）**：用 **cargo-zigbuild**（zig 提供 C 工具链，能编 `ring`/`zstd-sys` 等含 C/汇编的依赖），在 mac 上即可产出完整 Windows exe，**不**必等真机编译。
+**Windows 交叉编译（mac→Windows）**：用 **cargo-zigbuild**（zig 提供 C 工具链，能编 `ring` 这类含 C/汇编的依赖），在 mac 上即可产出完整 Windows exe，**不**必等真机编译。
 
 - 完整 app（出 exe）：`cargo zigbuild --release --target x86_64-pc-windows-gnu -p ms-app`
   → 产物 `target/x86_64-pc-windows-gnu/release/mouseshare.exe`

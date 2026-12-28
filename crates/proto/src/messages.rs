@@ -64,10 +64,9 @@ pub enum Msg {
     MouseButton(MouseButton),
     Scroll(Scroll),
     MouseMove(MouseMove),
-    ClipboardData(ClipboardData),
+    ClipboardOffer(ClipboardOffer),
     FileOffer(FileOffer),
-    FileChunk(FileChunk),
-    FileDone(FileDone),
+    Chunk(Chunk),
     DragDrop(DragDrop),
     DragHold(DragHold),
     DragPull(DragPull),
@@ -91,7 +90,7 @@ into_msg! {
     ScreenInfo, DeviceInfo, DeviceName, PlatformInfo, DisplayPhysical, PeripheralBattery,
     Ping, Pong, EnterScreen, LeaveScreen, ReleaseAll, Suspend, AlignGuide,
     KeyEvent, MouseButton, Scroll, MouseMove,
-    ClipboardData, FileOffer, FileChunk, FileDone, DragDrop, DragHold, DragPull, DragCarry, PairCommit, PairReveal,
+    ClipboardOffer, FileOffer, Chunk, DragDrop, DragHold, DragPull, DragCarry, PairCommit, PairReveal,
 }
 
 /// 本机全部屏幕合起来的矩形和缩放；连接后的第一条消息。
@@ -208,37 +207,40 @@ pub struct MouseMove {
     pub sent_us: u32,
 }
 
-/// 剪贴板内容的一段；`total` 是总字节数。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
-pub struct ClipboardData {
-    pub mime: String,
-    pub total: u32,
-    pub chunk: Vec<u8>,
+/// 剪贴板内容的种类；`Html` 是一段 HTML 片段。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
+pub enum ClipboardFormat {
+    Text,
+    Html,
+    Png,
 }
 
-/// 要发的文件。
+/// 一份剪贴板内容的开头，后面跟着总共 `size` 字节的 [`Chunk`]。
+///
+/// `copy` 是发送方这次连接里的第几次复制，从 1 开始。几条流谁先到说不准，要靠它分新旧。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
+pub struct ClipboardOffer {
+    pub copy: u64,
+    pub format: ClipboardFormat,
+    pub size: u32,
+}
+
+/// 一个文件的开头，后面跟着总共 `size` 字节的 [`Chunk`]。同一次复制的文件 `copy` 相同，
+/// 和剪贴板内容一起编号；`dropped` 表示是拖放来的。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
 pub struct FileOffer {
     #[bincode(with_serde)]
     pub id: Uuid,
     pub name: String,
     pub size: u64,
+    pub copy: u64,
+    pub dropped: bool,
 }
 
-/// 文件的一段。
+/// 接着开头的一段数据；全部发完就正常结束这条流。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
-pub struct FileChunk {
-    #[bincode(with_serde)]
-    pub id: Uuid,
-    pub offset: u64,
+pub struct Chunk {
     pub data: Vec<u8>,
-}
-
-/// 这个文件发完了。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
-pub struct FileDone {
-    #[bincode(with_serde)]
-    pub id: Uuid,
 }
 
 /// 带过来的文件在对端松手。

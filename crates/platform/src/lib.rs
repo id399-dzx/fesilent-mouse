@@ -7,9 +7,12 @@
 pub mod battery;
 pub mod brightness;
 pub mod display_modes;
+mod html;
 pub mod scroll;
 pub mod smooth_scroll;
 pub mod synthetic;
+
+pub use html::html_to_text;
 
 use std::fmt;
 use std::path::PathBuf;
@@ -105,52 +108,6 @@ pub enum ClipboardContent {
     Png(Vec<u8>),
 }
 
-/// 把 HTML fragment 退化为纯文本：去标签 + 解码常见实体。用于写剪贴板时附带
-/// 一份纯文本格式，使**只认纯文本的目标**（浏览器地址栏/搜索栏、终端等）也能粘贴
-/// （否则只写 HTML 格式时这些控件无内容可粘）。退化文本仅作兼容回退，富文本控件
-/// 仍优先用 HTML 格式。
-pub fn html_to_text(html: &str) -> String {
-    // 1) 去标签：丢弃 `<...>` 之间的内容；块级标签换行近似排版
-    let mut out = String::with_capacity(html.len());
-    let mut in_tag = false;
-    let mut tag = String::new();
-    for ch in html.chars() {
-        match ch {
-            '<' => {
-                in_tag = true;
-                tag.clear();
-            }
-            '>' => {
-                in_tag = false;
-                let lower = tag.to_ascii_lowercase();
-                let is_close = lower.starts_with('/');
-                let name = lower.trim_start_matches('/');
-                let block = name.starts_with("p")
-                    || name.starts_with("div")
-                    || name.starts_with("li")
-                    || name.starts_with("tr");
-                // 闭合块标签 / 自闭合 <br> 处换行（开标签不换，避免重复空行）
-                if name.starts_with("br") || (block && is_close) {
-                    out.push('\n');
-                }
-            }
-            _ if in_tag => tag.push(ch),
-            _ => out.push(ch),
-        }
-    }
-    // 2) 解码常见实体
-    let out = out
-        .replace("&nbsp;", " ")
-        .replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&apos;", "'");
-    // 3) 收尾：去掉首尾空白（保留中间换行/空格，URL 等不被破坏）
-    out.trim().to_string()
-}
-
 /// 事件回调。实现方在捕获线程同步调用；**必须 O(1) 返回、不得阻塞**
 /// （钩子/tap 回调时限见 TECH-REVIEW A-2/A-3），重活交给消费侧。
 pub type EventSink = Box<dyn FnMut(InputEvent) + Send + 'static>;
@@ -225,19 +182,10 @@ pub trait ClipboardAccess: Send {
     /// 用于"切换时机同步"判断是否有新内容（FR-402）。
     fn change_count(&mut self) -> Result<u64>;
 
-    /// 读取剪贴板中的文件引用（Finder/资源管理器复制的文件，mac `public.file-url`、
-    /// Windows `CF_HDROP`），无文件时返回空。用于粘贴式文件传输（FR-501/502）：
-    /// 复制文件后切换控制权，源端读出路径并发往对端落地。默认无（非文件平台/未实现）。
-    fn read_files(&mut self) -> Result<Vec<PathBuf>> {
-        Ok(Vec::new())
-    }
-
-    /// 把一组本地文件路径写入剪贴板，使后续粘贴可落地这些文件（接收端落地后调用，
-    /// 让对端 Cmd+V/Ctrl+V 能粘贴）。默认未实现（接收仍会落到接收目录，FR-501）。
-    fn write_files(&mut self, paths: &[PathBuf]) -> Result<()> {
-        let _ = paths;
-        Err(PlatformError::Unimplemented("write_files"))
-    }
+    /// 复制的文件；没有就是空。
+    fn read_files(&mut self) -> Result<Vec<PathBuf>>;
+    /// 写进去后能在访达、资源管理器里粘贴；空的什么都不做。
+    fn write_files(&mut self, paths: &[PathBuf]) -> Result<()>;
 }
 
 /// 拖放落点的类型。
@@ -377,36 +325,4 @@ pub trait Platform {
 
     /// 引导用户开启输入授权：把本应用加入授权列表并打开系统设置对应页。默认 no-op。
     fn open_input_permission_settings(&self) {}
-}
-
-#[cfg(test)]
-mod tests {
-    use super::html_to_text;
-
-    #[test]
-    fn html_退化纯文本_链接取可见文本() {
-        assert_eq!(
-            html_to_text(r#"<a href="https://example.com">点我</a>"#),
-            "点我"
-        );
-    }
-
-    #[test]
-    fn html_退化纯文本_解码实体与去标签() {
-        assert_eq!(html_to_text("<b>a&amp;b</b>&nbsp;c&lt;d&gt;"), "a&b c<d>");
-    }
-
-    #[test]
-    fn html_退化纯文本_纯url原样() {
-        // 地址栏最常见场景：富文本里就是一个 URL
-        assert_eq!(
-            html_to_text("<span>https://example.com/a?b=1&amp;c=2</span>"),
-            "https://example.com/a?b=1&c=2"
-        );
-    }
-
-    #[test]
-    fn html_退化纯文本_块级换行() {
-        assert_eq!(html_to_text("<p>一</p><p>二</p>"), "一\n二");
-    }
 }

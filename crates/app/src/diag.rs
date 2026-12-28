@@ -51,7 +51,7 @@ fn stamp(now: SystemTime) -> String {
     format!("{y:04}{mo:02}{d:02}-{h:02}{mi:02}{s:02}")
 }
 
-/// 桌面目录（与 `ms_net::transfer::default_receive_dir` 同源的 HOME/USERPROFILE 推导）。
+/// 桌面目录（与 `share::default_receive_dir` 同源的 HOME/USERPROFILE 推导）。
 fn desktop_dir() -> Option<PathBuf> {
     #[cfg(target_os = "windows")]
     let home = std::env::var_os("USERPROFILE").map(PathBuf::from);
@@ -127,7 +127,7 @@ pub fn export(explicit_log_dir: Option<&Path>) -> Result<PathBuf, String> {
         .map(Path::to_path_buf)
         .or_else(crate::logging::default_log_dir);
     let name = format!("FesilentMouse-诊断-{}", stamp(SystemTime::now()));
-    let staging = ms_net::transfer::unique_path(&desktop, &name);
+    let staging = crate::share::unique_path(&desktop, &name);
     let n = assemble(
         &staging,
         log_dir.as_deref(),
@@ -141,7 +141,7 @@ pub fn export(explicit_log_dir: Option<&Path>) -> Result<PathBuf, String> {
     let Some(folder) = staging.file_name() else {
         return Ok(staging);
     };
-    let zip = ms_net::transfer::unique_path(&desktop, &format!("{}.zip", folder.to_string_lossy()));
+    let zip = crate::share::unique_path(&desktop, &format!("{}.zip", folder.to_string_lossy()));
     let ok = std::process::Command::new("tar")
         .arg("-a")
         .arg("-c")

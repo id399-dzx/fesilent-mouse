@@ -32,7 +32,7 @@ impl App {
     ) {
         let now = ui.ctx().input(|input| input.time);
         let reduced_motion = self.motion.prefers_reduced_motion(now);
-        let transferring = transfers::center().has_active();
+        let transferring = TRANSFERS.has_active();
         // F-1082：只保存了一台电脑时，空间排列已经画出这两台，列表收成一行，点「管理」再展开。
         let expanded_id = egui::Id::new("device_catalog_expanded");
         let simple = cfg.devices.records.len() == 1 && !self.first_pairing(cfg);
@@ -800,7 +800,7 @@ impl App {
             ));
             return;
         }
-        if transfers::center().has_active()
+        if TRANSFERS.has_active()
             && cfg.devices.active().is_some_and(|a| {
                 a.fingerprint == record.fingerprint || a.fingerprint == other.fingerprint
             })
@@ -876,7 +876,7 @@ impl App {
     ) {
         let running = self.handle.is_running();
         let peers = self.handle.status.nearby();
-        let transferring = transfers::center().has_active();
+        let transferring = TRANSFERS.has_active();
         let connected_fp = self
             .handle
             .status
@@ -1218,7 +1218,7 @@ impl App {
     }
 
     fn add_saved_device(&mut self, cfg: &mut Config, dirty: &mut bool) {
-        if transfers::center().has_active() {
+        if TRANSFERS.has_active() {
             self.form_error = Some("请先完成或取消文件传输，再添加设备。".into());
             return;
         }
@@ -1241,7 +1241,7 @@ impl App {
     }
 
     fn forget_saved_device(&mut self, cfg: &mut Config, _dirty: &mut bool, fingerprint: &str) {
-        if transfers::center().has_active() || self.pending_forget_device.is_some() {
+        if TRANSFERS.has_active() || self.pending_forget_device.is_some() {
             self.form_error = Some("请先完成文件传输或当前设备操作。".into());
             return;
         }

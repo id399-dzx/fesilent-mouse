@@ -405,10 +405,10 @@ impl App {
                 self.trigger_clip_action(id, false, plain_text, true);
             }
             CapsuleAction::DecideTransfer(id, approve) => {
-                transfers::center().decide(id, approve);
+                TRANSFERS.decide(id, approve);
             }
             CapsuleAction::CancelTransfer(id) => {
-                transfers::center().cancel(id);
+                TRANSFERS.cancel(id);
             }
             CapsuleAction::SendShelfFile(id) => {
                 let paths = crate::shelf::path_by_id(id).into_iter().collect();

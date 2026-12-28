@@ -6,7 +6,7 @@ rust-version.workspace = true
 
 [dependencies]
 ms-proto.workspace = true
-tokio = { workspace = true, features = ["fs"] }
+tokio.workspace = true
 serde.workspace = true
 tracing.workspace = true
 thiserror.workspace = true
@@ -17,7 +17,6 @@ sha2.workspace = true
 bytes.workspace = true
 mdns-sd.workspace = true
 socket2.workspace = true
-uuid.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true
