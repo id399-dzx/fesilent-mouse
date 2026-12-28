@@ -10,9 +10,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use ms_net::quic::MsgRecvStream;
 use ms_net::transfer::{self, TransferError};
-use ms_net::{Conn, FilesEndpoint};
+use ms_net::{Conn, FilesEndpoint, MsgRecvStream};
 use ms_platform::DropTarget;
 use ms_proto::FileOffer;
 use uuid::Uuid;
@@ -66,7 +65,7 @@ pub fn spawn_stale_cleanup() {
 const FILE_LINK_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// 一次会话的文件发送通道：优先走文件专用连接（独立拥塞窗口 + 低优先级 DSCP），
-/// 对端不支持（v4 及更早）或拨号失败时回退到键鼠主连接。专用连接按需建立、
+/// 拨号失败时回退到键鼠主连接。专用连接按需建立、
 /// 会话内复用，断开后下次发送时重拨。
 pub struct FileLink {
     main: Conn,
@@ -91,7 +90,7 @@ impl FileLink {
 
     /// 本次发送应使用的连接。
     async fn conn(&self) -> Conn {
-        let Some(endpoint) = self.endpoint.as_ref().filter(|_| self.main.file_link()) else {
+        let Some(endpoint) = &self.endpoint else {
             return self.main.clone();
         };
         let mut cached = self.cached.lock().await;
@@ -448,12 +447,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn 新版对端走文件专用连接_旧版对端回退主连接() {
+    async fn 文件走专用连接_会话内复用_拨不通时回退主连接() {
         let loopback: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
         let id = Identity::generate().unwrap();
         let files = Arc::new(FilesEndpoint::new(loopback, &id).unwrap());
 
-        // v5 ↔ v5：对端主端点仍在 accept，文件连接拨入后被识别。
         let server = Endpoint::new(loopback, &Identity::generate().unwrap()).unwrap();
         let server_side = server.clone();
         let (main, _peer_main) = main_pair(server, Endpoint::new(loopback, &id).unwrap()).await;
@@ -465,9 +463,9 @@ mod tests {
         // 会话内复用同一条专用连接。
         assert!(link.conn().await.is_file_link());
 
-        // v4 对端：不拨专用连接，直接用主连接。
-        let old = Endpoint::new_legacy_v4(loopback, &Identity::generate().unwrap()).unwrap();
-        let (main, _peer_main) = main_pair(old, Endpoint::new(loopback, &id).unwrap()).await;
+        // 对端没人接文件连接：等到超时就改走主连接。
+        let deaf = Endpoint::new(loopback, &Identity::generate().unwrap()).unwrap();
+        let (main, _peer_main) = main_pair(deaf, Endpoint::new(loopback, &id).unwrap()).await;
         let link = FileLink::new(main, Some(files));
         assert!(!link.conn().await.is_file_link());
     }

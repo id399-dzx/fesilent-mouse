@@ -12,8 +12,7 @@ use ms_proto::{FileChunk, FileDone, FileOffer, Msg};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use uuid::Uuid;
 
-use crate::quic::MsgRecvStream;
-use crate::{Conn, NetError};
+use crate::{Conn, MsgRecvStream, NetError};
 
 /// 传输分块大小（SPEC §2：1 MiB）。
 pub const FILE_CHUNK: usize = 1024 * 1024;
@@ -330,9 +329,6 @@ async fn recv_into(
                     return Err(TransferError::Proto("文件结束标识或实际大小不匹配".into()));
                 }
                 break;
-            }
-            Some(Msg::FileCancel(cancel)) if cancel.id == offer.id => {
-                return Err(TransferError::Cancelled);
             }
             None => return Err(TransferError::Proto("文件流未完成即结束".into())),
             Some(_) => return Err(TransferError::Proto("文件流包含不匹配的消息".into())),

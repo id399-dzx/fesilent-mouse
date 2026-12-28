@@ -12,9 +12,10 @@
 
 use ms_core::control::ControlState;
 use ms_core::engine::{BlockedCrossing, EdgeConfig, Engine, EngineOut, Inject};
+use ms_core::layout::Layout;
 use ms_core::physical::Monitor;
 use ms_platform::{InputEvent, Rect};
-use ms_proto::{Edge, Layout, Msg};
+use ms_proto::{Edge, Msg};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Who {

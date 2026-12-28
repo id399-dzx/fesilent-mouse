@@ -41,12 +41,12 @@ struct PendingPairing {
     decision: Option<bool>,
 }
 
-/// 对端经连接报来的电量（ALPN v13 PeripheralBattery）。
+/// 对端经连接报来的电量。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PeerBatteryReport {
     pub fingerprint_hex: String,
     pub own: Option<(u8, bool)>,
-    pub items: Vec<ms_net::PeerPeripheral>,
+    pub items: Vec<ms_proto::PeripheralLevel>,
 }
 
 pub struct ConnStatus {
@@ -71,7 +71,7 @@ pub struct ConnStatus {
     add_device: AtomicBool,
     /// 最近一次会话两端的屏幕尺寸（逻辑像素 宽, 高），供界面按真实比例画屏幕。
     screens: Mutex<Option<ScreenPair>>,
-    /// 对端（证书指纹）通过 DeviceInfo 报告的机型；旧版本对端不发送。
+    /// 对端（证书指纹）通过 DeviceInfo 报告的机型。
     peer_model: Mutex<Option<([u8; 32], crate::device_model::DeviceModel)>>,
     /// 局域网内正在广播的其他设备（按发现 ID）。
     nearby: Mutex<std::collections::BTreeMap<String, ms_net::PeerInfo>>,
@@ -98,17 +98,17 @@ pub struct ConnStatus {
     side_hint: Mutex<Option<ms_proto::Edge>>,
     /// 文件中转架直传队列：界面 → 守护进程（经既有 QUIC 文件流发送）。
     shelf_send_outbox: Mutex<Vec<std::path::PathBuf>>,
-    /// 当前会话对端的操作系统（ms_proto::OS_*；未知/旧版对端为 None）。
+    /// 当前会话对端的操作系统（ms_proto::OS_*；未知为 None）。
     peer_os: Mutex<Option<u8>>,
     /// 当前会话的穿屏换算方式（F-1067；未连接为 None）。
     crossing_mode: Mutex<Option<ms_core::physical::CrossingMode>>,
     /// 两端几何快照与对端是否支持参考线（F-1067 二期；对端尺寸未到时为 None）。
-    physical_layout: Mutex<Option<(ms_core::physical::LayoutSnapshot, bool)>>,
+    physical_layout: Mutex<Option<ms_core::physical::LayoutSnapshot>>,
     /// 界面 → 守护：待发给对端的参考线（只留最新一条）。
     align_guide_outbox: Mutex<Option<ms_proto::AlignGuide>>,
     /// 守护 → 界面：对端发来的参考线。
     align_guide_listener: Mutex<Option<AlignGuideListener>>,
-    /// 对端经连接报来的电量（ALPN v13）：(对端指纹十六进制, 本机电池, 外设)。
+    /// 对端经连接报来的电量：(对端指纹十六进制, 本机电池, 外设)。
     peer_battery_report: Mutex<Option<PeerBatteryReport>>,
     /// 名称同步：界面 → 守护（待发给对端）。
     name_outbox: Mutex<Vec<ms_proto::DeviceName>>,
@@ -577,15 +577,15 @@ impl ConnStatus {
         *self.crossing_mode.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub fn set_physical_layout(&self, layout: Option<(ms_core::physical::LayoutSnapshot, bool)>) {
+    pub fn set_physical_layout(&self, layout: Option<ms_core::physical::LayoutSnapshot>) {
         *self
             .physical_layout
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = layout;
     }
 
-    /// 两端几何快照与对端是否支持参考线。
-    pub fn physical_layout(&self) -> Option<(ms_core::physical::LayoutSnapshot, bool)> {
+    /// 两端几何快照。
+    pub fn physical_layout(&self) -> Option<ms_core::physical::LayoutSnapshot> {
         self.physical_layout
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -722,7 +722,7 @@ impl ConnStatus {
         })
     }
 
-    /// 当前已连接对端的实时电量：优先用连接报来的（ALPN v13），否则用局域网 mDNS 广播的。
+    /// 当前已连接对端的实时电量：优先用连接报来的，否则用局域网 mDNS 广播的。
     pub fn active_peer_battery(&self) -> Option<(u8, bool)> {
         let fp = self.peer_fingerprint()?;
         let hex: String = fp.iter().map(|b| format!("{b:02x}")).collect();
@@ -732,7 +732,7 @@ impl ConnStatus {
         self.battery_for_fingerprint(&hex)
     }
 
-    /// 记下对端经连接报来的电量（ALPN v13）。
+    /// 记下对端经连接报来的电量。
     pub(crate) fn set_peer_battery_report(&self, report: PeerBatteryReport) {
         *self
             .peer_battery_report
@@ -740,7 +740,7 @@ impl ConnStatus {
             .unwrap_or_else(|e| e.into_inner()) = Some(report);
     }
 
-    /// 新连接开始时清掉上一次连接报来的电量，免得旧版对端（不发 v13 消息）沿用旧数据。
+    /// 新连接开始时清掉上一次连接报来的电量，免得换了一台还显示旧的。
     pub(crate) fn clear_peer_battery_report(&self) {
         *self
             .peer_battery_report
@@ -757,8 +757,11 @@ impl ConnStatus {
             .cloned()
     }
 
-    /// 当前已连接对端（或指定指纹对端）的无线外设电量：优先用连接报来的（ALPN v13），否则用 mDNS 广播的。
-    pub fn peer_peripherals(&self, fingerprint_hex: Option<&str>) -> Vec<ms_net::PeerPeripheral> {
+    /// 当前已连接对端（或指定指纹对端）的无线外设电量：优先用连接报来的，否则用 mDNS 广播的。
+    pub fn peer_peripherals(
+        &self,
+        fingerprint_hex: Option<&str>,
+    ) -> Vec<ms_proto::PeripheralLevel> {
         let target_hex = self
             .peer_fingerprint()
             .map(|fp| fp.iter().map(|b| format!("{b:02x}")).collect::<String>())
@@ -927,7 +930,7 @@ mod tests {
         let status = ConnStatus::new();
         let fp = [0xab_u8; 32];
         let hex: String = fp.iter().map(|b| format!("{b:02x}")).collect();
-        let periph = |name: &str, pct| ms_net::PeerPeripheral {
+        let periph = |name: &str, pct| ms_proto::PeripheralLevel {
             name: name.into(),
             percent: Some(pct),
             estimated: false,
@@ -936,7 +939,7 @@ mod tests {
         status.upsert_nearby(ms_net::PeerInfo {
             device_id: hex[..16].to_owned(),
             name: "win".into(),
-            proto_ver: 1,
+            proto_ver: ms_proto::PROTO_VER,
             addrs: Vec::new(),
             port: 1,
             model: None,

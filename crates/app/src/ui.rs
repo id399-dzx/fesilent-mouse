@@ -179,7 +179,7 @@ fn populate_promo_nearby(status: &ConnStatus) {
         status.upsert_nearby(ms_net::PeerInfo {
             device_id: id,
             name: name.into(),
-            proto_ver: 4,
+            proto_ver: ms_proto::PROTO_VER,
             addrs: vec![ip.parse().unwrap_or(std::net::IpAddr::from([127, 0, 0, 1]))],
             port: 53728,
             model: Some(model.into()),
@@ -192,13 +192,13 @@ fn populate_promo_nearby(status: &ConnStatus) {
             },
             peripherals: if form == 1 {
                 vec![
-                    ms_net::PeerPeripheral {
+                    ms_proto::PeripheralLevel {
                         name: "MX Master 3S".into(),
                         percent: Some(82),
                         estimated: false,
                         wired: false,
                     },
-                    ms_net::PeerPeripheral {
+                    ms_proto::PeripheralLevel {
                         name: "MX Keys".into(),
                         percent: Some(28),
                         estimated: false,
@@ -355,7 +355,7 @@ impl DaemonHandle {
                     self.status.upsert_nearby(ms_net::PeerInfo {
                         device_id: id,
                         name: name.into(),
-                        proto_ver: 1,
+                        proto_ver: if os.is_some() { ms_proto::PROTO_VER } else { 1 },
                         addrs: vec![
                             "192.168.3.20"
                                 .parse()
@@ -369,13 +369,13 @@ impl DaemonHandle {
                         battery,
                         peripherals: if battery.is_some() {
                             vec![
-                                ms_net::PeerPeripheral {
+                                ms_proto::PeripheralLevel {
                                     name: "MX Master 3S".into(),
                                     percent: Some(82),
                                     estimated: false,
                                     wired: false,
                                 },
-                                ms_net::PeerPeripheral {
+                                ms_proto::PeripheralLevel {
                                     name: "MX Keys".into(),
                                     percent: Some(28),
                                     estimated: false,
@@ -714,16 +714,15 @@ impl App {
                         mon(2880.0, 1800.0, 302.0, 189.0),
                         mon(3840.0, 2160.0, 819.6, 468.9),
                     );
-                    handle.status.set_physical_layout(Some((
-                        ms_core::physical::LayoutSnapshot {
+                    handle
+                        .status
+                        .set_physical_layout(Some(ms_core::physical::LayoutSnapshot {
                             own: vec![own],
                             peer: vec![peer],
                             own_rect: own.rect,
                             peer_rect: peer.rect,
                             side: ms_proto::Edge::Right,
-                        },
-                        true,
-                    )));
+                        }));
                     // 预览手机连着时的锁定样子（FESILENT_UI_PREVIEW_PHONE=connected）。
                     #[cfg(target_os = "macos")]
                     if std::env::var("FESILENT_UI_PREVIEW_PHONE").as_deref() == Ok("connected") {
@@ -768,7 +767,7 @@ impl App {
                             handle.status.upsert_nearby(ms_net::PeerInfo {
                                 device_id: id,
                                 name: name.into(),
-                                proto_ver: 10,
+                                proto_ver: ms_proto::PROTO_VER,
                                 addrs: vec![std::net::IpAddr::from([192, 168, 3, 20])],
                                 port: 53728,
                                 model: Some(model.into()),
@@ -778,13 +777,13 @@ impl App {
                                 battery,
                                 peripherals: if battery.is_some() {
                                     vec![
-                                        ms_net::PeerPeripheral {
+                                        ms_proto::PeripheralLevel {
                                             name: "MX Master 3S".into(),
                                             percent: Some(82),
                                             estimated: false,
                                             wired: false,
                                         },
-                                        ms_net::PeerPeripheral {
+                                        ms_proto::PeripheralLevel {
                                             name: "MX Keys".into(),
                                             percent: Some(28),
                                             estimated: false,
@@ -1878,7 +1877,7 @@ impl ApplicationHandler<UserEvent> for App {
                     self.handle
                         .status
                         .physical_layout()
-                        .map(|(layout, _)| GuideCommand::Show {
+                        .map(|layout| GuideCommand::Show {
                             placement: guide_placement_on(
                                 &layout.own_rect,
                                 guide.edge,
@@ -2322,8 +2321,9 @@ pub fn run(
         })
     {
         let w = (x * 2.0).max(1.0);
-        app.handle.status.set_physical_layout(Some((
-            ms_core::physical::LayoutSnapshot {
+        app.handle
+            .status
+            .set_physical_layout(Some(ms_core::physical::LayoutSnapshot {
                 own: Vec::new(),
                 peer: Vec::new(),
                 own_rect: ms_platform::Rect {
@@ -2339,9 +2339,7 @@ pub fn run(
                     h: y * 2.0,
                 },
                 side: ms_proto::Edge::Right,
-            },
-            true,
-        )));
+            }));
         let _ = proxy.send_event(UserEvent::AlignGuide(ms_proto::AlignGuide {
             edge: ms_proto::Edge::Right,
             ratio: 0.5,

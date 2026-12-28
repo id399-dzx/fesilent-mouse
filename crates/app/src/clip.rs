@@ -13,8 +13,7 @@ use std::time::{Duration, Instant};
 
 use ms_core::clip_sync::{self, ClipSyncState, Reassembler};
 use ms_core::control::ControlState;
-use ms_net::Conn;
-use ms_net::quic::MsgRecvStream;
+use ms_net::{Conn, MsgRecvStream};
 use ms_platform::{ClipboardAccess, Platform};
 use ms_proto::{ClipboardData, Msg};
 

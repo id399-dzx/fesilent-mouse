@@ -5,7 +5,13 @@
 //! （0.0–1.0），目标端按自己边长换算进入坐标——天然解决分辨率/DPI 差异（FR-203）。
 
 use ms_platform::Rect;
-use ms_proto::{Edge, Layout};
+use ms_proto::Edge;
+
+/// 对端在本机的哪一侧。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Layout {
+    pub peer_position: Edge,
+}
 
 /// 坐标点（左上原点，物理像素）。
 #[derive(Debug, Clone, Copy, PartialEq)]

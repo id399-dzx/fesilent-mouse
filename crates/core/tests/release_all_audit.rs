@@ -3,8 +3,9 @@
 
 use ms_core::control::{Action, ControlEvent, ControlMachine, ControlState, Signal};
 use ms_core::engine::{EdgeConfig, Engine, Inject};
+use ms_core::layout::Layout;
 use ms_platform::Rect;
-use ms_proto::{self as proto, Edge, Layout, Msg};
+use ms_proto::{self as proto, Edge, Msg};
 
 /// "持键态"：可能有按下的键（REMOTE 持有本机转发键；CONTROLLED 持有注入键）。
 fn is_holding(s: ControlState) -> bool {

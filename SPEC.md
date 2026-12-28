@@ -37,59 +37,36 @@
 |---|---|---|
 | QUIC 监听端口（默认） | **UDP 53728** | 可在配置中改；避开常用端口与 Synergy 的 24800 |
 | mDNS 服务类型 | `_mouseshare._udp.local.` | |
-| mDNS TXT 字段 | `ver`（协议版本）、`id`（device_id）、`name`（电脑名）；可选 `model`（机型名）、`form`（外观编号，同 DeviceInfo）、`os`（`macos`/`windows`）、`busy`（`1` 正在会话） | 可选字段 2026-12-09 F-1042 经用户确认新增：旧版忽略未知字段、缺省按未知/空闲处理；文本 ≤63 字符。发现广播只用于展示与选址，不授予信任 |
-| 协议版本 `proto_ver` | 从 `1` 起，u16 | 不兼容变更 +1 |
+| mDNS TXT 字段 | `ver`（协议版本）、`id`（device_id）、`name`（电脑名）；可选 `model`（机型名）、`form`（外观编号，同 DeviceInfo）、`os`（`macos`/`windows`）、`busy`（`1` 正在会话） | 可选字段缺省按未知/空闲处理；文本 ≤63 字符。发现广播只用于展示与选址，不授予信任。`ver` 不同的电脑只显示「版本不同」，不去连接。服务类型名保持不变，还没更新的电脑才认得出来 |
+| 协议版本 `proto_ver` | **2**，u16 | 不兼容变更 +1，两台电脑必须一起更新（F-1114 起不再协商旧版本） |
+| ALPN | `fesilent-mouse/2`；文件专用连接 `fesilent-mouse-files/2` | 末尾数字与 `proto_ver` 一致；对不上时两端都报「两台电脑上的软件版本不同」 |
 | 心跳间隔 / 判死 | 1s / 连续 3 次无 Pong（3s） | FR-601 |
 | QUIC idle timeout | 8s | DEVELOPMENT.md §4.4 |
-| QUIC DSCP 标记 | **EF（DSCP 46 / IP_TOS 0xB8）** | NFR-08 QoS 优先级；macOS/Linux 经 `socket2::set_tos`，Windows 经 qWAVE `QOSTrafficTypeVoice`（自动 EF）。常量 `ms-net::qos::DSCP_EF` |
-| 文件专用连接 DSCP | **CS1（DSCP 8 / IP_TOS 0x20）** | F-1053：大文件在网络拥塞时让路给键鼠（EF）；Windows 经 qWAVE `QOSTrafficTypeBackground`。常量 `ms-net::qos::DSCP_CS1` |
+| QUIC DSCP 标记 | **EF（DSCP 46 / IP_TOS 0xB8）** | NFR-08 QoS 优先级；macOS/Linux 经 `socket2::set_tos`，Windows 经 qWAVE `QOSTrafficTypeVoice`（自动 EF）。|
+| 文件专用连接 DSCP | **CS1（DSCP 8 / IP_TOS 0x20）** | F-1053：大文件在网络拥塞时让路给键鼠（EF）；Windows 经 qWAVE `QOSTrafficTypeBackground`。|
 | 重连退避 | 0.5, 1, 2, 4, 8, 10, 10, …（秒，封顶 10） | FR-602 |
 | 剪贴板单次上限 | 10 MiB（压缩前） | FR-403 |
 | 剪贴板分块大小 | 256 KiB | |
 | 文件传输分块大小 | 1 MiB | |
 
-## 3. 消息类型编号（`[u8 类型][u32 长度 LE][bincode 载荷]`，载荷上限 2 MiB）
+## 3. 消息
 
-> 修订（2026-06-13，待人追认）：长度字段原为 u16，与 §2 的 256KiB/1MiB 分块上限矛盾（u16 最大 64KiB），实现 T-101 时改为 u32 并增加 2 MiB 载荷上限。
+- 可靠流上每帧是 `[u32 长度 LE][内容]`，内容上限 2 MiB；数据报没有长度，整个就是内容。
+- 内容是 `ms-proto` 里 `Msg` 枚举的 bincode 编码（小端、变长整数）。枚举里的先后就是编号：
+  已有的不改顺序、不删、不改字段；要这样做必须把 `proto_ver` 加 1。新消息加在末尾，同样加 1。
+- 字段以 `ms-proto` 的定义为准，下表只写走哪条通道。
 
-编号一经发布不得复用；废弃的编号永久保留注释占位。
-
-| 编号 | 消息 | 通道 |
+| 消息 | 用途 | 通道 |
 |---|---|---|
-| 0x01 | Hello | Stream 0 |
-| 0x02 | PairRequest | Stream 0 |
-| 0x03 | PairConfirm | Stream 0 |
-| 0x04 | ScreenInfo | Stream 0 |
-| 0x05 | LayoutUpdate | Stream 0 |
-| 0x06 | EnterScreen | Stream 0 |
-| 0x07 | LeaveScreen | Stream 0 |
-| 0x08 | Ping | Stream 0 |
-| 0x09 | Pong | Stream 0 |
-| 0x0A | ReleaseAll | Stream 0 |
-| 0x0B | Suspend（睡眠预告） | Stream 0 |
-| 0x0C | DeviceInfo（本机机型，ALPN v3+） | Stream 0 |
-| 0x0D | DeviceName（设备名称同步，ALPN v4+） | Stream 0 |
-| 0x0E | DragDrop（跨屏拖放落点，ALPN v6+） | Stream 1 |
-| 0x0F | PlatformInfo（本机操作系统，ALPN v9+） | Stream 0 |
-| 0x35 | DragHold（被控端暂存拖放文件，ALPN v7+） | Stream 1 |
-| 0x36 | DragPull（控制端松手，请求暂存文件，ALPN v7+） | Stream 1 |
-| 0x37 | DragCarry（控制端带着文件进入，被控端显示图标，ALPN v8+） | Stream 1 |
-| 0x10 | KeyEvent | Stream 1 |
-| 0x11 | MouseButton | Stream 1 |
-| 0x12 | Scroll | Stream 1 |
-| 0x18 | MouseMove | Datagram |
-| 0x19 | MouseMoveStamped（带发送时刻的移动，ALPN v10+） | Datagram |
-| 0x1A | DisplayPhysical（各显示器像素矩形与毫米尺寸，ALPN v11+） | 可靠流 |
-| 0x1B | AlignGuide（对齐参考线，ALPN v12+） | 可靠流 |
-| 0x1C | PeripheralBattery（本机与无线外设电量，ALPN v13+） | 可靠流 |
-| 0x20 | ClipboardData | Stream 2 |
-| 0x30 | FileOffer | Stream 3+ |
-| 0x31 | FileAccept | Stream 3+ |
-| 0x32 | FileChunk | Stream 3+ |
-| 0x33 | FileDone | Stream 3+ |
-| 0x34 | FileCancel | Stream 3+ |
-
-字段定义以 `ms-proto` 中的 Rust enum 为准（初稿见 DEVELOPMENT.md §4.2）；本表只锁定编号与通道。
+| ScreenInfo、DeviceInfo、DeviceName、PlatformInfo、DisplayPhysical、PeripheralBattery | 连上后互报屏幕、机型、名字、系统、显示器尺寸、电量；名字和电量变了再发 | 可靠流 |
+| Ping、Pong | 心跳 | 可靠流 |
+| EnterScreen、LeaveScreen、ReleaseAll、Suspend | 控制权交接、松开全部按键、睡眠预告 | 可靠流 |
+| AlignGuide | 对齐参考线 | 可靠流 |
+| KeyEvent、MouseButton、Scroll | 键盘、鼠标按键、滚轮 | 可靠流 |
+| MouseMove | 移动，带发送时刻 | 没按住按键时走数据报，按住时走可靠流 |
+| ClipboardData | 剪贴板 | 单独的可靠流 |
+| FileOffer、FileChunk、FileDone | 文件；取消就是重置这条流 | 文件专用连接，每个文件一条流 |
+| DragDrop、DragHold、DragPull、DragCarry | 跨屏拖放 | 可靠流 |
 
 ## 4. 文件路径与持久化
 
@@ -113,20 +90,14 @@
 ```rust
 pub enum DisconnectReason {
     HeartbeatTimeout,   // 心跳 3 次无响应
-    QuicIdle,           // QUIC idle timeout
-    QuicError,          // 传输层错误
+    ConnectionLost,     // 连接断开
     PeerSuspend,        // 对端睡眠预告
     PeerShutdown,       // 对端正常退出
-    LocalShutdown,      // 本端退出
     AuthRejected,       // 指纹不在信任列表
     PermissionRevoked,  // macOS 权限被撤销（TECH-REVIEW A-1）
-    HookLost,           // Windows 钩子被摘除且重装失败（A-3）
-    TapDisabledLoop,    // macOS tap 频繁被禁用熔断（A-2）
-    VersionMismatch,    // 协议版本不兼容
+    VersionMismatch,    // 两端版本不同
 }
 ```
-
-新增原因码只增不改；UI 文案映射表与该枚举同步维护于 `ms-core`。
 
 ## 6. 依赖基线（AI 可自由使用，版本只锁主版本）
 

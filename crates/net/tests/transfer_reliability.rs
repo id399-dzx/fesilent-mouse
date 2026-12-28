@@ -7,9 +7,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use ms_net::quic::{MsgRecvStream, MsgSendStream};
 use ms_net::transfer::{FILE_CHUNK, TransferError, recv_file, recv_on_stream, send_file};
 use ms_net::{Conn, Endpoint, Identity};
+use ms_net::{MsgRecvStream, MsgSendStream};
 use ms_proto::{FileChunk, FileDone, FileOffer, Msg};
 use uuid::Uuid;
 

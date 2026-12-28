@@ -185,8 +185,8 @@ fn open_private(path: &Path, truncate: bool) -> io::Result<File> {
 fn start_primary(file: File, directory: &Path) -> io::Result<Launch> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     // 使用现有密码学随机源生成一次性秘密。只在内存创建，不读取或保存设备身份。
-    let random = ms_net::cert::Identity::generate()
-        .map_err(|_| io::Error::other("无法创建本机窗口唤出凭据。"))?;
+    let random =
+        ms_net::Identity::generate().map_err(|_| io::Error::other("无法创建本机窗口唤出凭据。"))?;
     let token: String = random
         .fingerprint()
         .iter()

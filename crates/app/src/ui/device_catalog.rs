@@ -1023,6 +1023,9 @@ impl App {
                                             } else if peer.busy {
                                                 tag_pill(ui, "使用中", AMBER, Color32::WHITE);
                                             }
+                                            if peer.proto_ver != ms_proto::PROTO_VER {
+                                                tag_pill(ui, "版本不同", AMBER, Color32::WHITE);
+                                            }
                                             if record.is_some() {
                                                 tag_pill(ui, "已配对", GREEN, Color32::WHITE);
                                             } else if pairing_this {
@@ -1081,6 +1084,8 @@ impl App {
             Some("先启用互控。")
         } else if blocked {
             Some("请先完成或取消文件传输。")
+        } else if peer.proto_ver != ms_proto::PROTO_VER {
+            Some("两台电脑上的软件版本不同，请都更新到最新版。")
         } else if peer.busy {
             Some("这台电脑正在与其他设备互控，结束后再试。")
         } else {
@@ -1263,13 +1268,10 @@ impl App {
     }
 }
 
-/// 附近设备第二行：型号 · 系统 · 地址；旧版本广播没有机型。
+/// 附近设备第二行：型号 · 系统 · 地址。
 fn nearby_summary(peer: &ms_net::PeerInfo) -> String {
     let mut parts = Vec::new();
-    match &peer.model {
-        Some(model) => parts.push(model.clone()),
-        None => parts.push("旧版本".to_owned()),
-    }
+    parts.extend(peer.model.clone());
     match peer.os.as_deref() {
         Some("macos") => parts.push("macOS".to_owned()),
         Some("windows") => parts.push("Windows".to_owned()),
