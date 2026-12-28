@@ -342,7 +342,7 @@ mod real_clipboard {
         clipboard.write_files(&paths)?;
         assert_eq!(clipboard.read_files()?, paths);
         let seen = powershell(
-            "$n=(Get-Clipboard -Format FileDropList | ForEach-Object Name) -join '|'; [int[]][char[]]$n -join ','",
+            "$n=([Windows.Forms.Clipboard]::GetFileDropList() | ForEach-Object { [IO.Path]::GetFileName($_) }) -join '|'; [int[]][char[]]$n -join ','",
         )?;
         assert_eq!(seen, codes("报告 1.txt|图#%片.png"));
 
