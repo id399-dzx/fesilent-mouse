@@ -37,6 +37,8 @@ fn number(msg: &Msg) -> u8 {
         Msg::DragHold(_) => 22,
         Msg::DragPull(_) => 23,
         Msg::DragCarry(_) => 24,
+        Msg::PairCommit(_) => 25,
+        Msg::PairReveal(_) => 26,
     }
 }
 
@@ -154,13 +156,15 @@ fn samples() -> Vec<Msg> {
         DragHold { files: vec![] }.into(),
         DragPull { files: vec![id] }.into(),
         DragCarry { files: 2 }.into(),
+        PairCommit { hash: [1; 32] }.into(),
+        PairReveal { nonce: [2; 32] }.into(),
     ]
 }
 
 #[test]
 fn 每种消息的线上编号固定() {
     let numbers: Vec<u8> = samples().iter().map(number).collect();
-    assert_eq!(numbers, (0..25).collect::<Vec<u8>>(), "样例要覆盖全部消息");
+    assert_eq!(numbers, (0..27).collect::<Vec<u8>>(), "样例要覆盖全部消息");
     for msg in samples() {
         assert_eq!(encode(&msg)[0], number(&msg), "{msg:?}");
     }
@@ -218,7 +222,7 @@ fn 截断和多余尾巴都报错() {
 
 #[test]
 fn 未知分支报错() {
-    for number in [25, 26, 250] {
+    for number in [27, 28, 250] {
         assert!(Msg::decode(&[number, 0, 0, 0, 0, 0, 0, 0, 0]).is_err());
     }
 }
@@ -464,6 +468,8 @@ fn any_msg() -> impl Strategy<Value = Msg> {
         ids().prop_map(|files| DragHold { files }.into()),
         ids().prop_map(|files| DragPull { files }.into()),
         any::<u32>().prop_map(|files| DragCarry { files }.into()),
+        any::<[u8; 32]>().prop_map(|hash| PairCommit { hash }.into()),
+        any::<[u8; 32]>().prop_map(|nonce| PairReveal { nonce }.into()),
     ]
 }
 

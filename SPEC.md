@@ -38,7 +38,7 @@
 | QUIC 监听端口（默认） | **UDP 53728** | 可在配置中改；避开常用端口与 Synergy 的 24800 |
 | mDNS 服务类型 | `_mouseshare._udp.local.` | |
 | mDNS TXT 字段 | `ver`（协议版本）、`id`（device_id）、`name`（电脑名）；可选 `model`（机型名）、`form`（外观编号，同 DeviceInfo）、`os`（`macos`/`windows`）、`busy`（`1` 正在会话） | 可选字段缺省按未知/空闲处理；文本 ≤63 字符。发现广播只用于展示与选址，不授予信任。`ver` 不同的电脑只显示「版本不同」，不去连接。服务类型名保持不变，还没更新的电脑才认得出来 |
-| 协议版本 `proto_ver` | **2**，u16 | 不兼容变更 +1，两台电脑必须一起更新（F-1114 起不再协商旧版本） |
+| 协议版本 `proto_ver` | **3**，u16 | 不兼容变更 +1，两台电脑必须一起更新（F-1114 起不再协商旧版本） |
 | ALPN | `fesilent-mouse/2`；文件专用连接 `fesilent-mouse-files/2` | 末尾数字与 `proto_ver` 一致；对不上时两端都报「两台电脑上的软件版本不同」 |
 | 心跳间隔 / 判死 | 1s / 连续 3 次无 Pong（3s） | FR-601 |
 | QUIC idle timeout | 8s | DEVELOPMENT.md §4.4 |
@@ -67,6 +67,7 @@
 | ClipboardData | 剪贴板 | 单独的可靠流 |
 | FileOffer、FileChunk、FileDone | 文件；取消就是重置这条流 | 文件专用连接，每个文件一条流 |
 | DragDrop、DragHold、DragPull、DragCarry | 跨屏拖放 | 可靠流 |
+| PairCommit、PairReveal | 键鼠连接刚建立时核对配对码（F-1119） | 可靠流 |
 
 ## 4. 文件路径与持久化
 

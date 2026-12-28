@@ -20,7 +20,7 @@
 ### 接口
 
 ```rust
-pub const PROTO_VER: u16 = 2;              // 协议有不兼容变化时加一；会随局域网广播发出去
+pub const PROTO_VER: u16 = 3;              // 协议有不兼容变化时加一；会随局域网广播发出去
 pub const MAX_MESSAGE: usize = 2 * 1024 * 1024;   // 一条消息编码后的上限
 pub const MAX_PERIPHERALS: usize = 12;
 pub const MAX_PHYSICAL_MONITORS: usize = 16;
@@ -79,6 +79,8 @@ impl Msg {
 | `DragHold` | `files: Vec<Uuid>` | 这批文件先放在原处，等对方松手 |
 | `DragPull` | `files: Vec<Uuid>` | 对方已松手，请发这批文件 |
 | `DragCarry` | `files: u32` | 正带着几个文件进入对端 |
+| `PairCommit` | `hash: [u8; 32]` | 核对配对码第一步：随机数的摘要 |
+| `PairReveal` | `nonce: [u8; 32]` | 第二步：公开随机数 |
 
 ## 二、身份（`ms-net`）
 
@@ -145,7 +147,7 @@ pub enum NetError { … VersionMismatch … Io(std::io::Error) … }   // thiser
 ### 要求
 
 - QUIC（quinn），只用 TLS 1.3，加密库 ring。双方都必须出示证书；接受任意自签证书，但必须验证对方真的持有对应私钥。信不信任这个指纹由上层决定。拿不到对方证书就不算连上。
-- 协议标识（ALPN）：键鼠连接 `fesilent-mouse/2`，文件连接 `fesilent-mouse-files/2`；末尾数字就是 `PROTO_VER`。`Endpoint` 两种都接受，拨出时只用第一种；`FilesEndpoint` 只拨第二种，不监听。
+- 协议标识（ALPN）：键鼠连接 `fesilent-mouse/3`，文件连接 `fesilent-mouse-files/3`；末尾数字就是 `PROTO_VER`。`Endpoint` 两种都接受，拨出时只用第一种；`FilesEndpoint` 只拨第二种，不监听。
 - 对方不支持我们的协议标识时，拨出方和接受方都返回 `NetError::VersionMismatch`，文字是「两台电脑上的软件版本不同，请都更新到最新版」。
 - 8 秒没有任何往来就断开；每 3 秒保活一次。
 - 键鼠连接的数据报发送缓冲 4 KiB：网络堵住时丢掉最旧的光标位置，不排队。
@@ -169,7 +171,10 @@ quinn 自带的套接字每次发包都会重写 TOS 字节，会冲掉我们的
 
 配对码：两台电脑第一次连接时各自显示 6 位数字，人眼核对一致才信任对方，这样中间有人冒充时两边数字会不同。
 
-- 从 TLS 会话导出 32 字节密钥（标签 `fesilent-mouse pairing`），和两个证书指纹（按大小排序，保证两端算出来一样）一起做 SHA-256，取成 0–999999 的数，左边补零到 6 位。
+- 每条键鼠连接握手完就做一遍，做完才算连接成功；已经互相信任的也做，因为这一端不知道对方要不要显示数字。文件连接不做。
+- 两端各开一条流。先发 `PairCommit`：自己选的 32 字节随机数接上自己的证书指纹，取 SHA-256；**收到对方的 `PairCommit` 之后**才发 `PairReveal` 公开随机数。对方公开的和摘要对不上、不按顺序来、5 秒没做完，都断开。
+- 数字：把「指纹 + 随机数」两端的按大小排序后一起做 SHA-256，取成 0–999999 的数，左边补零到 6 位。
+- 为什么要先交摘要：中间人两边各有一条连接，如果能在看到数字后再换自己的随机数或证书，试一百万次就能让两边显示同一个数。先锁定后，它只有百万分之一的机会碰对（F-1119；第一版只用 TLS 会话密钥，就有这个弱点）。
 
 ```rust
 #[derive(Default, Debug, Clone, Serialize, Deserialize)] pub struct TrustStore { … }  // 信任的指纹

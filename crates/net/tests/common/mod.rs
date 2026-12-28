@@ -5,15 +5,17 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ms_net::{Conn, Endpoint, FilesEndpoint, Identity, MsgRecvStream, MsgSendStream};
+use ms_proto::{Msg, PairCommit, PairReveal};
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{CryptoProvider, ring};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::sign::{CertifiedKey, SingleCertAndKey};
 use rustls::{DigitallySignedStruct, Error, SignatureScheme};
+use sha2::{Digest, Sha256};
 
-pub const INPUT: &str = "fesilent-mouse/2";
-pub const FILES: &str = "fesilent-mouse-files/2";
+pub const INPUT: &str = "fesilent-mouse/3";
+pub const FILES: &str = "fesilent-mouse-files/3";
 
 pub fn loopback() -> SocketAddr {
     ([127, 0, 0, 1], 0).into()
@@ -153,14 +155,58 @@ pub fn raw_server(alpn: &str, credentials: Arc<SingleCertAndKey>) -> quinn::Endp
     .unwrap()
 }
 
-/// 一个正常身份的裸客户端，已经连上 `listener`：(我们这端, 裸连接)。
-pub async fn raw_peer() -> (Endpoint, Conn, quinn::Connection) {
-    let listener = Endpoint::new(loopback(), &Identity::generate().unwrap()).unwrap();
+/// 裸连接上的一条消息：4 字节小端长度 + 内容。
+pub fn frame(msg: &Msg) -> Vec<u8> {
+    let mut body = Vec::new();
+    msg.encode_into(&mut body).unwrap();
+    [&u32::try_from(body.len()).unwrap().to_le_bytes(), &*body].concat()
+}
+
+/// 从裸连接的流里读一条消息。
+pub async fn read_msg(rx: &mut quinn::RecvStream) -> Msg {
+    let mut len = [0; 4];
+    soon(rx.read_exact(&mut len)).await.unwrap();
+    let mut body = vec![0; u32::from_le_bytes(len) as usize];
+    soon(rx.read_exact(&mut body)).await.unwrap();
+    Msg::decode(&body).unwrap()
+}
+
+pub fn commitment(nonce: &[u8; 32], fingerprint: &[u8; 32]) -> [u8; 32] {
+    Sha256::new()
+        .chain_update(nonce)
+        .chain_update(fingerprint)
+        .finalize()
+        .into()
+}
+
+/// 一个裸客户端，加密握手完成，还没有核对配对码：(监听端, 监听端指纹, 裸端指纹, 裸连接)。
+pub async fn raw_dial() -> (Endpoint, [u8; 32], [u8; 32], quinn::Connection) {
+    let listener_id = Identity::generate().unwrap();
+    let listener = Endpoint::new(loopback(), &listener_id).unwrap();
     let id = Identity::generate().unwrap();
     let client = raw_client(INPUT, Some(credentials(&id, &id)));
     let dialing = client
         .connect(listener.local_addr().unwrap(), "test")
         .unwrap();
-    let (accepted, raw) = soon(async { tokio::join!(listener.accept(), dialing) }).await;
-    (listener, accepted.unwrap().unwrap(), raw.unwrap())
+    // 要有人在等，监听端才会应答；取消等待不影响已经开始的握手。
+    let raw = tokio::select! {
+        raw = soon(dialing) => raw.unwrap(),
+        _ = listener.accept() => panic!("还没核对配对码就接受了"),
+    };
+    (listener, listener_id.fingerprint(), id.fingerprint(), raw)
+}
+
+/// 一个守规矩的裸客户端，已经连上 `listener`：(我们这端, 裸连接)。
+pub async fn raw_peer() -> (Endpoint, Conn, quinn::Connection) {
+    let (listener, _, own, raw) = raw_dial().await;
+    let nonce = [7; 32];
+    let hash = commitment(&nonce, &own);
+    let mut tx = raw.open_uni().await.unwrap();
+    for msg in [PairCommit { hash }.into(), PairReveal { nonce }.into()] {
+        tx.write_all(&frame(&msg)).await.unwrap();
+    }
+    let accepted = soon(listener.accept()).await.unwrap().unwrap();
+    // 把对方核对用的那条流取走，之后接受到的就是测试自己开的流。
+    raw.accept_uni().await.unwrap();
+    (listener, accepted, raw)
 }

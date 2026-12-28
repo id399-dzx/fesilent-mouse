@@ -72,20 +72,12 @@ async fn 两端配对码相同而且每次连接都变() {
     let mut codes = Vec::new();
     for _ in 0..3 {
         let p = pair().await;
-        let code = p
-            .accepted
-            .pairing_code(&p.listener_id.fingerprint())
-            .unwrap();
-        assert_eq!(
-            p.dialed.pairing_code(&p.dialer_id.fingerprint()).unwrap(),
-            code
-        );
+        let code = p.accepted.pairing_code().unwrap().to_owned();
+        assert_eq!(p.dialed.pairing_code().unwrap(), code);
         assert!(
             code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit()),
             "{code}"
         );
-        // 有人冒充时，两边算进去的指纹不同，数字也就不同。
-        assert_ne!(p.dialed.pairing_code(&[0; 32]).unwrap(), code);
         codes.push(code);
     }
     codes.dedup();
@@ -98,6 +90,7 @@ async fn 文件连接和键鼠连接两端都分得清() {
     assert!(!p.accepted.is_file_link() && !p.dialed.is_file_link());
     let (_listener, accepted, dialed) = file_link().await;
     assert!(accepted.is_file_link() && dialed.is_file_link());
+    assert!(accepted.pairing_code().is_none(), "文件连接不配对");
 }
 
 #[tokio::test]

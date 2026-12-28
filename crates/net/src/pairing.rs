@@ -1,16 +1,72 @@
 use std::collections::BTreeSet;
+use std::time::Duration;
 
+use ms_proto::{Msg, PairCommit, PairReveal};
+use rustls::crypto::ring::default_provider;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use tokio::time::timeout;
 
 use crate::identity::hex;
+use crate::{Conn, NetError, Result};
 
-/// 6 位配对码。两个指纹先排序，两端才能算出同一个数。
-pub(crate) fn pairing_code(secret: &[u8; 32], a: &[u8; 32], b: &[u8; 32]) -> String {
-    let hash = Sha256::new()
-        .chain_update(secret)
-        .chain_update(a.min(b))
-        .chain_update(a.max(b))
+/// 核对配对码的时限；正常只要两个来回。
+const PATIENCE: Duration = Duration::from_secs(5);
+
+/// 两端各出一个随机数，算出 6 位配对码。
+///
+/// 先交换摘要，都到齐了才公开随机数：中间人看到任何数字之前就得把自己的定死，
+/// 没法反复试到两边显示同一个数。
+pub(crate) async fn agree(conn: &Conn, own: &[u8; 32]) -> Result<String> {
+    timeout(PATIENCE, exchange(conn, own))
+        .await
+        .map_err(|_| NetError::Pairing)?
+}
+
+async fn exchange(conn: &Conn, own: &[u8; 32]) -> Result<String> {
+    let mut nonce = [0; 32];
+    default_provider()
+        .secure_random
+        .fill(&mut nonce)
+        .map_err(|_| std::io::Error::other("系统给不出随机数"))?;
+    let mut tx = conn.open_msg_stream().await?;
+    let hash = commitment(&nonce, own);
+    tx.send(&PairCommit { hash }.into()).await?;
+
+    let mut rx = conn.accept_msg_stream().await?;
+    let Some(Msg::PairCommit(theirs)) = rx.recv().await? else {
+        return Err(NetError::Pairing);
+    };
+    tx.send(&PairReveal { nonce }.into()).await?;
+    let Some(Msg::PairReveal(revealed)) = rx.recv().await? else {
+        return Err(NetError::Pairing);
+    };
+    let peer = conn.peer_fingerprint();
+    if commitment(&revealed.nonce, &peer) != theirs.hash {
+        return Err(NetError::Pairing);
+    }
+    Ok(pairing_code((own, &nonce), (&peer, &revealed.nonce)))
+}
+
+/// 随机数的摘要。算进自己的指纹，对方就不能把我们的照搬回来。
+fn commitment(nonce: &[u8; 32], fingerprint: &[u8; 32]) -> [u8; 32] {
+    Sha256::new()
+        .chain_update(nonce)
+        .chain_update(fingerprint)
+        .finalize()
+        .into()
+}
+
+/// 一端的指纹和随机数。
+type Side<'a> = (&'a [u8; 32], &'a [u8; 32]);
+
+/// 两端先排序，才能算出同一个数。
+fn pairing_code(a: Side, b: Side) -> String {
+    let hash = [a.min(b), a.max(b)]
+        .into_iter()
+        .fold(Sha256::new(), |hash, (fingerprint, nonce)| {
+            hash.chain_update(fingerprint).chain_update(nonce)
+        })
         .finalize();
     let number = hash
         .iter()

@@ -24,6 +24,9 @@ pub enum NetError {
     /// 握手完成了却没有对方的证书。
     #[error("对方没有出示身份证书")]
     NoPeerCertificate,
+    /// 对方没按步骤核对配对码，或迟迟不回应。
+    #[error("和对方核对配对码没有成功，连接已断开")]
+    Pairing,
     /// 数据报太大，或对方不收。
     #[error("数据报发送失败：{0}")]
     Datagram(#[from] quinn::SendDatagramError),

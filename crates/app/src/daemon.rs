@@ -945,14 +945,14 @@ async fn check_trust(
             Ok(true)
         }
         TrustDecision::FirstPair => {
-            let sas = conn.pairing_code(&id.fingerprint());
+            let sas = conn.pairing_code();
             if status.pairing_confirmation_required() {
                 let Some(sas) = sas else {
                     status.set_error("无法生成配对码，请重新连接后再试。");
                     return Err("TLS 配对码生成失败".to_owned());
                 };
                 status.begin_pairing(PairingRequest {
-                    sas,
+                    sas: sas.to_owned(),
                     address: conn.remote_addr().to_string(),
                 });
                 let decision = wait_for_pairing(conn, running, status).await;
@@ -980,7 +980,7 @@ async fn check_trust(
             } else if status.headless_first_pair_allowed() {
                 tracing::info!(
                     target: "mouseshare::app",
-                    sas = sas.as_deref().unwrap_or("<无>"),
+                    sas = sas.unwrap_or("<无>"),
                     "已按 --trust-first-peer 信任首个对端（请核对两端配对码一致）"
                 );
             } else {
@@ -988,7 +988,7 @@ async fn check_trust(
                 if first_time {
                     tracing::warn!(
                         target: "mouseshare::app",
-                        sas = sas.as_deref().unwrap_or("<无>"),
+                        sas = sas.unwrap_or("<无>"),
                         peer = %conn.remote_addr(),
                         "无头模式默认不自动信任首个对端：核对两端配对码一致后，加 --trust-first-peer 重新启动以保存配对"
                     );
@@ -2566,7 +2566,7 @@ mod tests {
     async fn 图形界面首次配对须确认且拒绝不保存信任() {
         for approved in [false, true] {
             let (_own_ep, _peer_ep, connection, accepted, own, peer) = loopback_pair().await;
-            let expected_sas = accepted.pairing_code(&peer.fingerprint()).unwrap();
+            let expected_sas = accepted.pairing_code().unwrap();
             let dir = scratch_dir();
             std::fs::create_dir_all(&dir).unwrap();
             let trust_path = dir.join("trust.json");

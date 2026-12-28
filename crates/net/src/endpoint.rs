@@ -45,7 +45,7 @@ impl Endpoint {
 
         let crypto = tls::client(identity, input_alpn())?;
         // DSCP 46（EF）：键鼠包优先送。
-        let dialer = Dialer::new(bind, 46, crypto, transport, Some(server))?;
+        let dialer = Dialer::new(bind, 46, identity, crypto, transport, Some(server))?;
         Ok(Self {
             dialer,
             handshakes: Arc::default(),
@@ -72,7 +72,8 @@ impl Endpoint {
             tokio::select! {
                 Some(Ok(result)) = handshakes.join_next() => return Some(result),
                 incoming = self.dialer.endpoint.accept(), if handshakes.len() < MAX_HANDSHAKES => {
-                    handshakes.spawn(Conn::establish(incoming?));
+                    let (incoming, own) = (incoming?, self.dialer.fingerprint);
+                    handshakes.spawn(async move { Conn::establish(incoming, &own).await });
                 }
                 else => {}
             }
@@ -105,7 +106,7 @@ impl FilesEndpoint {
             .datagram_receive_buffer_size(None);
         let crypto = tls::client(identity, files_alpn())?;
         // DSCP 8（CS1）：文件包给别的流量让路。
-        Dialer::new(bind, 8, crypto, Arc::new(transport), None).map(Self)
+        Dialer::new(bind, 8, identity, crypto, Arc::new(transport), None).map(Self)
     }
 
     /// 拨出一条文件连接。
@@ -124,6 +125,8 @@ impl FilesEndpoint {
 #[derive(Clone)]
 struct Dialer {
     endpoint: quinn::Endpoint,
+    /// 本机证书的指纹。
+    fingerprint: [u8; 32],
     #[cfg(windows)]
     raw_socket: std::os::windows::io::RawSocket,
 }
@@ -132,6 +135,7 @@ impl Dialer {
     fn new(
         bind: SocketAddr,
         dscp: u32,
+        identity: &Identity,
         crypto: quinn::crypto::rustls::QuicClientConfig,
         transport: Arc<TransportConfig>,
         server: Option<quinn::ServerConfig>,
@@ -149,6 +153,7 @@ impl Dialer {
         endpoint.set_default_client_config(client);
         Ok(Self {
             endpoint,
+            fingerprint: identity.fingerprint(),
             #[cfg(windows)]
             raw_socket,
         })
@@ -156,7 +161,8 @@ impl Dialer {
 
     async fn connect(&self, addr: SocketAddr) -> Result<Conn> {
         // 名字只是 TLS 要求填的，身份只看指纹。
-        Conn::establish(self.endpoint.connect(addr, "fesilent-mouse")?).await
+        let connecting = self.endpoint.connect(addr, "fesilent-mouse")?;
+        Conn::establish(connecting, &self.fingerprint).await
     }
 }
 

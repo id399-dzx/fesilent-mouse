@@ -8,7 +8,7 @@ pub use messages::*;
 pub use uuid::Uuid;
 
 /// 协议版本，有不兼容变化时加一；会随局域网广播发出去。
-pub const PROTO_VER: u16 = 2;
+pub const PROTO_VER: u16 = 3;
 /// 一条消息编码后的字节上限。
 pub const MAX_MESSAGE: usize = 2 * 1024 * 1024;
 /// 一次最多报告几个外设。

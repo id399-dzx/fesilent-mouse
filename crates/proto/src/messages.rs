@@ -72,6 +72,8 @@ pub enum Msg {
     DragHold(DragHold),
     DragPull(DragPull),
     DragCarry(DragCarry),
+    PairCommit(PairCommit),
+    PairReveal(PairReveal),
 }
 
 macro_rules! into_msg {
@@ -89,7 +91,7 @@ into_msg! {
     ScreenInfo, DeviceInfo, DeviceName, PlatformInfo, DisplayPhysical, PeripheralBattery,
     Ping, Pong, EnterScreen, LeaveScreen, ReleaseAll, Suspend, AlignGuide,
     KeyEvent, MouseButton, Scroll, MouseMove,
-    ClipboardData, FileOffer, FileChunk, FileDone, DragDrop, DragHold, DragPull, DragCarry,
+    ClipboardData, FileOffer, FileChunk, FileDone, DragDrop, DragHold, DragPull, DragCarry, PairCommit, PairReveal,
 }
 
 /// 本机全部屏幕合起来的矩形和缩放；连接后的第一条消息。
@@ -264,4 +266,16 @@ pub struct DragPull {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
 pub struct DragCarry {
     pub files: u32,
+}
+
+/// 核对配对码的第一步：先交出随机数的摘要，表示已经选定、不能再改。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
+pub struct PairCommit {
+    pub hash: [u8; 32],
+}
+
+/// 第二步：双方的摘要都到了，才公开随机数。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Encode, Decode)]
+pub struct PairReveal {
+    pub nonce: [u8; 32],
 }

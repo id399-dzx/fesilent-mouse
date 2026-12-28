@@ -45,7 +45,7 @@ fn 广播字段逐项写出() {
     let mut ad = ad();
     let fields = txt(&ad);
     let expected = [
-        ("ver", "2"),
+        ("ver", "3"),
         ("id", ID),
         ("name", "书房的电脑"),
         ("model", "MacBook Air"),

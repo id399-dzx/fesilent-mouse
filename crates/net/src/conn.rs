@@ -11,7 +11,7 @@ use tokio::io::AsyncReadExt;
 
 use crate::endpoint::files_alpn;
 use crate::identity::fingerprint;
-use crate::pairing::pairing_code;
+use crate::pairing::agree;
 use crate::{NetError, Result};
 
 /// 流里每条消息前面的长度占几个字节。
@@ -25,11 +25,13 @@ pub struct Conn {
     inner: quinn::Connection,
     peer_fingerprint: [u8; 32],
     file_link: bool,
+    pairing_code: Option<String>,
 }
 
 impl Conn {
     pub(crate) async fn establish(
         connecting: impl IntoFuture<Output = std::result::Result<quinn::Connection, ConnectionError>>,
+        own_fingerprint: &[u8; 32],
     ) -> Result<Self> {
         let inner = connecting.await?;
         let cert = inner
@@ -41,11 +43,23 @@ impl Conn {
             .handshake_data()
             .and_then(|data| data.downcast::<HandshakeData>().ok())
             .is_some_and(|data| data.protocol == Some(files_alpn()));
-        Ok(Self {
+        let mut conn = Self {
             inner,
             peer_fingerprint: fingerprint(&cert),
             file_link,
-        })
+            pairing_code: None,
+        };
+        if !file_link {
+            // 已经配对过的也走一遍：这一端不知道对方是不是还要显示数字。
+            match agree(&conn, own_fingerprint).await {
+                Ok(code) => conn.pairing_code = Some(code),
+                Err(error) => {
+                    conn.close();
+                    return Err(error);
+                }
+            }
+        }
+        Ok(conn)
     }
 
     /// 对方证书的指纹。
@@ -63,17 +77,9 @@ impl Conn {
         self.file_link
     }
 
-    /// 6 位配对码，两端相同；有人在中间冒充时两边数字会不同。
-    pub fn pairing_code(&self, own_fingerprint: &[u8; 32]) -> Option<String> {
-        let mut secret = [0; 32];
-        self.inner
-            .export_keying_material(&mut secret, b"fesilent-mouse pairing", b"")
-            .ok()?;
-        Some(pairing_code(
-            &secret,
-            own_fingerprint,
-            &self.peer_fingerprint,
-        ))
+    /// 6 位配对码，两端相同；有人在中间冒充时两边数字会不同。文件连接没有。
+    pub fn pairing_code(&self) -> Option<&str> {
+        self.pairing_code.as_deref()
     }
 
     /// 估计的往返时间。

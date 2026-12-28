@@ -22,17 +22,6 @@ fn chunk(len: usize) -> Msg {
     .into()
 }
 
-/// 流里的一条消息：4 字节小端长度 + 内容。
-fn frame(msg: &Msg) -> Vec<u8> {
-    let mut body = Vec::new();
-    msg.encode_into(&mut body).unwrap();
-    [
-        &u32::try_from(body.len()).unwrap().to_le_bytes(),
-        body.as_slice(),
-    ]
-    .concat()
-}
-
 #[tokio::test]
 async fn 消息流双向按顺序收发直到结束() {
     let p = pair().await;
