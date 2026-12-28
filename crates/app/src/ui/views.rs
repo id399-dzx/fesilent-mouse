@@ -943,14 +943,14 @@ if self.section!=Section::Connection && (self.section!=Section::Sharing){
         egui::TopBottomPanel::bottom("workspace_footer")
             .frame(bar_frame(shade, 8))
             .show(ctx, |ui| {
-                let items = transfers::center().snapshot();
+                let items = TRANSFERS.list();
                 let active: Vec<_> = items
                     .iter()
-                    .filter(|item| matches!(item.phase, Phase::Active | Phase::Confirm))
+                    .filter(|item| matches!(item.phase, Phase::Running | Phase::Asking))
                     .collect();
                 let pending = active
                     .iter()
-                    .filter(|item| item.phase == Phase::Confirm)
+                    .filter(|item| item.phase == Phase::Asking)
                     .count();
                 let (pad, span) = content_span(ui.available_width());
                 ui.horizontal(|ui| {

@@ -169,29 +169,6 @@ const LAND_MIN: Duration = Duration::from_millis(350);
 /// 落地后一直没有接收任务登记时的等待上限（极小文件可能已瞬间完成）。
 const LAND_GRACE: Duration = Duration::from_millis(900);
 
-/// 本机正在接收的文件的总进度；没有进行中的接收返回 None。
-#[cfg(target_os = "windows")]
-fn receive_progress() -> Option<f32> {
-    crate::transfers::center().receive_progress()
-}
-
-#[cfg(not(target_os = "windows"))]
-fn receive_progress() -> Option<f32> {
-    let views = crate::transfers::center().snapshot();
-    let active: Vec<_> = views
-        .iter()
-        .filter(|v| {
-            v.dir == crate::transfers::Dir::Recv && v.phase == crate::transfers::Phase::Active
-        })
-        .collect();
-    if active.is_empty() {
-        return None;
-    }
-    let total: u64 = active.iter().map(|v| v.total.max(1)).sum();
-    let done: u64 = active.iter().map(|v| v.transferred.min(v.total)).sum();
-    Some((done as f64 / total as f64) as f32)
-}
-
 /// 落地时只有进度会变。首帧、进度变化和淡出都要画，未成功提交的帧下次重试。
 #[cfg(target_os = "windows")]
 fn paint_landing(
@@ -345,7 +322,7 @@ impl DragBadge {
             Mode::Landing { files, since } => {
                 #[cfg(target_os = "windows")]
                 let previous = self.last_progress;
-                let progress = receive_progress();
+                let progress = crate::TRANSFERS.receive_progress();
                 let elapsed = now.duration_since(since);
                 let finished = progress.is_none()
                     && (elapsed >= LAND_GRACE || (elapsed >= LAND_MIN && self.saw_progress()));

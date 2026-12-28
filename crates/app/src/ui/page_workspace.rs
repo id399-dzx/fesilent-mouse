@@ -19,7 +19,7 @@ fn control_text(status: &ConnStatus) -> String {
 
 impl App {
     pub(super) fn apply_connection(&mut self, cfg: &mut Config, restart: bool) -> bool {
-        if transfers::center().has_active() {
+        if TRANSFERS.has_active() {
             self.form_error = Some("请先完成或取消文件传输，再更改连接。".into());
             return false;
         }
@@ -229,7 +229,7 @@ impl App {
             let mut actions = |ui: &mut egui::Ui| {
                 ui.horizontal_wrapped(|ui| {
                     if phase == ConnectionPhase::Reconnecting
-                        && !transfers::center().has_active()
+                        && !TRANSFERS.has_active()
                         && secondary_button(ui, "立即重试").clicked()
                     {
                         self.apply_connection(cfg, true);
@@ -256,7 +256,7 @@ impl App {
                         } else {
                             "连接设备"
                         };
-                        let enabled = running || !transfers::center().has_active();
+                        let enabled = running || !TRANSFERS.has_active();
                         if ui
                             .add_enabled_ui(enabled, |ui| {
                                 if running {
@@ -594,7 +594,7 @@ impl App {
         now: f64,
         reduced_motion: bool,
     ) {
-        let transferring = transfers::center().has_active();
+        let transferring = TRANSFERS.has_active();
         surface_well(ui, |ui| {
             ui.allocate_ui_with_layout(
                 Vec2::new(ui.available_width(), 32.0),
@@ -699,7 +699,7 @@ impl App {
     }
 
     pub(super) fn draw_pairing_reset_panel(&mut self, ui: &mut egui::Ui) {
-        let transferring = transfers::center().has_active();
+        let transferring = TRANSFERS.has_active();
         surface_well(ui, |ui| {
             ui.allocate_ui_with_layout(
                 Vec2::new(ui.available_width(), 32.0),
@@ -897,7 +897,7 @@ impl App {
         );
         let active_record = cfg.devices.active();
         let peer_name = active_record.map_or("对端设备", |d| d.name.as_str());
-        // v3 对端会报告真实机型；旧版本对端没有，按系统画成显示器。
+        // 还没收到对端机型时，按系统画成显示器。
         let peer_model = active_record
             .and_then(|record| record.id().ok())
             .and_then(|id| self.handle.status.peer_model(id.fingerprint()));
@@ -908,7 +908,7 @@ impl App {
                     .battery_for_fingerprint(&record.fingerprint)
             })
         });
-        // v9 对端会报告系统；旧版对端没有，按「另一种系统」显示（原 Win+Mac 组合）。
+        // 还没收到对端系统时，按「另一种系统」显示。
         let peer_os = match self.handle.status.peer_os() {
             Some(ms_proto::OS_WINDOWS) => "Windows",
             Some(ms_proto::OS_MACOS) => "macOS",
@@ -1030,7 +1030,7 @@ impl App {
             self.handle
                 .status
                 .physical_layout()
-                .map_or(Side::Right, |(layout, _)| edge_side(layout.side))
+                .map_or(Side::Right, |layout| edge_side(layout.side))
         };
         let physical = physical_canvas_info(&self.handle.status, cfg, side);
         let mut close = false;
@@ -1114,12 +1114,10 @@ impl App {
                                 }
                                 Some(p) => {
                                     ui.label(
-                                        RichText::new(if !editable {
-                                            "对齐只能在主控设备上调整，这里显示的是两块屏幕的真实大小。"
-                                        } else if p.guide_supported {
+                                        RichText::new(if editable {
                                             "沿边拖动另一台的屏幕；两块真实屏幕边缘的紫线连成一条直线即对准。"
                                         } else {
-                                            "沿边拖动另一台的屏幕（另一台的版本较旧，只在本机显示参考线）。"
+                                            "对齐只能在主控设备上调整，这里显示的是两块屏幕的真实大小。"
                                         })
                                         .size(12.5)
                                         .color(muted()),
@@ -1355,7 +1353,7 @@ impl App {
         }
     }
 
-    /// 拖动中 / 松手后：本机边缘显示参考线，对端 v12+ 时把对应位置发过去（F-1067 二期）。
+    /// 拖动中 / 松手后：本机边缘显示参考线，并把对应位置发给对端（F-1067 二期）。
     pub(super) fn request_guides(
         &mut self,
         p: &PhysicalCanvasInfo,
@@ -1375,18 +1373,16 @@ impl App {
             },
             hold_until,
         });
-        if p.guide_supported
-            && let Some(ratio) = ms_core::physical::physical_entry_ratio(
-                &snap.own,
-                &snap.peer,
-                &snap.own_rect,
-                &snap.peer_rect,
-                point,
-                p.side,
-                cfg.display_offset,
-                align,
-            )
-        {
+        if let Some(ratio) = ms_core::physical::physical_entry_ratio(
+            &snap.own,
+            &snap.peer,
+            &snap.own_rect,
+            &snap.peer_rect,
+            point,
+            p.side,
+            cfg.display_offset,
+            align,
+        ) {
             self.handle.status.push_align_guide(ms_proto::AlignGuide {
                 edge: ms_core::layout::opposite(p.side),
                 ratio,
@@ -1409,7 +1405,6 @@ impl App {
 /// 空间排列按真实比例画所需的信息（F-1067 二期）。
 pub(super) struct PhysicalCanvasInfo {
     snapshot: ms_core::physical::LayoutSnapshot,
-    guide_supported: bool,
     /// 本端 / 对端（沿相邻边毫米, 垂直相邻边毫米）。
     own: (f32, f32),
     peer: (f32, f32),
@@ -1452,7 +1447,7 @@ pub(super) fn physical_canvas_info(
     if !cfg.physical_align {
         return None;
     }
-    let (snapshot, guide_supported) = status.physical_layout()?;
+    let snapshot = status.physical_layout()?;
     let edge = side_edge(side);
     let own = edge_extent(&snapshot.own, &snapshot.own_rect, edge)?;
     let peer = edge_extent(
@@ -1462,7 +1457,6 @@ pub(super) fn physical_canvas_info(
     )?;
     Some(PhysicalCanvasInfo {
         snapshot,
-        guide_supported,
         own: (own.0 as f32, own.1 as f32),
         peer: (peer.0 as f32, peer.1 as f32),
         side: edge,
@@ -1782,9 +1776,9 @@ mod tests {
         );
         assert_eq!(
             crossing_mode_text(Some(CrossingMode::Ratio {
-                reason: "对端版本较旧"
+                reason: "对端尺寸未知"
             })),
-            "当前：按比例对齐 · 对端版本较旧"
+            "当前：按比例对齐 · 对端尺寸未知"
         );
         assert_eq!(crossing_mode_text(None), "连接设备后显示当前的对齐方式。");
     }

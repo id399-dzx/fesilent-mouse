@@ -104,7 +104,7 @@ impl LatencyHistogram {
     }
 }
 
-/// 单程延迟中「排队与抖动」部分的估计（v10 带时间戳的移动）。
+/// 单程延迟中「排队与抖动」部分的估计。
 ///
 /// 两端时钟不同步：`收到时刻 - 发送时刻` = 单程延迟 + 未知的固定钟差。取一段时间内的
 /// 最小值当作「无排队时的单程延迟 + 钟差」，每个样本比最小值多出的部分就是排队与抖动
@@ -192,7 +192,7 @@ impl MotionGaps {
         self.note_sent(now, None)
     }
 
-    /// 记一次到达，附带对端发送时刻（v10 起每帧都带）。有发送时刻时，长间隔若在对端
+    /// 记一次到达，附带对端发送时刻。有发送时刻时，长间隔若在对端
     /// 发送时就已存在，计为人手停顿而不是卡顿。
     pub fn note_sent(&mut self, now: Instant, sent_us: Option<u32>) -> bool {
         let sender_gap = match (self.last_sent, sent_us) {
@@ -315,7 +315,7 @@ mod tests {
         let snapshot = gaps.take();
         assert_eq!(snapshot.hitches, 1, "只有发得密、到得慢的那次");
         assert_eq!(snapshot.pauses, 1, "人手停顿单独计");
-        // 旧版对端不带发送时刻：沿用只看到达间隔的近似。
+        // 不知道发送时刻时只看到达间隔。
         for ms in [1_000, 1_001, 1_002, 1_042] {
             gaps.note_sent(at(ms), None);
         }

@@ -110,6 +110,13 @@ jobs:
           Write-Output 'installer smoke test passed'
       - name: Test workspace
         run: cargo test --workspace --target x86_64-pc-windows-msvc --locked
+      # 平时跳过的几条：真的读写这台机器的剪贴板。没跑到也算失败，免得名字一改就悄悄不跑了。
+      - name: Test the real system clipboard
+        shell: pwsh
+        run: |
+          cargo test -p ms-platform-windows --target x86_64-pc-windows-msvc --locked real_clipboard -- --ignored --test-threads=1 | Tee-Object -FilePath clipboard.log
+          if ($LASTEXITCODE -ne 0) { throw 'real clipboard tests failed' }
+          if (-not (Select-String -Path clipboard.log -Pattern 'test result: ok\. [1-9]' -Quiet)) { throw 'no real clipboard test ran' }
       - name: Check Clippy warnings
         run: cargo clippy --workspace --all-targets --keep-going --target x86_64-pc-windows-msvc --locked -- -D warnings
       # 测试与 Clippy 全部通过后再上传构建产物，防止失败构建流向下游或 Release。

@@ -8,18 +8,20 @@ use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
+use ms_proto::PeripheralLevel;
+
 /// 未知或无电池哨兵值。
 const NONE_SENTINEL: u16 = u16::MAX;
 
 /// 压缩编码：低 8 位为百分比 `0..=100`，第 8 位为充电标志；`NONE_SENTINEL` 表示无电池。
 static CACHED: AtomicU16 = AtomicU16::new(NONE_SENTINEL);
-static LOCAL_PERIPHERALS: OnceLock<Mutex<Vec<ms_net::PeerPeripheral>>> = OnceLock::new();
+static LOCAL_PERIPHERALS: OnceLock<Mutex<Vec<PeripheralLevel>>> = OnceLock::new();
 
-fn peripherals_store() -> &'static Mutex<Vec<ms_net::PeerPeripheral>> {
+fn peripherals_store() -> &'static Mutex<Vec<PeripheralLevel>> {
     LOCAL_PERIPHERALS.get_or_init(|| Mutex::new(Vec::new()))
 }
 
-fn read_platform_peripherals() -> Vec<ms_net::PeerPeripheral> {
+fn read_platform_peripherals() -> Vec<PeripheralLevel> {
     use ms_platform::battery::Batteries as _;
     #[cfg(target_os = "macos")]
     let raw = ms_platform_macos::battery::MacBatteries::new().read();
@@ -28,7 +30,7 @@ fn read_platform_peripherals() -> Vec<ms_net::PeerPeripheral> {
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     let raw: Vec<ms_platform::battery::Peripheral> = Vec::new();
     raw.into_iter()
-        .map(|p| ms_net::PeerPeripheral {
+        .map(|p| PeripheralLevel {
             name: p.name,
             percent: p.percent,
             estimated: p.estimated,
@@ -42,9 +44,9 @@ pub fn update_local_peripherals(items: &[ms_platform::battery::Peripheral]) {
     *LAST_PERIPHERAL_SCAN
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
-    let mapped: Vec<ms_net::PeerPeripheral> = items
+    let mapped: Vec<PeripheralLevel> = items
         .iter()
-        .map(|p| ms_net::PeerPeripheral {
+        .map(|p| PeripheralLevel {
             name: p.name.clone(),
             percent: p.percent,
             estimated: p.estimated,
@@ -57,7 +59,7 @@ pub fn update_local_peripherals(items: &[ms_platform::battery::Peripheral]) {
 }
 
 /// 采样一次本机无线外设电量并刷新缓存（建议在后台线程调用）。
-pub fn refresh_local_peripherals() -> Vec<ms_net::PeerPeripheral> {
+pub fn refresh_local_peripherals() -> Vec<PeripheralLevel> {
     let latest = read_platform_peripherals();
     *peripherals_store()
         .lock()
@@ -75,7 +77,7 @@ fn needs_rescan(last: Option<std::time::Instant>, now: std::time::Instant) -> bo
 }
 
 /// 广播用：缓存不超过 5 分钟就直接用，否则重新扫描（界面手动刷新仍会立即扫描）。
-pub fn peripherals_for_broadcast() -> Vec<ms_net::PeerPeripheral> {
+pub fn peripherals_for_broadcast() -> Vec<PeripheralLevel> {
     let now = std::time::Instant::now();
     let mut last = LAST_PERIPHERAL_SCAN
         .lock()
@@ -89,7 +91,7 @@ pub fn peripherals_for_broadcast() -> Vec<ms_net::PeerPeripheral> {
     local_peripherals()
 }
 
-/// 经连接发给对端的电量报告（ALPN v13）：只读缓存，不触发扫描；名字截到 40 字符、最多 12 个。
+/// 经连接发给对端的电量报告：只读缓存，不触发扫描；名字截到 40 字符、最多 12 个。
 pub fn wire_report() -> ms_proto::PeripheralBattery {
     ms_proto::PeripheralBattery {
         own: local().map(|(percent, charging)| ms_proto::BatteryLevel { percent, charging }),
@@ -107,16 +109,14 @@ pub fn wire_report() -> ms_proto::PeripheralBattery {
 }
 
 /// 把对端报来的电量换成界面使用的结构（百分比夹到 100，外设最多 12 个）。
-pub fn from_wire(
-    msg: &ms_proto::PeripheralBattery,
-) -> (Option<(u8, bool)>, Vec<ms_net::PeerPeripheral>) {
+pub fn from_wire(msg: &ms_proto::PeripheralBattery) -> (Option<(u8, bool)>, Vec<PeripheralLevel>) {
     (
         msg.own.map(|b| (b.percent.min(100), b.charging)),
         msg.items
             .iter()
             .take(ms_proto::MAX_PERIPHERALS)
             .filter(|p| !p.name.trim().is_empty())
-            .map(|p| ms_net::PeerPeripheral {
+            .map(|p| PeripheralLevel {
                 name: p.name.chars().take(40).collect(),
                 percent: p.percent.map(|v| v.min(100)),
                 estimated: p.estimated,
@@ -127,7 +127,7 @@ pub fn from_wire(
 }
 
 /// 读取最近缓存的本机无线外设电量。
-pub fn local_peripherals() -> Vec<ms_net::PeerPeripheral> {
+pub fn local_peripherals() -> Vec<PeripheralLevel> {
     peripherals_store()
         .lock()
         .unwrap_or_else(|e| e.into_inner())

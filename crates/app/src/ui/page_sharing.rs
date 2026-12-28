@@ -10,10 +10,10 @@ impl App {
             .motion
             .progress
             .transfer_highlight_alpha(now, reduced_motion);
-        let items = transfers::center().snapshot();
+        let items = TRANSFERS.list();
         let active_ids: Vec<u64> = items
             .iter()
-            .filter(|item| item.phase == Phase::Active)
+            .filter(|item| item.phase == Phase::Running)
             .map(|item| item.id)
             .collect();
         self.motion.progress.retain_items(&active_ids);
@@ -47,32 +47,16 @@ impl App {
                 );
                 ui.add_space(10.0);
 
-                if !items.is_empty() {
-                    surface_well(ui, |ui| {
-                        ui.add_space(4.0);
-                        ui.label(medium_text("暂无进行中的文件传输", 13.5));
-                        ui.add_space(2.0);
-                        ui.label(
-                            RichText::new(
-                                "跨屏复制并粘贴文件后，实时进度与大文件确认会显示在这里。",
-                            )
-                            .size(12.5)
-                            .color(muted()),
-                        );
-                        ui.add_space(4.0);
-                    });
-                }
-
                 for (idx, item) in items.iter().enumerate() {
                     if idx > 0 {
                         ui.add_space(8.0);
                     }
-                    let direction = if item.dir == Dir::Send {
+                    let direction = if item.dir == Dir::Outgoing {
                         "发送"
                     } else {
                         "接收"
                     };
-                    let highlight = matches!(item.phase, Phase::Active | Phase::Confirm);
+                    let highlight = matches!(item.phase, Phase::Running | Phase::Asking);
                     egui::Frame::new()
                         .fill(if highlight {
                             purple_wash()
@@ -101,13 +85,13 @@ impl App {
                                     tag_pill(ui, &human_size(item.total), muted(), Color32::WHITE);
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         match item.phase {
-                                            Phase::Active => {
+                                            Phase::Running => {
                                                 if danger_button(ui, "取消传输").clicked() {
-                                                    transfers::center().cancel(item.id);
+                                                    TRANSFERS.cancel(item.id);
                                                 }
                                             }
                                             Phase::Done => {
-                                                if item.dir == Dir::Recv
+                                                if item.dir == Dir::Incoming
                                                     && compact_button(ui, "打开位置").clicked()
                                                 {
                                                     self.open_receive_directory();
@@ -130,7 +114,7 @@ impl App {
                                             Phase::Cancelled => {
                                                 tag_pill(ui, "已取消", muted(), track());
                                             }
-                                            Phase::Confirm => {
+                                            Phase::Asking => {
                                                 tag_pill(
                                                     ui,
                                                     "待确认",
@@ -143,7 +127,7 @@ impl App {
                                 },
                             );
                             match item.phase {
-                                Phase::Confirm => {
+                                Phase::Asking => {
                                     ui.add_space(6.0);
                                     ui.allocate_ui_with_layout(
                                         Vec2::new(ui.available_width(), 36.0),
@@ -159,17 +143,17 @@ impl App {
                                                 |ui| {
                                                     if primary_button(ui, "确认发送").clicked()
                                                     {
-                                                        transfers::center().decide(item.id, true);
+                                                        TRANSFERS.decide(item.id, true);
                                                     }
                                                     if secondary_button(ui, "取消").clicked() {
-                                                        transfers::center().decide(item.id, false);
+                                                        TRANSFERS.decide(item.id, false);
                                                     }
                                                 },
                                             );
                                         },
                                     );
                                 }
-                                Phase::Active => {
+                                Phase::Running => {
                                     let fraction = if item.total == 0 {
                                         0.0
                                     } else {
@@ -206,7 +190,7 @@ impl App {
                                 }
                                 Phase::Failed => {
                                     ui.add_space(5.0);
-                                    if let Some(error) = &item.error {
+                                    if let Some(error) = item.error {
                                         ui.label(RichText::new(error).size(12.5).color(ERROR));
                                     }
                                     ui.label(
@@ -220,7 +204,7 @@ impl App {
                         });
                 }
 
-                let history = transfers::center().history();
+                let history = TRANSFERS.recent();
                 if !history.is_empty() {
                     ui.add_space(10.0);
                     let summary = format!("{} 条", history.len());
@@ -238,12 +222,12 @@ impl App {
                                 if idx > 0 {
                                     ui.add_space(6.0);
                                 }
-                                let (outcome, outcome_fg, outcome_bg) = match item.outcome {
+                                let (outcome, outcome_fg, outcome_bg) = match item.phase {
                                     Phase::Done => ("完成", GREEN, GREEN.gamma_multiply(0.10)),
                                     Phase::Failed => ("失败", ERROR, ERROR.gamma_multiply(0.10)),
                                     _ => ("取消", muted(), track()),
                                 };
-                                let direction = if item.dir == Dir::Send {
+                                let direction = if item.dir == Dir::Outgoing {
                                     "发送"
                                 } else {
                                     "接收"
@@ -259,7 +243,7 @@ impl App {
                                             ui.label(
                                                 RichText::new(format!(
                                                     "{} · {}",
-                                                    human_size(item.bytes),
+                                                    human_size(item.transferred),
                                                     human_secs(item.secs)
                                                 ))
                                                 .size(12.0)
@@ -268,8 +252,8 @@ impl App {
                                             ui.with_layout(
                                                 Layout::right_to_left(Align::Center),
                                                 |ui| {
-                                                    if item.dir == Dir::Recv
-                                                        && item.outcome == Phase::Done
+                                                    if item.dir == Dir::Incoming
+                                                        && item.phase == Phase::Done
                                                         && compact_button(ui, "所在位置").clicked()
                                                     {
                                                         self.open_receive_directory();
@@ -279,7 +263,7 @@ impl App {
                                             );
                                         },
                                     );
-                                    if let Some(error) = &item.error {
+                                    if let Some(error) = item.error {
                                         ui.add_space(3.0);
                                         ui.label(RichText::new(error).size(12.0).color(ERROR));
                                     }
@@ -308,7 +292,7 @@ impl App {
             self.form_error = Some("预览模式：未打开系统文件夹。".into());
             return;
         }
-        match ms_net::transfer::default_receive_dir() {
+        match crate::share::default_receive_dir() {
             Some(path) => {
                 if let Err(error) = open_path(&path) {
                     self.form_error = Some(error);
@@ -319,7 +303,7 @@ impl App {
     }
 
     pub(super) fn draw_sharing(&mut self, ui: &mut egui::Ui, cfg: &mut Config, dirty: &mut bool) {
-        let active_transfer = transfers::center().has_active();
+        let active_transfer = TRANSFERS.has_active();
         {
             let now = ui.ctx().input(|input| input.time);
             let reduced = self.motion.prefers_reduced_motion(now);

@@ -1,13 +1,13 @@
 //! 工作空间与悬浮胶囊共用的安全交互：传输中禁止切换设备、发送前核对接收方、清空历史前确认。
 //! （原为 Windows 专用，2026-12-15 起两端共用。）
 use super::{App, status_capsule::CapsuleDevice};
-use crate::{cliphist, shelf::ShelfItem, transfers};
+use crate::{TRANSFERS, cliphist, shelf::ShelfItem};
 use std::path::PathBuf;
 
 impl App {
     pub(super) fn switch_blocked(&self, id: &str) -> Option<&'static str> {
         let status = &self.handle.status;
-        if transfers::center().has_active() || status.shelf_pending() {
+        if TRANSFERS.has_active() || status.shelf_pending() {
             return Some("请先完成或取消文件传输，再切换设备。");
         }
         status.peer_busy(id).then_some(BUSY)

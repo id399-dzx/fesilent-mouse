@@ -10,7 +10,7 @@ BRANCH="$(git rev-parse --abbrev-ref HEAD)"
 RUN=""
 for _ in $(seq 1 20); do
   RUN="$(gh run list --branch "$BRANCH" --limit 20 --json databaseId,headSha \
-    --jq ".[] | select(.headSha == \"$SHA\") | .databaseId" | head -1)"
+    --jq ".[] | select(.headSha == \"$SHA\") | .databaseId" | head -1)" || true
   [[ -n "$RUN" ]] && break
   sleep 15
 done
@@ -18,7 +18,8 @@ done
 echo "CI 运行 $RUN，等待 Windows x64 作业…"
 state=""
 for _ in $(seq 1 120); do
-  state="$(gh run view "$RUN" --json jobs --jq '.jobs[] | select(.name=="Windows x64") | "\(.status) \(.conclusion)"')"
+  # 网络偶尔会超时；查不到就下一轮再查，不能当成编译失败。
+  state="$(gh run view "$RUN" --json jobs --jq '.jobs[] | select(.name=="Windows x64") | "\(.status) \(.conclusion)"')" || state="查询失败"
   [[ "$state" == completed* ]] && break
   sleep 30
 done

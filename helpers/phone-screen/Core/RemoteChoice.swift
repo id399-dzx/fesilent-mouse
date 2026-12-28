@@ -26,6 +26,10 @@ extension [RemotePresence] {
         return first
     }
 
+    /// 装着的远控开推流时都会往系统日志里写，我们听得到，不用每拍去看（F-1118）
+    public var logCapture: Bool { allSatisfy { !$0.installed || Self.loggers.contains($0.remote.logName) } }
+    private static var loggers: Set<String> { ["UU", "AskLink", "ToDesk"] }
+
     /// 有开着的远控只在连上那一刻认屏：屏得先备好，连上以后再建，那次连接就选不到
     public var needScreenReady: Bool { contains { $0.running && $0.remote.screenDiscovery == .perConnection } }
 }

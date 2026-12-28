@@ -9,24 +9,24 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use ms_core::control::ControlState;
 use ms_core::engine::{EdgeConfig, Engine, EngineOut};
 use ms_core::input_map::{ModifierMode, Shortcut};
-use ms_net::quic::{Conn, MsgSendStream};
+use ms_core::layout::Layout;
 use ms_net::{
-    Backoff, DisconnectReason, Endpoint, FilesEndpoint, HeartbeatTracker, Identity, TrustStore,
+    Backoff, Conn, DisconnectReason, Endpoint, FilesEndpoint, Heartbeat, Identity, MsgSendStream,
+    NetError, TrustStore, discovery_id,
 };
-use ms_platform::{ClipboardAccess, InputCapture, InputEvent, InputInject, Platform, Rect};
-use ms_proto::{Edge, Layout, Msg, Ping, Pong};
+use ms_platform::{InputCapture, InputEvent, InputInject, Platform, Rect};
+use ms_proto::{Edge, Msg, Ping, Pong};
 
 use crate::auto_lock::{self, Cause};
 use crate::cli::Args;
-use crate::clip;
 use crate::config::{Config, DEFAULT_PEER_PORT, normalize_peer_address};
-use crate::input_transport::{InputReceiver, split_stamp};
+use crate::input_transport::InputReceiver;
 use crate::session_safety;
+use crate::share::{Setup, Share};
 use crate::status::{ConnStatus, ConnectionPhase, PairingRequest};
-use crate::transfers;
-use crate::xfer;
 
 /// 引擎相关的「可实时调整」设置（设置界面改动后无需重启互控即生效）。
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -59,7 +59,7 @@ pub const LOCAL_OS: u8 = if cfg!(target_os = "macos") {
 
 impl LiveSettings {
     /// 从共享配置取一份快照（方位非法时回退 Right）。`peer_os` 为对端报告的系统
-    /// （v9+；未知为 None，行为与旧版一致）。
+    /// （还没报来时为 None，按「另一种系统」处理）。
     fn from_config(cfg: &Arc<Mutex<Config>>, peer_os: Option<u8>) -> Self {
         let c = cfg.lock().unwrap_or_else(|e| e.into_inner());
         let same_os = peer_os == Some(LOCAL_OS);
@@ -140,29 +140,20 @@ fn own_physical_monitors<P: Platform>(platform: &P) -> Vec<ms_core::physical::Mo
         .collect()
 }
 
-/// 穿屏换算方式变化时更新界面状态并记一行日志（F-1067）。对端版本不支持时单独标明。
+/// 穿屏换算方式变化时更新界面状态并记一行日志（F-1067）。
 fn report_crossing_mode(
     engine: &Engine,
-    conn: &Conn,
     status: &ConnStatus,
     shown: &mut Option<ms_core::physical::CrossingMode>,
 ) {
-    use ms_core::physical::CrossingMode;
-    let mode = match engine.crossing_mode() {
-        CrossingMode::Ratio {
-            reason: "对端尺寸未知",
-        } if !conn.display_physical() => CrossingMode::Ratio {
-            reason: "对端版本较旧",
-        },
-        mode => mode,
-    };
+    let mode = engine.crossing_mode();
     if *shown != Some(mode) {
         tracing::info!(target: "mouseshare::app", ?mode, "穿屏换算");
         status.set_crossing_mode(Some(mode));
         *shown = Some(mode);
     }
     // 空间排列按比例画与参考线用的几何（方位等设置变化时也经此刷新）。
-    status.set_physical_layout(engine.layout_snapshot().map(|s| (s, conn.align_guide())));
+    status.set_physical_layout(engine.layout_snapshot());
 }
 
 fn make_platform() -> impl Platform + Clone + Send + 'static {
@@ -327,9 +318,7 @@ pub fn run_until(
         }
     };
     let result = rt.block_on(run_async(&args, &config, running, Arc::clone(&status)));
-    // 先停止运行时中的后台传输任务，随后统一写取消终态，避免任务被 drop 后留下永久进度。
     drop(rt);
-    transfers::center().cancel_active();
     finish_run(result, &status)
 }
 
@@ -389,7 +378,8 @@ pub fn forget_device(fingerprint: &[u8; 32]) -> Result<(), String> {
     let mut trust: TrustStore =
         serde_json::from_slice(&bytes).map_err(|_| "配对记录损坏，请使用忘记全部设备恢复。")?;
     trust.revoke(fingerprint);
-    write_private(&path, &trust.to_bytes()).map_err(|_| "无法保存配对记录。".into())
+    let saved = serde_json::to_vec(&trust).map_err(|_| "无法保存配对记录。")?;
+    write_private(&path, &saved).map_err(|_| "无法保存配对记录。".into())
 }
 
 fn clear_trust_file(path: &Path) -> Result<(), String> {
@@ -529,7 +519,7 @@ async fn run_async(
         .unwrap_or_else(|e| e.into_inner())
         .local_display_name();
     let mut nearby = match crate::nearby::NearbyService::start(
-        &discovery_id(&id),
+        &discovery_id(&id.fingerprint()),
         local_name,
         args.connect.is_none().then_some(port),
         Arc::clone(&status),
@@ -547,7 +537,7 @@ async fn run_async(
     // 只有用户暂停（running=false）才真正退出。这样一端暂停不会永久拖垮对端，且 Wi-Fi
     // 抖动后能自愈（endpoint/identity 在循环外复用，避免端口重绑）。
     let mut attempt: u32 = 0;
-    let mut backoff = Backoff::new();
+    let mut backoff = Backoff::default();
     let mut selected_target = config
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -586,16 +576,18 @@ async fn run_async(
             Ok(None) => break, // 发现等待中收到暂停
             Err(e) => {
                 if running.load(Ordering::Acquire) {
-                    status.set_error("尚未连接。请确认两台电脑在同一局域网、都已启用互控；手动连接时填写对端的 IP，且防火墙允许 UDP 53728。");
+                    status.set_error(match e {
+                        NetError::VersionMismatch => e.to_string(),
+                        _ => "尚未连接。请确认两台电脑在同一局域网、都已启用互控；手动连接时填写对端的 IP，且防火墙允许 UDP 53728。".to_owned(),
+                    });
                 }
                 tracing::warn!(target: "mouseshare::app", error = %e, "建立连接失败，将重试");
                 continue;
             }
         };
         if let Some(expected) = &selected_target
-            && !conn.peer_fingerprint().is_some_and(|fp| {
-                ms_core::topology::DeviceId::from_fingerprint(fp).to_string() == *expected
-            })
+            && ms_core::topology::DeviceId::from_fingerprint(conn.peer_fingerprint()).to_string()
+                != *expected
         {
             conn.close();
             status.set_error("连接到的设备身份与所选设备不符，已拒绝；请检查设备地址或重新配对。");
@@ -635,13 +627,12 @@ async fn run_async(
         }
         status.set_phase(ConnectionPhase::Connecting);
         status.clear_peer_battery_report();
-        if let Some(fp) = conn.peer_fingerprint() {
-            status.set_peer_fingerprint(fp);
-            // 本轮连接固定认证后的身份，断网不能静默换到另一台已配对电脑。
-            if selected_target.is_none() {
-                selected_target =
-                    Some(ms_core::topology::DeviceId::from_fingerprint(fp).to_string());
-            }
+        let peer_fp = conn.peer_fingerprint();
+        status.set_peer_fingerprint(peer_fp);
+        // 本轮连接固定认证后的身份，断网不能静默换到另一台已配对电脑。
+        if selected_target.is_none() {
+            selected_target =
+                Some(ms_core::topology::DeviceId::from_fingerprint(peer_fp).to_string());
         }
         backoff.reset();
         if let Some(service) = nearby.as_mut() {
@@ -673,20 +664,9 @@ async fn run_async(
                 }
             };
 
-        let priority = conn
-            .peer_fingerprint()
-            .is_some_and(|fp| id.fingerprint() < fp);
-        let files_link = Arc::new(crate::xfer::FileLink::new(conn.clone(), files_ep.clone()));
+        let priority = id.fingerprint() < peer_fp;
         match run_session(
-            &conn,
-            &ep,
-            &files_link,
-            &platform,
-            args,
-            config,
-            &running,
-            &status,
-            priority,
+            &conn, &ep, &files_ep, &platform, args, config, &running, &status, priority,
         )
         .await
         {
@@ -694,7 +674,7 @@ async fn run_async(
                 if running.load(Ordering::Acquire) {
                     status.set_error(e.clone());
                 }
-                tracing::warn!(target: "mouseshare::app", reason = ?DisconnectReason::QuicError, error = %e, "会话异常，已执行输入回退");
+                tracing::warn!(target: "mouseshare::app", reason = ?DisconnectReason::ConnectionLost, error = %e, "会话异常，已执行输入回退");
             }
             Ok(()) if running.load(Ordering::Acquire) => {
                 status.set_error("连接已中断，正在重连。请确认另一台电脑仍在运行、已启用互控，并且两台电脑仍在同一局域网。");
@@ -712,8 +692,6 @@ async fn run_async(
             );
             service.set_busy(false);
         }
-        // 网络会话结束后旧传输不应跟随下一次连接继续等待确认。
-        transfers::center().cancel_active();
         status.set_connected(false);
         if running.load(Ordering::Acquire) {
             tracing::warn!(target: "mouseshare::app", "连接断开，自动重连中");
@@ -732,7 +710,7 @@ async fn establish_conn(
     status: &ConnStatus,
     reconnecting: bool,
     selected_target: Option<&str>,
-) -> Result<Option<Conn>, String> {
+) -> Result<Option<Conn>, NetError> {
     status.set_phase(if reconnecting {
         ConnectionPhase::Reconnecting
     } else if args.connect.is_some() {
@@ -746,27 +724,35 @@ async fn establish_conn(
     if let Some(addr) = &args.connect {
         let sa: SocketAddr = addr
             .parse()
-            .map_err(|_| "对端地址格式不正确，请填写 IPv4 或 IPv4:端口。".to_string())?;
+            .map_err(|_| std::io::Error::other("对端地址格式不正确，请填写 IPv4 或 IPv4:端口。"))?;
         tracing::info!(target: "mouseshare::app", addr = %sa, "手动直连对端");
         status.set_peer_address(sa.to_string());
         return tokio::select! {
-            connection = ep.connect(sa) => Ok(Some(connection.map_err(|e| e.to_string())?)),
+            connection = ep.connect(sa) => connection.map(Some),
             _ = wait_for_stop(running) => Ok(None),
         };
     }
     // mDNS 自动发现：常驻广播/浏览由 NearbyService 维护到 status；这里每 300ms 看一次
     // 附近设备快照。device_id 较小的一方主动连接、较大的监听，避免双向连接；同时仍
     // accept（手动 --connect 的对端也能连进来）。正在与他人会话（busy）的设备跳过。
-    let own_id = discovery_id(id);
+    let own_id = discovery_id(&id.fingerprint());
     let known_trust: TrustStore = data_dir()
         .and_then(|p| std::fs::read(p.join("trust.json")).ok())
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default();
     tracing::info!(target: "mouseshare::app", port, "监听中，mDNS 自动发现（同网段另一台开着会自动连）");
+    let mut version_hinted = false;
     let conn = loop {
         let adding = status.adding_device();
         let pair_target = status.pair_target();
-        let candidate = status.nearby().into_iter().find(|peer| {
+        let nearby = status.nearby();
+        // 配对过的电脑就在附近、只是软件版本不同：说清楚要更新，别让人以为是网络问题。
+        if !version_hinted && paired_but_outdated(&nearby, &known_trust) {
+            version_hinted = true;
+            tracing::warn!(target: "mouseshare::app", "附近已配对的电脑版本不同，不能连接");
+            status.set_error(NetError::VersionMismatch.to_string());
+        }
+        let candidate = nearby.into_iter().find(|peer| {
             should_dial(
                 peer,
                 &own_id,
@@ -791,11 +777,11 @@ async fn establish_conn(
                 connection = ep.connect(sa) => connection,
                 _ = wait_for_stop(running) => return Ok(None),
             };
-            break connection.map_err(|e| e.to_string())?;
+            break connection?;
         }
         tokio::select! {
             accepted = ep.accept() => {
-                let conn = accepted.ok_or("endpoint 已关闭")?.map_err(|e| e.to_string())?;
+                let conn = accepted.ok_or_else(|| std::io::Error::other("连接端口已关闭"))??;
                 // 上一轮会话残留的文件专用连接不能当成新的主连接。
                 if conn.is_file_link() {
                     conn.close();
@@ -814,8 +800,15 @@ async fn establish_conn(
     Ok(Some(conn))
 }
 
+/// 附近有没有配对过、但软件版本不同的电脑。
+fn paired_but_outdated(nearby: &[ms_net::PeerInfo], trust: &TrustStore) -> bool {
+    nearby.iter().any(|peer| {
+        peer.proto_ver != ms_proto::PROTO_VER && trust.contains_discovery_id(&peer.device_id)
+    })
+}
+
 /// 是否主动连接这台附近设备（纯函数，可单测）。
-/// - 使用中（busy）或设备号不小于本机的不主动连（对方会来连，避免双向连接）；
+/// - 使用中（busy）、版本不同或设备号不大于本机的不主动连（对方会来连，避免双向连接）；
 /// - 用户点了「配对」：只连那一台未配对设备；
 /// - 旧「添加设备」模式：连任意未配对设备；
 /// - 平时：已有配对记录时只连已配对设备，不反复撞未配对设备的配对拒绝；
@@ -829,7 +822,7 @@ fn should_dial(
     selected_target: Option<&str>,
     trust: &TrustStore,
 ) -> bool {
-    if peer.busy || own_id >= peer.device_id.as_str() {
+    if peer.busy || peer.proto_ver != ms_proto::PROTO_VER || own_id >= peer.device_id.as_str() {
         return false;
     }
     let known = trust.contains_discovery_id(&peer.device_id);
@@ -839,14 +832,6 @@ fn should_dial(
         None => known || trust.is_empty(),
     };
     wanted && selected_target.is_none_or(|target| target.starts_with(&peer.device_id))
-}
-
-/// 广播用的设备号：身份指纹前 16 字节 hex（≤63 字节符合 DNS label；稳定唯一）。
-fn discovery_id(id: &Identity) -> String {
-    id.fingerprint()[..16]
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
 }
 
 async fn wait_for_stop(running: &AtomicBool) {
@@ -884,7 +869,6 @@ async fn handshake_step<T>(
 }
 
 /// 信任判定（纯函数，可单测）：验收标准 6「未配对设备连接被拒绝」。
-/// - 取不到对端指纹（mTLS 异常）→ 拒绝：无法固定身份就不能建会话；
 /// - 对端指纹 = 本机指纹 → 放行：TLS 验签已证明对方持有本机私钥，即本机双实例
 ///   回环调试（--loopback / T-702 浸泡，两实例共享身份文件），无冒充可能；
 /// - 信任列表为空（全新安装）→ 进入首次配对（GUI 必须核对两端一致）；
@@ -897,21 +881,17 @@ enum TrustDecision {
     Trusted,
     /// 全新安装首次配对：TOFU 信任并持久化。
     FirstPair,
-    /// 拒绝建会话（陌生指纹 / 无指纹）。
+    /// 拒绝建会话（陌生指纹）。
     Rejected,
 }
 
-fn decide_trust(
-    peer_fp: Option<&[u8; 32]>,
-    own_fp: &[u8; 32],
-    trust: &TrustStore,
-) -> TrustDecision {
-    match peer_fp {
-        None => TrustDecision::Rejected,
-        Some(fp) if fp == own_fp => TrustDecision::Trusted,
-        Some(fp) if trust.is_trusted(fp) => TrustDecision::Trusted,
-        Some(_) if trust.is_empty() => TrustDecision::FirstPair,
-        Some(_) => TrustDecision::Rejected,
+fn decide_trust(peer_fp: &[u8; 32], own_fp: &[u8; 32], trust: &TrustStore) -> TrustDecision {
+    if peer_fp == own_fp || trust.is_trusted(peer_fp) {
+        TrustDecision::Trusted
+    } else if trust.is_empty() {
+        TrustDecision::FirstPair
+    } else {
+        TrustDecision::Rejected
     }
 }
 
@@ -931,12 +911,11 @@ async fn check_trust(
         Some(Err(error)) if error.kind() != std::io::ErrorKind::NotFound => {
             return Err("无法读取配对记录，已停止连接。".into());
         }
-        _ => TrustStore::new(),
+        _ => TrustStore::default(),
     };
     let peer_fp = conn.peer_fingerprint();
-    let mut decision = decide_trust(peer_fp.as_ref(), &id.fingerprint(), &trust);
+    let mut decision = decide_trust(&peer_fp, &id.fingerprint(), &trust);
     if decision == TrustDecision::Rejected
-        && peer_fp.is_some()
         && status.pairing_confirmation_required()
         && status.adding_device()
     {
@@ -952,16 +931,14 @@ async fn check_trust(
             Ok(true)
         }
         TrustDecision::FirstPair => {
-            // 等待期间 QUIC 使用既有 3s keepalive；旧端的 ScreenInfo 接收没有人工确认
-            // 超时，不需改协议、消息编号或降低 TLS 证书校验要求。
-            let sas = conn.compute_sas(&id.fingerprint());
+            let sas = conn.pairing_code();
             if status.pairing_confirmation_required() {
                 let Some(sas) = sas else {
                     status.set_error("无法生成配对码，请重新连接后再试。");
                     return Err("TLS 配对码生成失败".to_owned());
                 };
                 status.begin_pairing(PairingRequest {
-                    sas,
+                    sas: sas.to_owned(),
                     address: conn.remote_addr().to_string(),
                 });
                 let decision = wait_for_pairing(conn, running, status).await;
@@ -989,15 +966,15 @@ async fn check_trust(
             } else if status.headless_first_pair_allowed() {
                 tracing::info!(
                     target: "mouseshare::app",
-                    sas = sas.as_deref().unwrap_or("<无>"),
+                    sas = sas.unwrap_or("<无>"),
                     "已按 --trust-first-peer 信任首个对端（请核对两端配对码一致）"
                 );
             } else {
-                let first_time = peer_fp.is_none_or(|fp| rejected_logged.insert(fp));
+                let first_time = rejected_logged.insert(peer_fp);
                 if first_time {
                     tracing::warn!(
                         target: "mouseshare::app",
-                        sas = sas.as_deref().unwrap_or("<无>"),
+                        sas = sas.unwrap_or("<无>"),
                         peer = %conn.remote_addr(),
                         "无头模式默认不自动信任首个对端：核对两端配对码一致后，加 --trust-first-peer 重新启动以保存配对"
                     );
@@ -1010,14 +987,12 @@ async fn check_trust(
             if !running.load(Ordering::Acquire) {
                 return Ok(false);
             }
-            if let Some(fp) = peer_fp {
-                trust.trust(&fp);
-            }
+            trust.trust(&peer_fp);
             if let Some(p) = trust_path {
                 let saved = p
                     .parent()
                     .map_or(Ok(()), std::fs::create_dir_all)
-                    .and_then(|()| write_private(p, &trust.to_bytes()));
+                    .and_then(|()| write_private(p, &serde_json::to_vec(&trust)?));
                 if let Err(error) = saved {
                     status.set_error("无法保存配对信息，请检查软件配置目录的写入权限后重新连接。");
                     return Err(format!("写入配对信任列表失败: {error}"));
@@ -1027,18 +1002,13 @@ async fn check_trust(
             Ok(true)
         }
         TrustDecision::Rejected => {
-            let fp_hex =
-                peer_fp.map(|fp| ms_core::topology::DeviceId::from_fingerprint(fp).to_string());
-            let first_time = match peer_fp {
-                Some(fp) => rejected_logged.insert(fp),
-                None => true,
-            };
+            let first_time = rejected_logged.insert(peer_fp);
             if first_time {
                 tracing::warn!(
                     target: "mouseshare::app",
                     reason = ?DisconnectReason::AuthRejected,
                     peer = %conn.remote_addr(),
-                    fp = fp_hex.as_deref().unwrap_or("<无指纹>"),
+                    fp = %ms_core::topology::DeviceId::from_fingerprint(peer_fp),
                     "拒绝未配对设备（验收标准 6）：本机已有信任对端，陌生设备不可混入；如需换机请先从设置解除配对"
                 );
             } else {
@@ -1134,7 +1104,7 @@ use daemon_input::*;
 async fn run_session<P: Platform + Clone + Send + 'static>(
     conn: &Conn,
     ep: &Endpoint,
-    files_link: &Arc<crate::xfer::FileLink>,
+    files_ep: &Option<Arc<FilesEndpoint>>,
     platform: &P,
     args: &Args,
     config: &Arc<Mutex<Config>>,
@@ -1172,7 +1142,7 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
     )
     .await;
     tracing::info!(target: "mouseshare::app", w = own.w, h = own.h, "本机屏幕");
-    // 坐标单位/逻辑像素（Windows 为 DPI/96，Mac 为 1）。旧版本对端忽略该字段，不影响兼容。
+    // 坐标单位/逻辑像素（Windows 为 DPI/96，Mac 为 1）。
     let own_scale = platform
         .screen_info()
         .map(|mut s| s.coordinate_scale())
@@ -1192,7 +1162,7 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
         tracing::warn!(target: "mouseshare::app", %error, "设置输入流优先级失败，继续使用默认优先级");
     }
 
-    // 本机各显示器物理尺寸（F-1067）：日志逐块记下，供穿屏按毫米换算并发给 v11 对端。
+    // 本机各显示器物理尺寸（F-1067）：日志逐块记下，供穿屏按毫米换算并发给对端。
     let own_monitors = own_physical_monitors(platform);
     // 交换屏幕尺寸（FR-203：用对端真实尺寸按比例映射）。先发以解开 accept 互等。
     let screen_message = Msg::from(ms_proto::ScreenInfo {
@@ -1210,30 +1180,16 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
         return Ok(());
     };
     sent?;
-    // v3：紧随 ScreenInfo 报告本机机型（对端首条仍是 ScreenInfo，顺序由可靠流保证）。
-    if conn.device_info() {
-        let local = tokio::task::spawn_blocking(crate::device_model::local_or_detect)
-            .await
-            .map_err(|e| e.to_string())?;
-        let info = Msg::from(local.to_wire());
-        let Some(sent) = handshake_step(send_bounded(&mut send_stream, &info), running).await?
-        else {
-            return Ok(());
-        };
-        sent?;
-    }
-    // v9：报上本机操作系统（对端据此判断同系统组合）。
-    if conn.platform_info() {
-        let info = Msg::from(ms_proto::PlatformInfo { os: LOCAL_OS });
-        let Some(sent) = handshake_step(send_bounded(&mut send_stream, &info), running).await?
-        else {
-            return Ok(());
-        };
-        sent?;
-    }
-    // v11：报上本机各显示器的像素矩形与毫米尺寸（F-1067）。
-    if conn.display_physical() {
-        let info = Msg::from(ms_proto::DisplayPhysical {
+    // 接着报上本机的机型、系统、显示器尺寸、电量和名字；顺序由可靠流保证。
+    let model = tokio::task::spawn_blocking(crate::device_model::local_or_detect)
+        .await
+        .map_err(|e| e.to_string())?;
+    // 局域网组播不通时，对端只能从这里知道本机电量。
+    let mut battery_sent = crate::battery::wire_report();
+    let mut greeting = vec![
+        Msg::from(model.to_wire()),
+        Msg::from(ms_proto::PlatformInfo { os: LOCAL_OS }),
+        Msg::from(ms_proto::DisplayPhysical {
             monitors: own_monitors
                 .iter()
                 .take(ms_proto::MAX_PHYSICAL_MONITORS)
@@ -1248,69 +1204,39 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
                     height_mm: m.height_mm as f32,
                 })
                 .collect(),
-        });
-        let Some(sent) = handshake_step(send_bounded(&mut send_stream, &info), running).await?
+        }),
+        Msg::from(battery_sent.clone()),
+    ];
+    // 连接时发的就是最新名字，之前排队未发的作废。
+    let _ = status.take_name_outbox();
+    {
+        let cfg = config.lock().unwrap_or_else(|e| e.into_inner());
+        greeting.push(Msg::from(ms_proto::DeviceName {
+            name: crate::devices::sanitize_device_name(&cfg.local_display_name()),
+            yours: false,
+        }));
+        // 本机离线时给对方改过名的，把新名字推过去。
+        let peer_id = ms_core::topology::DeviceId::from_fingerprint(conn.peer_fingerprint());
+        if let Some(record) = cfg
+            .devices
+            .records
+            .iter()
+            .find(|r| r.id() == Ok(peer_id) && r.name_pending)
+        {
+            greeting.push(Msg::from(ms_proto::DeviceName {
+                name: crate::devices::sanitize_device_name(&record.name),
+                yours: true,
+            }));
+        }
+    }
+    for message in &greeting {
+        let Some(sent) = handshake_step(send_bounded(&mut send_stream, message), running).await?
         else {
             return Ok(());
         };
         sent?;
     }
-    // v13：报上本机与无线外设电量（局域网组播不通时 mDNS 广播到不了对端）。
-    let mut battery_sent = None;
-    if conn.peripheral_battery() {
-        let report = crate::battery::wire_report();
-        let msg = Msg::from(report.clone());
-        let Some(sent) = handshake_step(send_bounded(&mut send_stream, &msg), running).await?
-        else {
-            return Ok(());
-        };
-        match sent {
-            Ok(()) => {
-                tracing::info!(target: "mouseshare::app", own = ?report.own, count = report.items.len(), "电量：已经连接发给对端");
-                battery_sent = Some(report);
-            }
-            Err(e) => {
-                tracing::warn!(target: "mouseshare::app", error = %e, "电量：经连接发给对端失败");
-                return Err(e);
-            }
-        }
-    }
-    // v4：报上本机名字；本机离线时给对方改过名的，先把新名字推过去。
-    // 连接时发的就是最新状态，之前排队未发的作废。
-    let _ = status.take_name_outbox();
-    if conn.name_sync() {
-        let (own_name, pending_rename) = {
-            let cfg = config.lock().unwrap_or_else(|e| e.into_inner());
-            let pending = conn.peer_fingerprint().and_then(|fp| {
-                let id = ms_core::topology::DeviceId::from_fingerprint(fp);
-                cfg.devices
-                    .records
-                    .iter()
-                    .find(|r| r.id() == Ok(id) && r.name_pending)
-                    .map(|r| r.name.clone())
-            });
-            (cfg.local_display_name(), pending)
-        };
-        let mut messages = vec![ms_proto::DeviceName {
-            name: crate::devices::sanitize_device_name(&own_name),
-            yours: false,
-        }];
-        if let Some(name) = pending_rename {
-            messages.push(ms_proto::DeviceName {
-                name: crate::devices::sanitize_device_name(&name),
-                yours: true,
-            });
-        }
-        for message in messages {
-            let message = Msg::from(message);
-            let Some(sent) =
-                handshake_step(send_bounded(&mut send_stream, &message), running).await?
-            else {
-                return Ok(());
-            };
-            sent?;
-        }
-    }
+    tracing::info!(target: "mouseshare::app", own = ?battery_sent.own, count = battery_sent.items.len(), "电量：已经连接发给对端");
 
     let peer_fallback = Rect {
         x: 0.0,
@@ -1361,7 +1287,7 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
     };
     tracing::info!(target: "mouseshare::app", w = peer.w, h = peer.h, "对端屏幕");
     // 引擎设置从共享配置取初值并应用（方位/从属/滚轮/修饰键），运行期可热更新（见主循环）。
-    // 对端报告的操作系统（v9+）：同系统组合据此调整修饰键与发起权。
+    // 对端报告的操作系统：同系统组合据此调整修饰键与发起权。
     let mut peer_os: Option<u8> = None;
     let mut live = LiveSettings::from_config(config, peer_os);
     let mut engine = Engine::new(
@@ -1376,19 +1302,13 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
     engine.set_own_physical(own_monitors.clone());
     let mut crossing_shown = None;
     let (mut guide_sending, mut guide_showing) = (false, false);
-    // 电量报告：每 5 秒对比一次缓存，变了才发（v13）。
+    // 电量报告：每 5 秒对比一次缓存，变了才发。
     let mut battery_check = std::time::Instant::now();
-    report_crossing_mode(&engine, conn, status, &mut crossing_shown);
+    report_crossing_mode(&engine, status, &mut crossing_shown);
     engine.set_collision_priority(collision_priority);
     engine.set_motion_scale(ms_core::engine::cross_scale(own_scale, peer_scale));
-    // 两端均为新版（ALPN v2）时，悬停移动走不可靠数据报：Wi-Fi 丢包只丢中间轨迹点，
-    // 不再因可靠流重传阻塞后续移动；拖动与其他消息仍走可靠流。
-    let motion_datagrams = conn.motion_datagrams();
-    engine.set_datagram_motion(motion_datagrams);
-    let mut datagrams_open = motion_datagrams;
-    let mut sender = InputSender::new(send_stream, conn.clone(), motion_datagrams);
-    tracing::info!(target: "mouseshare::app", motion_datagrams, protocol = conn.protocol_version(), "鼠标移动通道");
-    tracing::info!(target: "mouseshare::app", move_stamps = conn.move_stamps(), "移动消息带发送时刻（单程延迟统计）");
+    let mut datagrams_open = true;
+    let mut sender = InputSender::new(send_stream, conn.clone());
     tracing::info!(
         target: "mouseshare::app",
         own_scale, peer_scale, motion_scale = engine.motion_scale(),
@@ -1406,38 +1326,11 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
         "引擎设置已应用（设置界面改动即时生效）"
     );
 
-    // 文件传输（T-504，FR-501~505）：默认开启。复制文件后切换控制权即发往对端接收目录。
-    let file_transfer = !args.no_clipboard;
-    // 跨屏拖放（T-508）源端状态机：识别拖着文件穿过边缘。
+    // 拖放的状态机：看出用户拖着文件穿过了边缘。
     let mut drag_tracker = crate::drag::DragTracker::new(platform.drag());
-    // 拖放文件落地后：在文件管理器里选中 / 桌面摆到松手处（阻塞线程，尽力而为）。
-    {
-        // 钩子须 Sync：平台句柄只需 Send，用互斥锁包一层，每次克隆出来再交给阻塞线程。
-        let platform = Mutex::new(platform.clone());
-        crate::xfer::set_after_drop_hook(Some(Box::new(move |path, target, index| {
-            let platform = platform.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            tokio::task::spawn_blocking(move || platform.drag().after_drop(&path, &target, index));
-        })));
-    }
-    if file_transfer {
-        xfer::spawn_stale_cleanup();
-        tracing::info!(target: "mouseshare::app", "文件传输已启用：复制文件后切换控制权即发往对端「下载/MouseShare」");
-    }
-
-    // 剪贴板同步（T-405，FR-401~405）：控制权切换时经独立流同步，与键鼠流隔离。
-    // 接收任务必须在控制流已 accept（上面 recv_stream）之后启动，避免抢走控制流。
-    let clip_state = clip::shared_state(!args.no_clipboard);
-    let mut clip_read: Option<Box<dyn ClipboardAccess>> = None;
-    if args.no_clipboard {
-        tracing::info!(target: "mouseshare::app", "剪贴板同步已关闭（--no-clipboard）");
-    } else {
-        match platform.clipboard() {
-            Ok(c) => clip_read = Some(c),
-            Err(e) => {
-                tracing::warn!(target: "mouseshare::app", error = %e, "剪贴板读句柄不可用，已禁用同步")
-            }
-        }
-    }
+    // 要在上面取走控制流之后：之后对端再开的流都归它收。
+    let share = start_share(conn, ep, files_ep, platform, args);
+    let file_transfer = share.is_some();
 
     // 捕获 → tokio 通道。丢弃计数（T-613 取证）：通道满时 try_send 静默丢事件，
     // 原子自增无堆分配无锁，符合热路径红线（DEVELOPMENT §6.2）。
@@ -1466,29 +1359,6 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
         )
         .map_err(|e| format!("启动捕获失败: {e}（macOS 需辅助功能授权）"))?;
 
-    let receiver_handle = if !args.no_clipboard {
-        match clip::spawn_receiver(conn.clone(), platform, clip_state.clone(), running.clone()) {
-            Ok(handle) => Some(handle),
-            Err(error) => {
-                tracing::warn!(target: "mouseshare::app", %error, "剪贴板接收不可用");
-                None
-            }
-        }
-    } else {
-        None
-    };
-    // 会话期间接受对端拨入的文件专用连接（v5），与主连接共享剪贴板去重状态，
-    // 收到的文件同样写回剪贴板且不会回弹。会话结束时连同其接收任务一起中止。
-    let file_link_acceptor = (!args.no_clipboard).then(|| {
-        spawn_file_link_acceptor(
-            ep.clone(),
-            conn.peer_fingerprint(),
-            platform.clone(),
-            clip_state.clone(),
-            running.clone(),
-        )
-    });
-
     tracing::info!(target: "mouseshare::app", side = %args.side, "MouseShare 运行中：鼠标移到该侧边缘即可穿越到对端");
     // 连接质量：标记已连，初始记一次 RTT（供托盘显示，FR-606）
     status.set_screens(crate::status::ScreenPair {
@@ -1502,7 +1372,7 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
     let mut hb = tokio::time::interval(std::time::Duration::from_secs(1));
     hb.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut seq = 0u32;
-    let mut heartbeat = HeartbeatTracker::new();
+    let mut heartbeat = Heartbeat::default();
     let mut control_poll = tokio::time::interval(std::time::Duration::from_millis(50));
     let mut previous_drops = 0;
     let mut previous_motion_drops = 0;
@@ -1539,7 +1409,7 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
     let mut landed = false;
     let session_result: Result<(), String> = async {
     while running.load(Ordering::Acquire) {
-        if engine.state() != ms_core::control::ControlState::Controlled {
+        if engine.state() != ControlState::Controlled {
             peer_carry = None;
         }
         let badge = drag_tracker.awaiting_files().or(peer_carry);
@@ -1559,20 +1429,18 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
                 sender.settle(&mut input_stats).await?;
             }
             r = conn.recv_datagram(), if datagrams_open => {
-                match r.map(split_stamp) {
-                    Ok((Msg::MouseMove(first), first_stamp)) => {
+                match r {
+                    Ok(Msg::MouseMove(first)) => {
                         // 只注入已到达移动中的最新一帧，丢弃排队的过时轨迹点。
                         let mut latest = first;
-                        let mut latest_stamp = first_stamp;
                         let mut drained = 0u64;
                         while drained < MAX_SEND_COALESCE as u64 {
                             match tokio::time::timeout(std::time::Duration::ZERO, conn.recv_datagram()).await {
                                 Ok(Ok(message)) => {
-                                    if let (Msg::MouseMove(next), stamp) = split_stamp(message)
+                                    if let Msg::MouseMove(next) = message
                                         && seq_newer(next.seq, latest.seq)
                                     {
                                         latest = next;
-                                        latest_stamp = stamp;
                                     }
                                     drained += 1;
                                 }
@@ -1581,11 +1449,11 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
                         }
                         input_stats.merged = input_stats.merged.saturating_add(drained);
                         input_stats.received_moves = input_stats.received_moves.saturating_add(drained + 1);
-                        input_stats.note_peer_motion(latest.seq, latest_stamp);
+                        input_stats.note_peer_motion(latest.seq, latest.sent_us);
                         let out = engine.feed_peer(Msg::MouseMove(latest));
                         apply(out, &mut capture, &mut inject, &mut sender, &mut key_stats, &mut input_stats, status).await?;
                     }
-                    Ok((other, _)) => {
+                    Ok(other) => {
                         tracing::debug!(target: "mouseshare::app", ?other, "忽略非移动数据报");
                     }
                     // 连接关闭时数据报读取失败；断连由 wait_closed 分支统一处理。
@@ -1595,25 +1463,21 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
             _ = control_poll.tick() => {
                 if !running.load(Ordering::Acquire) { break; }
                 capture.check_health().map_err(|e| format!("捕获已停止（TapDisabledLoop/HookLost）：{e}"))?;
-                // 空间排列拖动中的参考线：每 50ms 只发最新一条，对端 v12+ 才发（F-1067 二期）。
-                if let Some(guide) = status.take_align_guide()
-                    && conn.align_guide()
-                {
+                // 空间排列拖动中的参考线：每 50ms 只发最新一条（F-1067 二期）。
+                if let Some(guide) = status.take_align_guide() {
                     if guide_sending != guide.on {
                         tracing::info!(target: "mouseshare::app", on = guide.on, ratio = guide.ratio, "对齐参考线：发给对端");
                         guide_sending = guide.on;
                     }
                     sender.send(&Msg::from(guide), &mut input_stats).await?;
                 }
-                if conn.peripheral_battery()
-                    && battery_check.elapsed() >= std::time::Duration::from_secs(5)
-                {
+                if battery_check.elapsed() >= std::time::Duration::from_secs(5) {
                     battery_check = std::time::Instant::now();
                     let report = crate::battery::wire_report();
-                    if battery_sent.as_ref() != Some(&report) {
+                    if battery_sent != report {
                         tracing::info!(target: "mouseshare::app", own = ?report.own, count = report.items.len(), "电量：读数变化，发给对端");
                         sender.send(&Msg::from(report.clone()), &mut input_stats).await?;
-                        battery_sent = Some(report);
+                        battery_sent = report;
                     }
                 }
                 if let Some(locked) = status.take_lock_request() {
@@ -1625,8 +1489,10 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
                 }
                 // Phase 3：零拷贝文件中转架（File Shelf）一键直传对端队列。
                 let shelf_files = status.take_shelf_send();
-                if !shelf_files.is_empty() && file_transfer {
-                    xfer::spawn_send(files_link, shelf_files);
+                if let Some(share) = &share
+                    && !shelf_files.is_empty()
+                {
+                    share.send(shelf_files);
                 }
                 // 自动锁定：手机连没连着每轮都看，前台应用约每 700ms 看一次。
                 if auto_lock_ticks.is_multiple_of(14) {
@@ -1678,7 +1544,7 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
                 }
             }
             _ = conn.wait_closed() => {
-                tracing::warn!(target: "mouseshare::app", reason = ?DisconnectReason::QuicError, "连接断开");
+                tracing::warn!(target: "mouseshare::app", reason = ?DisconnectReason::ConnectionLost, "连接断开");
                 status.inc_disconnect();
                 break;
             }
@@ -1693,10 +1559,8 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
                 seq = seq.wrapping_add(1);
                 sender.send(&Msg::from(Ping { seq, t0: 0 }), &mut input_stats).await?;
                 // 界面排队的名称同步（本机改名 / 给对方改名），随心跳发出。
-                if conn.name_sync() {
-                    for message in status.take_name_outbox() {
-                        sender.send(&Msg::from(message), &mut input_stats).await?;
-                    }
+                for message in status.take_name_outbox() {
+                    sender.send(&Msg::from(message), &mut input_stats).await?;
                 }
                 screen_tick += 1;
                 input_stats.rtt.record(conn.rtt());
@@ -1724,7 +1588,7 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
                         capsule_tracker.reset();
                     }
                     live = cur;
-                    report_crossing_mode(&engine, conn, status, &mut crossing_shown);
+                    report_crossing_mode(&engine, status, &mut crossing_shown);
                     tracing::info!(
                         target: "mouseshare::app",
                         side = ?live.side, no_takeover = live.no_takeover,
@@ -1772,7 +1636,7 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
                 let prev = engine.state();
                 let was_locked = engine.local_locked();
                 if let InputEvent::Key { key, down } = ev
-                    && prev == ms_core::control::ControlState::Local
+                    && prev == ControlState::Local
                     && let Some(binding) = live.capsule_shortcut
                     && capsule_tracker.update(key.0, down, binding)
                 {
@@ -1832,45 +1696,55 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
                     status.set_control_state(now);
                     drag_tracker.on_transition(prev, now);
                 }
-                clip::on_transition(prev, now, conn, files_link, clip_read.as_mut(), &clip_state, file_transfer);
-                // 刚带着文件进入对端：让对端在光标旁显示文件图标。
-                if let Some(files) = drag_tracker.take_carry_started()
-                    && conn.drag_feedback()
+                if let Some(share) = &share
+                    && cursor_left(prev, now)
                 {
+                    share.cursor_left();
+                }
+                // 刚带着文件进入对端：让对端在光标旁显示文件图标。
+                if let Some(files) = drag_tracker.take_carry_started() {
                     sender.send(&Msg::from(ms_proto::DragCarry { files }), &mut input_stats).await?;
                 }
                 // 在对端松手：左键抬起已随上面的 apply 发出，再告知落点并发送文件。
                 match dropped {
                     Some(crate::drag::LocalOutcome::Drop(files)) => {
-                        send_drag_drop(conn, files_link, &mut sender, &mut input_stats, files).await?;
+                        // 先告诉对端是哪几个文件，它才来得及问光标下面是哪个文件夹。
+                        let files: Vec<_> = files.into_iter().map(|path| (path, uuid::Uuid::new_v4())).collect();
+                        let ids = files.iter().map(|(_, id)| *id).collect();
+                        sender.send(&Msg::from(ms_proto::DragDrop { files: ids }), &mut input_stats).await?;
+                        if let Some(share) = &share {
+                            share.send_dropped(files);
+                        }
                     }
                     Some(crate::drag::LocalOutcome::Pull(ids)) => {
                         // 对端暂存的拖放文件在本机松手：先登记并解析落点，再请对端发送。
                         landed = true;
-                        resolve_drop_here(platform, ids.clone());
+                        if let Some(share) = &share {
+                            share.drop_here(ids.clone());
+                        }
                         sender.send(&Msg::from(ms_proto::DragPull { files: ids }), &mut input_stats).await?;
                     }
                     None => {}
                 }
             }
-            r = receiver.recv(engine.peer_motion_sequence(), engine.state() == ms_core::control::ControlState::Controlled) => {
+            r = receiver.recv(engine.peer_motion_sequence(), engine.state() == ControlState::Controlled) => {
                 let r = r.map(|received| received.map(|received| {
                     if let Msg::MouseMove(motion) = &received.message {
                         input_stats.merged = input_stats.merged.saturating_add(received.coalesced);
                         input_stats.received_moves = input_stats.received_moves.saturating_add(received.coalesced + 1);
-                        input_stats.note_peer_motion(motion.seq, received.sent_us);
+                        input_stats.note_peer_motion(motion.seq, motion.sent_us);
                     }
                     received.message
                 }));
                 // F-1079：对端发来的任何消息都证明连接活着，不只认 Pong。
                 if matches!(r, Ok(Some(_))) {
-                    heartbeat.on_alive();
+                    heartbeat.alive();
                 }
                 match r {
                     Ok(Some(Msg::Ping(p))) => {
                         sender.send(&Msg::from(Pong { seq: p.seq, t0: p.t0 }), &mut input_stats).await?;
                     }
-                    Ok(Some(Msg::Pong(_))) => heartbeat.on_pong(),
+                    Ok(Some(Msg::Pong(_))) => {}
                     Ok(Some(Msg::Suspend(_))) => {
                         tracing::info!(target: "mouseshare::app", reason = ?DisconnectReason::PeerSuspend, "对端睡眠");
                         break;
@@ -1882,8 +1756,8 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
                             tracing::info!(target: "mouseshare::app", %name, yours = message.yours, "名称同步");
                             if message.yours {
                                 status.request_local_rename(name);
-                            } else if let Some(fp) = conn.peer_fingerprint() {
-                                status.report_peer_name(fp, name);
+                            } else {
+                                status.report_peer_name(conn.peer_fingerprint(), name);
                             }
                         }
                     }
@@ -1891,7 +1765,9 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
                         // 对端拖着文件在本机松手：先登记，再在阻塞线程上求光标下的文件夹。
                         peer_carry = None;
                         landed = true;
-                        resolve_drop_here(platform, drop.files);
+                        if let Some(share) = &share {
+                            share.drop_here(drop.files);
+                        }
                     }
                     Ok(Some(Msg::DragCarry(carry))) => {
                         peer_carry = (carry.files > 0).then_some(carry.files);
@@ -1903,8 +1779,8 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
                     Ok(Some(Msg::DragPull(pull))) => {
                         let files = drag_tracker.take_held(&pull.files);
                         tracing::info!(target: "mouseshare::clip", files = files.len(), "对端已松手，发送暂存的拖放文件");
-                        if !files.is_empty() {
-                            crate::xfer::spawn_send_with_ids(files_link, files);
+                        if let Some(share) = &share {
+                            share.send_dropped(files);
                         }
                     }
                     Ok(Some(Msg::PlatformInfo(info))) => {
@@ -1933,16 +1809,12 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
                     }
                     Ok(Some(Msg::PeripheralBattery(report))) => {
                         let (own, items) = crate::battery::from_wire(&report);
-                        if let Some(fp) = status.peer_fingerprint() {
-                            tracing::info!(target: "mouseshare::app", own = ?own, count = items.len(), "电量：收到对端报告");
-                            status.set_peer_battery_report(crate::status::PeerBatteryReport {
-                                fingerprint_hex: fp.iter().map(|b| format!("{b:02x}")).collect(),
-                                own,
-                                items,
-                            });
-                        } else {
-                            tracing::warn!(target: "mouseshare::app", "电量：收到对端报告但对端指纹未知，忽略");
-                        }
+                        tracing::info!(target: "mouseshare::app", own = ?own, count = items.len(), "电量：收到对端报告");
+                        status.set_peer_battery_report(crate::status::PeerBatteryReport {
+                            fingerprint_hex: ms_core::topology::DeviceId::from_fingerprint(conn.peer_fingerprint()).to_string(),
+                            own,
+                            items,
+                        });
                     }
                     Ok(Some(Msg::DisplayPhysical(info))) => {
                         let monitors = info
@@ -1959,23 +1831,20 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
                             tracing::info!(target: "mouseshare::app", rect = ?m.rect, width_mm = m.width_mm, height_mm = m.height_mm, "对端显示器物理尺寸");
                         }
                         engine.set_peer_physical(monitors);
-                        report_crossing_mode(&engine, conn, status, &mut crossing_shown);
+                        report_crossing_mode(&engine, status, &mut crossing_shown);
                     }
                     Ok(Some(Msg::DeviceInfo(info))) => {
                         let model = crate::device_model::DeviceModel::from_wire(&info);
                         tracing::info!(target: "mouseshare::app", name = %model.name, form = ?model.form, "对端机型");
-                        if let Some(fp) = conn.peer_fingerprint() {
-                            status.set_peer_model(fp, model);
-                        }
+                        status.set_peer_model(conn.peer_fingerprint(), model);
                     }
                     Ok(Some(msg)) => {
                         if matches!(msg, Msg::KeyEvent(_)) {
                             key_stats.recv += 1;
                         }
                         // 被控端拖着文件被收回控制：须在 ReleaseAll 注入左键抬起之前取消本机拖放，
-                        // 否则文件会落在本机屏幕边缘。只对支持暂存的对端（v7）启用。
+                        // 否则文件会落在本机屏幕边缘。
                         if file_transfer
-                            && conn.drag_hold()
                             && let Some(ids) = drag_tracker.on_peer_message(&msg, engine.state())
                         {
                             // 接收窗口会自己抬起拖住的左键：别让随后的 ReleaseAll 先把文件放在本机屏幕边缘。
@@ -1992,7 +1861,11 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
                             status.set_control_state(now);
                             drag_tracker.on_transition(prev, now);
                         }
-                        clip::on_transition(prev, now, conn, files_link, clip_read.as_mut(), &clip_state, file_transfer);
+                        if let Some(share) = &share
+                            && cursor_left(prev, now)
+                        {
+                            share.cursor_left();
+                        }
                     }
                     _ => {
                         tracing::warn!(target: "mouseshare::app", reason = ?DisconnectReason::PeerShutdown, "接收流结束");
@@ -2018,18 +1891,7 @@ async fn run_session<P: Platform + Clone + Send + 'static>(
     }
     input_stats.report(conn);
     conn.close();
-    if let Some(handle) = file_link_acceptor {
-        handle.abort();
-        let _ = handle.await;
-    }
-    if let Some(mut handle) = receiver_handle
-        && tokio::time::timeout(std::time::Duration::from_secs(1), &mut handle)
-            .await
-            .is_err()
-    {
-        handle.abort();
-        let _ = handle.await;
-    }
+    drop(share);
     status.set_connected(false);
     status.set_peer_os(None);
     status.set_crossing_mode(None);
@@ -2062,92 +1924,69 @@ async fn send_measured(
     result
 }
 
-/// 拖放文件将落在本机光标处：立即登记（文件先到也会等待），再在阻塞线程上求光标下
-/// 的文件夹（Windows 资源管理器 / 桌面；解析不到落默认接收目录）。
-fn resolve_drop_here<P: Platform + Clone + Send + 'static>(platform: &P, ids: Vec<uuid::Uuid>) {
-    crate::xfer::begin_drop(&ids);
-    let platform = platform.clone();
-    tokio::spawn(async move {
-        let target = tokio::task::spawn_blocking(move || platform.drag().drop_target_at_cursor())
-            .await
-            .ok()
-            .flatten();
-        tracing::info!(
-            target: "mouseshare::clip",
-            files = ids.len(),
-            folder = ?target.as_ref().map(|t| &t.folder),
-            kind = ?target.as_ref().map(|t| t.kind),
-            "跨屏拖放落点"
-        );
-        crate::xfer::finish_drop(&ids, target);
-    });
+/// 光标是不是刚离开本机：从本机推去对端，或对端的光标从本机走了。
+fn cursor_left(prev: ControlState, now: ControlState) -> bool {
+    prev != now && (prev == ControlState::Controlled || now == ControlState::Remote)
 }
 
-/// 在对端松手交出拖着的文件：对端支持拖放（v6）时先发 DragDrop 告知文件 id，
-/// 再按同一批 id 发文件，对端落到光标下的文件夹；旧版对端按粘贴式落到接收目录。
-async fn send_drag_drop(
+/// 剪贴板和文件共享。`--no-clipboard`，或拿不到剪贴板时没有。
+fn start_share<P: Platform + Clone + Send + 'static>(
     conn: &Conn,
-    files_link: &Arc<crate::xfer::FileLink>,
-    sender: &mut InputSender,
-    stats: &mut InputPerformance,
-    files: Vec<PathBuf>,
-) -> Result<(), String> {
-    let files: Vec<(PathBuf, uuid::Uuid)> = files
-        .into_iter()
-        .map(|path| (path, uuid::Uuid::new_v4()))
-        .collect();
-    if conn.drag_drop() {
-        let ids = files.iter().map(|(_, id)| *id).collect();
-        sender
-            .send(&Msg::from(ms_proto::DragDrop { files: ids }), stats)
-            .await?;
-    } else {
-        tracing::info!(target: "mouseshare::clip", "对端版本不支持拖放落点，文件改落到对端接收目录");
+    ep: &Endpoint,
+    files: &Option<Arc<FilesEndpoint>>,
+    platform: &P,
+    args: &Args,
+) -> Option<Share> {
+    if args.no_clipboard {
+        tracing::info!("剪贴板和文件共享已关闭（--no-clipboard）");
+        return None;
     }
-    crate::xfer::spawn_send_with_ids(files_link, files);
-    Ok(())
+    let clipboard = platform
+        .clipboard()
+        .inspect_err(|error| tracing::warn!(%error, "拿不到剪贴板，本次不共享"))
+        .ok()?;
+    let Some(receive_dir) = receive_dir() else {
+        tracing::warn!("找不到用户目录，本次不共享");
+        return None;
+    };
+    // 平台句柄不能同时给几个线程用，所以包一层锁。
+    let platform = Mutex::new(platform.clone());
+    Some(Share::start(Setup {
+        main: conn.clone(),
+        listener: ep.clone(),
+        files: files.clone(),
+        clipboard,
+        drag: Arc::new(move || platform.lock().unwrap_or_else(|e| e.into_inner()).drag()),
+        receive_dir,
+        transfers: &crate::TRANSFERS,
+        limit: crate::input_activity::file_rate_limit,
+        record: crate::cliphist::record,
+        link_ready,
+    }))
 }
 
-/// 接受对端拨入的文件专用连接：只认本次会话对端的证书指纹，其余（含其他设备的
-/// 主连接请求）关闭，对端稍后自动重试。每条文件连接复用剪贴板接收分发器。
-fn spawn_file_link_acceptor<P: Platform + Clone + Send + 'static>(
-    ep: Endpoint,
-    peer: Option<[u8; 32]>,
-    platform: P,
-    clip_state: clip::SharedClipState,
-    running: Arc<AtomicBool>,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut receivers = ReceiverSet(Vec::new());
-        while let Some(accepted) = ep.accept().await {
-            let Ok(conn) = accepted else { continue };
-            if !conn.is_file_link() || peer.is_none() || conn.peer_fingerprint() != peer {
-                tracing::debug!(target: "mouseshare::app", remote = %conn.remote_addr(), "会话期间拒绝非本对端文件连接的入站连接");
-                conn.close();
-                continue;
-            }
-            match clip::spawn_receiver(conn, &platform, clip_state.clone(), running.clone()) {
-                Ok(handle) => {
-                    receivers.0.retain(|h| !h.is_finished());
-                    receivers.0.push(handle);
-                }
-                Err(error) => {
-                    tracing::warn!(target: "mouseshare::app", %error, "文件专用连接接收不可用");
-                }
-            }
-        }
-    })
+/// 收到的文件放哪。跑测试时不能往用户的下载文件夹里放。
+fn receive_dir() -> Option<PathBuf> {
+    if cfg!(test) {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/share-tests/会话");
+        return Some(dir.into());
+    }
+    crate::share::default_receive_dir()
 }
 
-/// 文件连接接收任务集合：接受任务被 abort 时随之 drop，逐个中止接收任务。
-struct ReceiverSet(Vec<tokio::task::JoinHandle<()>>);
-
-impl Drop for ReceiverSet {
-    fn drop(&mut self) {
-        for handle in &self.0 {
-            handle.abort();
-        }
+/// 文件连接拨通了：Windows 上要另外设成低优先级，别的系统建端口时已经设好。
+fn link_ready(files: &FilesEndpoint, conn: &Conn) {
+    #[cfg(target_os = "windows")]
+    match ms_platform_windows::qos::add_socket_to_background_flow(
+        files.raw_socket(),
+        conn.remote_addr(),
+    ) {
+        // 要一直留着才有效；一个端口只连同一台电脑，不会越积越多。
+        Ok(flow) => std::mem::forget(flow),
+        Err(error) => tracing::debug!(%error, "文件连接没能设成低优先级"),
     }
+    #[cfg(not(target_os = "windows"))]
+    let _ = (files, conn);
 }
 
 /// 本机动作先执行，再进行有界网络发送；本机恢复不等待已死连接。
@@ -2255,7 +2094,7 @@ mod tests {
         ms_net::PeerInfo {
             device_id: id.into(),
             name: "书房电脑".into(),
-            proto_ver: 1,
+            proto_ver: ms_proto::PROTO_VER,
             addrs: vec!["192.168.1.20".parse().unwrap()],
             port: 53728,
             model: None,
@@ -2268,6 +2107,21 @@ mod tests {
     }
 
     #[test]
+    fn 光标离开本机的每种情形() {
+        use ControlState::{Controlled, Local, Remote};
+        let left = [(Local, Remote), (Controlled, Local), (Controlled, Remote)];
+        for prev in [Local, Remote, Controlled] {
+            for now in [Local, Remote, Controlled] {
+                assert_eq!(
+                    cursor_left(prev, now),
+                    left.contains(&(prev, now)),
+                    "{prev:?} → {now:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn 停手后首帧与第5帧分开统计_兜底重发同序号不计() {
         let mut stats = InputPerformance::default();
         let start = std::time::Instant::now();
@@ -2275,7 +2129,7 @@ mod tests {
         // 对端时钟与本端同步推进；第 1 帧单程 3ms（基准），其后 2ms 间隔、单程 3ms。
         let feed = |stats: &mut InputPerformance, seq: u32, ms: u64, one_way_ms: u64| {
             let sent = u32::try_from((ms - one_way_ms) * 1_000).unwrap();
-            stats.note_peer_motion_at(seq, Some(sent), at(ms));
+            stats.note_peer_motion_at(seq, sent, at(ms));
         };
         for (seq, ms) in (1..=6).zip((10..).step_by(2)) {
             feed(&mut stats, seq, ms, 3);
@@ -2300,7 +2154,7 @@ mod tests {
         let own = "1".repeat(32);
         let known_id = "a".repeat(32);
         let new_id = "b".repeat(32);
-        let mut trust = TrustStore::new();
+        let mut trust = TrustStore::default();
         // 全新安装：自动连发现的设备（进入首次配对）
         assert!(should_dial(
             &nearby_peer(&new_id, false),
@@ -2327,10 +2181,23 @@ mod tests {
             None,
             &trust
         ));
+        // 版本不同的连不上，不去撞
+        let mut old = nearby_peer(&new_id, false);
+        old.proto_ver -= 1;
+        assert!(!should_dial(&old, &own, false, None, None, &trust));
         let mut fp = [0xaa_u8; 32];
         fp[31] = 1;
         trust.trust(&fp);
         assert!(trust.contains_discovery_id(&known_id));
+        // 只有配对过的电脑版本不同才提示更新
+        let mut paired_old = nearby_peer(&known_id, false);
+        assert!(!paired_but_outdated(
+            std::slice::from_ref(&paired_old),
+            &trust
+        ));
+        assert!(!paired_but_outdated(&[old], &trust));
+        paired_old.proto_ver -= 1;
+        assert!(paired_but_outdated(&[paired_old], &trust));
         // 已有配对：平时只连已配对，不撞陌生设备
         assert!(should_dial(
             &nearby_peer(&known_id, false),
@@ -2429,6 +2296,7 @@ mod tests {
             seq: 1,
             x: 0.0,
             y: 0.0,
+            sent_us: 0,
         });
         let down = Msg::MouseButton(ms_proto::MouseButton {
             btn: 0,
@@ -2440,15 +2308,11 @@ mod tests {
             down: false,
             shadow: (0.0, 0.0),
         });
-        assert!(motion_via_datagram(true, 0, &mv));
-        assert!(!motion_via_datagram(false, 0, &mv), "旧版对端只走可靠流");
-        assert!(!motion_via_datagram(true, 0, &down));
+        assert!(motion_via_datagram(0, &mv));
+        assert!(!motion_via_datagram(0, &down));
         let held = track_buttons(0, &down);
         assert_ne!(held, 0);
-        assert!(
-            !motion_via_datagram(true, held, &mv),
-            "拖动期间保持有序可靠"
-        );
+        assert!(!motion_via_datagram(held, &mv), "拖动期间保持有序可靠");
         assert_eq!(track_buttons(held, &up), 0);
         assert_eq!(
             track_buttons(held, &Msg::ReleaseAll(ms_proto::ReleaseAll {})),
@@ -2467,6 +2331,7 @@ mod tests {
             seq,
             x: seq as f32,
             y: 1.0,
+            sent_us: 0,
         }));
         out
     }
@@ -2608,7 +2473,8 @@ mod tests {
             if allowed {
                 assert_eq!(result, Ok(true));
                 assert!(
-                    TrustStore::from_bytes(&std::fs::read(&path).unwrap())
+                    serde_json::from_slice::<TrustStore>(&std::fs::read(&path).unwrap())
+                        .unwrap()
                         .is_trusted(&peer.fingerprint())
                 );
             } else {
@@ -2642,7 +2508,7 @@ mod tests {
     async fn 图形界面首次配对须确认且拒绝不保存信任() {
         for approved in [false, true] {
             let (_own_ep, _peer_ep, connection, accepted, own, peer) = loopback_pair().await;
-            let expected_sas = accepted.compute_sas(&peer.fingerprint()).unwrap();
+            let expected_sas = accepted.pairing_code().unwrap();
             let dir = scratch_dir();
             std::fs::create_dir_all(&dir).unwrap();
             let trust_path = dir.join("trust.json");
@@ -2687,7 +2553,8 @@ mod tests {
             if approved {
                 assert_eq!(result, Ok(true));
                 assert!(
-                    TrustStore::from_bytes(&std::fs::read(&trust_path).unwrap())
+                    serde_json::from_slice::<TrustStore>(&std::fs::read(&trust_path).unwrap())
+                        .unwrap()
                         .is_trusted(&peer.fingerprint())
                 );
             } else {
@@ -2722,9 +2589,9 @@ mod tests {
         let dir = scratch_dir();
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("trust.json");
-        let mut trust = TrustStore::new();
+        let mut trust = TrustStore::default();
         trust.trust(&[42; 32]);
-        std::fs::write(&path, trust.to_bytes()).unwrap();
+        std::fs::write(&path, serde_json::to_vec(&trust).unwrap()).unwrap();
         let status = ConnStatus::new();
         status.require_pairing_confirmation(true);
         let running = AtomicBool::new(true);
@@ -2765,7 +2632,7 @@ mod tests {
         .await
         .unwrap();
         assert!(result.unwrap());
-        let saved = TrustStore::from_bytes(&std::fs::read(&path).unwrap());
+        let saved: TrustStore = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert!(saved.is_trusted(&[42; 32]) && saved.is_trusted(&peer.fingerprint()));
         assert!(!status.adding_device());
         std::fs::write(&path, b"broken-json").unwrap();
@@ -2974,36 +2841,27 @@ mod tests {
         let own = [9u8; 32];
         let paired = [1u8; 32];
         let stranger = [2u8; 32];
-        let mut trust = TrustStore::new();
+        let mut trust = TrustStore::default();
 
         // 全新安装（信任列表空）：首次配对走 TOFU（H-4 人工核对配对码）
         assert_eq!(
-            decide_trust(Some(&paired), &own, &trust),
+            decide_trust(&paired, &own, &trust),
             TrustDecision::FirstPair,
             "空信任列表应允许首次配对"
         );
         trust.trust(&paired);
 
         // 已配对对端：放行
-        assert_eq!(
-            decide_trust(Some(&paired), &own, &trust),
-            TrustDecision::Trusted
-        );
+        assert_eq!(decide_trust(&paired, &own, &trust), TrustDecision::Trusted);
         // 陌生指纹：拒绝（不可再 TOFU 混入）
         assert_eq!(
-            decide_trust(Some(&stranger), &own, &trust),
+            decide_trust(&stranger, &own, &trust),
             TrustDecision::Rejected,
             "已配对后陌生设备必须被拒绝"
         );
-        // 取不到指纹（mTLS 异常）：拒绝
-        assert_eq!(decide_trust(None, &own, &trust), TrustDecision::Rejected);
-        assert_eq!(
-            decide_trust(None, &own, &TrustStore::new()),
-            TrustDecision::Rejected
-        );
         // 本机自身指纹（回环双实例共享身份文件）：恒放行——TLS 验签已证明持有本机私钥
         assert_eq!(
-            decide_trust(Some(&own), &own, &trust),
+            decide_trust(&own, &own, &trust),
             TrustDecision::Trusted,
             "回环自连不应被拒"
         );

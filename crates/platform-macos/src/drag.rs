@@ -486,7 +486,8 @@ impl DragBridge for MacDrag {
     }
 
     fn dragged_files(&mut self) -> Vec<PathBuf> {
-        files_on(&Self::drag_pasteboard())
+        // 后台线程没有自动释放池，不包起来临时对象会一直堆积。
+        objc2::rc::autoreleasepool(|_| files_on(&Self::drag_pasteboard()))
     }
 
     fn cancel_local_drag(&mut self) -> bool {

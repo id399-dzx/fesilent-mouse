@@ -103,7 +103,24 @@
 -}
 --- a/Sources/Snug/App/AppController.swift
 +++ b/Sources/Snug/App/AppController.swift
-@@ -16,7 +16,6 @@
+@@ -1,9 +1,10 @@
+ // AppController：把远控的观测、会话层和屏幕调度接在一起。
+-// 每 0.5 秒一拍：适配器给出观测 → 会话层判断连没连、是不是同一次远程 → ScreenPlan 按配置算出要哪些屏，交给 DeskSet。
++// 每 0.5 秒一拍（没人连着时放慢，远控一开推流就叫醒，见 TickPace）：适配器给出观测 → 会话层判断连没连、是不是同一次远程 → ScreenPlan 按配置算出要哪些屏，交给 DeskSet。
+ // 要翻译手势的屏在时开手势翻译，开着「程序坞不移入 Snug 屏幕」时不让程序坞落到 Snug 屏上，范围都跟着那几块屏走。
+ // 全仓唯一写配置的地方；界面只读 state，意图见 AppController+Intents
+ import AppKit
+ import DockSystem
++import PhoneScreenCore
+ import SnugCore
+ import SnugSystem
+ 
+@@ -11,12 +12,10 @@
+ /// 不在这里标的话编译器会警告「Sendable 须在类所在的文件里声明」
+ @MainActor
+ final class AppController: Sendable {
+-    static let tickInterval: TimeInterval = 0.5
+     /// 每隔这么久核对一次各块屏上的窗口还在不在
      static let verifyInterval: TimeInterval = 2
  
      let state = AppState()
@@ -111,16 +128,28 @@
      let desks: DeskSet
      /// App 资源库的统一数据源（触摸、桌面两种模式的资源库共用）。界面碰得到的系统入口只有 desks 和它
      let catalog: AppCatalog
-@@ -24,6 +23,8 @@
+@@ -24,6 +23,10 @@
      let screenshots = Screenshots(system: ScreenshotService())
      /// 用户从菜单或设置里点「退出」（由 AppDelegate 接到退出流程上）
      var onQuitRequested: (() -> Void)?
++    /// 装着的远控开推流时是不是都打日志（由启动代码定）。有一家不打，就只能每拍去看
++    var remotesLogCapture = false
 +    /// 每拍建屏之前说一声这次远程归哪家（不在远程时为 nil），好先把比例定下来
 +    var onOwner: ((RemoteIdentity?) -> Void)?
  
      let store: ConfigStore
      /// --preview-screens：不等远程就建出开着的屏
-@@ -61,7 +62,6 @@
+@@ -35,7 +38,8 @@
+     private let dock: DockKeeper
+     private var watcher: DisplayWatcher?
+     private var tickTimer: Timer?
+-    private var lastTickAt: Date?
++    private var tickDue: Date?
++    private var wokenAt: Date?
+     private var lastVerifyAt = Date.distantPast
+     /// 手势翻译此刻覆盖哪几块屏：变了才记日志
+     private var gestureScreens: Set<ScreenID> = []
+@@ -61,7 +65,6 @@
          state.previewing = preview
          state.devices = devices
          state.accessibilityTrusted = AX.isTrusted
@@ -128,7 +157,7 @@
          AX.configureTimeout()
          // 选过的型号按机型库现在的数值来（机型库改过数值时跟着改），建屏前就定下来
          for screen in store.config.screens {
-@@ -69,12 +69,6 @@
+@@ -69,12 +72,6 @@
              guard resolved != screen.device else { continue }
              changeConfig("「\(screen.name)」的型号 \(resolved.title) 按机型库更新") { config in
                  if let i = config.screens.firstIndex(where: { $0.id == screen.id }) { config.screens[i].device = resolved }
@@ -141,7 +170,70 @@
              }
          }
      }
-@@ -172,6 +166,7 @@
+@@ -117,12 +114,7 @@
+         self.watcher = watcher
+         remotes.forEach { $0.start() }
+         if state.accessibilityTrusted { desks.recover() }
+-        let timer = Timer(timeInterval: Self.tickInterval, repeats: true) { [weak self] _ in
+-            MainActor.assumeIsolated { self?.tick() }
+-        }
+-        // 加进 .common：菜单展开、窗口拖动期间也照常走
+-        RunLoop.main.add(timer, forMode: .common)
+-        tickTimer = timer
++        CaptureLogWatcher.onActivity = { [weak self] in self?.wake() }
+         tick()
+         let enabled = store.config.screens.filter(\.enabled).map(\.name)
+         Log.info("开始监控（开着的屏：\(enabled.isEmpty ? "没有" : enabled.joined(separator: "、"))，手势\(store.config.gestures ? "已开" : "已关")"
+@@ -131,6 +123,7 @@
+ 
+     /// 停止监控（退出收尾前调用）
+     func stopMonitoring() {
++        CaptureLogWatcher.onActivity = nil
+         tickTimer?.invalidate()
+         tickTimer = nil
+         watcher?.stop()
+@@ -139,12 +132,36 @@
+ 
+     // MARK: 每拍
+ 
++    /// 有动静了（远控正要开推流、打开或退出了）。一次开推会连打好几条日志，正在照每拍看时不用再催
++    func wake() {
++        let slow = (tickTimer?.timeInterval ?? 0) > TickPace.busy
++        wokenAt = now
++        if slow { tick() }
++    }
++
++    /// 排下一拍。加进 .common：菜单展开、窗口拖动期间也照常走
++    private func scheduleTick() {
++        let pace = TickPace(connected: session.inEpisode, hasScreens: !state.desks.desks.isEmpty, trusted: state.accessibilityTrusted,
++                            wakes: remotesLogCapture && CaptureLogWatcher.deaf.isEmpty && !preview)
++        let interval = pace.interval(sinceWake: wokenAt.map { now.timeIntervalSince($0) })
++        tickDue = now.addingTimeInterval(interval)
++        guard tickTimer?.timeInterval != interval || tickTimer?.isValid != true else { return }
++        tickTimer?.invalidate()
++        let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
++            MainActor.assumeIsolated { self?.tick() }
++        }
++        // 放慢时允许系统凑着别的事一起醒，省电
++        if interval > TickPace.busy { timer.tolerance = 1 }
++        RunLoop.main.add(timer, forMode: .common)
++        tickTimer = timer
++    }
++
+     private func tick() {
++        defer { scheduleTick() }
+         let now = now
+-        if let last = lastTickAt, now.timeIntervalSince(last) > 1.5 {
+-            Log.warn(String(format: "主线程卡了 %.1fs", now.timeIntervalSince(last)))
+-        }
+-        lastTickAt = now
++        if let tickDue, now.timeIntervalSince(tickDue) > 1 + (tickTimer?.tolerance ?? 0) {
++            Log.warn(String(format: "主线程卡了 %.1fs", now.timeIntervalSince(tickDue)))
++        }
+         refreshTrust()
+         screenshots.expire()
+         let wallClock = Date()
+@@ -172,6 +189,7 @@
              // 开始时前后要的屏一样，上一次在手机上退出的屏会带进这一次。同一拍里先「不要」再「要」不会撤屏重建（DeskSet 排队时读的是最新结论）
              desks.setWishes([])
          }
@@ -457,6 +549,52 @@
      /// 屏幕组合换完（新屏上线、旧屏下线）后放回：先把被关掉的内建屏开回来，再设回被拨动的屏（模式连分辨率一起变时会再挪窗口），再摆回被挪走的屏，
      /// 等系统挪完，再放回被挪动的窗口。这期间拔掉、新接上的屏不碰
      private func settle(_ before: Surroundings, after change: String, permanently: Bool) async {
+--- a/Sources/SnugSystem/CaptureLogWatcher.swift
++++ b/Sources/SnugSystem/CaptureLogWatcher.swift
+@@ -13,6 +13,11 @@
+     static let stableAfter: TimeInterval = 60
+     /// 回看多久（实测 4 小时约 2 秒、几百行）。比这更早开始的远程，要等远控下一次开推（切屏）才认得出
+     nonisolated static let replayWindow = "4h"
++
++    /// 实时日志里来了推流相关的记录：远控多半正要开推，让主控马上看一拍
++    public static var onActivity: (() -> Void)?
++    /// 监听此刻没在工作的远控（没启动、还在回看、退出了等重启）：它们开推时叫不醒主控
++    public private(set) static var deaf: Set<String> = []
+ 
+     /// 日志里的远控名字（「UU 正在推流」）
+     private let remote: String
+@@ -42,6 +47,7 @@
+     public func start() {
+         guard !wanted else { return }
+         wanted = true
++        Self.deaf.insert(remote)
+         launch()
+     }
+ 
+@@ -129,6 +135,7 @@
+             buffered?.append(contentsOf: records)
+         } else {
+             for r in records { streams.apply(r) }
++            Self.onActivity?()
+         }
+     }
+ 
+@@ -156,6 +163,7 @@
+     private func finishReplay(_ history: [CaptureLogRecord]?, generation gen: Int) {
+         guard gen == generation, let live = buffered else { return }
+         buffered = nil
++        if isRunning { Self.deaf.remove(remote) }
+         // 按回看做完这一刻的进程筛：回看要一两秒，这期间抓屏进程可能换了（每次连接单独起的远控刚好连上），
+         // 按启动时的进程筛会把新进程的开推丢掉（它在回看里被筛掉，实时那份又因早于回看末尾被去重）
+         processID = currentProcess()
+@@ -171,6 +179,7 @@
+     private func exited(status: Int32, stderr: String, generation gen: Int) {
+         guard gen == generation, wanted else { return }
+         process = nil
++        Self.deaf.insert(remote)
+         let ran = Date().timeIntervalSince(launchedAt)
+         let detail = stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+         Log.warn("\(remote) " + String(format: "推流日志监听退出（状态 %d，跑了 %.0fs）", status, ran) + (detail.isEmpty ? "" : "：\(detail)"))
 --- a/Sources/SnugSystem/RemoteCheckTools.swift
 +++ b/Sources/SnugSystem/RemoteCheckTools.swift
 @@ -7,7 +7,7 @@

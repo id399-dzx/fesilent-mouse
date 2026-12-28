@@ -4,8 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use ms_core::engine::{Engine, EngineOut};
-use ms_net::Conn;
-use ms_net::quic::MsgSendStream;
+use ms_net::{Conn, MsgSendStream};
 use ms_platform::{InputEvent, Platform, Rect};
 use ms_proto::Msg;
 
@@ -44,7 +43,7 @@ pub(super) struct InputPerformance {
     pub(super) send_coalesced: u64,
     /// 每秒采样一次的 QUIC 平滑往返时间（P0，docs/PERF-10X-PLAN.md）。
     pub(super) rtt: LatencyHistogram,
-    /// 被控端：交给引擎的移动比最小单程多出的延迟（v10 对端才有样本）。
+    /// 被控端：交给引擎的移动比最小单程多出的延迟。
     pub(super) one_way: OneWayDelay,
     /// 被控端：密集移动中的到达间隔与卡顿次数。
     pub(super) gaps: MotionGaps,
@@ -119,34 +118,27 @@ pub(super) fn session_us_at(base: std::time::Instant, now: std::time::Instant) -
 
 impl InputPerformance {
     /// 被控端收到一帧（合并后）要注入的对端移动。
-    pub(super) fn note_peer_motion(&mut self, seq: u32, sent_us: Option<u32>) {
+    pub(super) fn note_peer_motion(&mut self, seq: u32, sent_us: u32) {
         self.note_peer_motion_at(seq, sent_us, std::time::Instant::now());
     }
 
-    pub(super) fn note_peer_motion_at(
-        &mut self,
-        seq: u32,
-        sent_us: Option<u32>,
-        now: std::time::Instant,
-    ) {
+    pub(super) fn note_peer_motion_at(&mut self, seq: u32, sent_us: u32, now: std::time::Instant) {
         if self.last_motion_seq.replace(seq) == Some(seq) {
             return;
         }
-        if self.gaps.note_sent(now, sent_us) {
+        if self.gaps.note_sent(now, Some(sent_us)) {
             self.since_resume = Some(0);
         }
         let frame = self.since_resume.map(|n| n.saturating_add(1));
         self.since_resume = frame.filter(|n| *n < RESUME_SETTLED_FRAME);
-        if let Some(sent_us) = sent_us {
-            let base = *self.clock.get_or_insert(now);
-            let excess = std::time::Duration::from_micros(
-                self.one_way.sample(sent_us, session_us_at(base, now)),
-            );
-            match frame {
-                Some(1) => self.resume_first.record(excess),
-                Some(RESUME_SETTLED_FRAME) => self.resume_settled.record(excess),
-                _ => {}
-            }
+        let base = *self.clock.get_or_insert(now);
+        let excess = std::time::Duration::from_micros(
+            self.one_way.sample(sent_us, session_us_at(base, now)),
+        );
+        match frame {
+            Some(1) => self.resume_first.record(excess),
+            Some(RESUME_SETTLED_FRAME) => self.resume_settled.record(excess),
+            _ => {}
         }
     }
 
@@ -352,13 +344,12 @@ pub(super) fn seq_newer(a: u32, b: u32) -> bool {
     a != b && a.wrapping_sub(b) < 0x8000_0000
 }
 
-/// 键鼠发送端：可靠流为主；两端协商后，未按住按键的悬停移动改走数据报。
+/// 键鼠发送端：没按住按键时的移动走数据报，丢一帧不耽误后面的；拖动和其他消息走可靠流。
 pub(super) struct InputSender {
     pub(super) stream: MsgSendStream,
     conn: Conn,
-    datagrams: bool,
-    /// v10 对端：移动带本端会话时钟的发送时刻（起点），旧对端为 None、发普通移动。
-    stamp_base: Option<std::time::Instant>,
+    /// 移动消息所带发送时刻的起点。
+    stamp_base: std::time::Instant,
     /// 本端发出且尚未抬起的鼠标按键位图：拖动期间移动保持可靠有序。
     buttons: u8,
     /// 只经数据报发出、尚未经可靠流兜底的最后一帧移动。
@@ -367,8 +358,8 @@ pub(super) struct InputSender {
 }
 
 /// 发送路由：数据报还是可靠流。纯函数便于测试。
-pub(super) fn motion_via_datagram(datagrams: bool, buttons: u8, msg: &Msg) -> bool {
-    datagrams && buttons == 0 && matches!(msg, Msg::MouseMove(_))
+pub(super) fn motion_via_datagram(buttons: u8, msg: &Msg) -> bool {
+    buttons == 0 && matches!(msg, Msg::MouseMove(_))
 }
 
 pub(super) fn track_buttons(buttons: u8, msg: &Msg) -> u8 {
@@ -387,31 +378,21 @@ pub(super) fn track_buttons(buttons: u8, msg: &Msg) -> u8 {
 }
 
 impl InputSender {
-    pub(super) fn new(stream: MsgSendStream, conn: Conn, datagrams: bool) -> Self {
-        let stamp_base = conn.move_stamps().then(std::time::Instant::now);
+    pub(super) fn new(stream: MsgSendStream, conn: Conn) -> Self {
         Self {
             stream,
             conn,
-            datagrams,
-            stamp_base,
+            stamp_base: std::time::Instant::now(),
             buttons: 0,
             unsettled: None,
             settle_at: None,
         }
     }
 
-    /// 线路上实际发出的消息：v10 对端的移动加上发送时刻，其余原样。
-    fn on_wire<'a>(&self, msg: &'a Msg) -> std::borrow::Cow<'a, Msg> {
-        match (self.stamp_base, msg) {
-            (Some(base), Msg::MouseMove(motion)) => {
-                std::borrow::Cow::Owned(Msg::from(ms_proto::MouseMoveStamped {
-                    seq: motion.seq,
-                    x: motion.x,
-                    y: motion.y,
-                    sent_us: session_us(base),
-                }))
-            }
-            _ => std::borrow::Cow::Borrowed(msg),
+    /// 移动消息填上此刻的发送时刻，其余原样。
+    fn stamp(&self, msg: &mut Msg) {
+        if let Msg::MouseMove(motion) = msg {
+            motion.sent_us = session_us(self.stamp_base);
         }
     }
 
@@ -420,10 +401,12 @@ impl InputSender {
         msg: &Msg,
         stats: &mut InputPerformance,
     ) -> Result<(), String> {
-        if motion_via_datagram(self.datagrams, self.buttons, msg) {
-            match self.conn.send_datagram(&self.on_wire(msg)) {
+        let mut msg = msg.clone();
+        self.stamp(&mut msg);
+        if motion_via_datagram(self.buttons, &msg) {
+            match self.conn.send_datagram(&msg) {
                 Ok(()) => {
-                    self.unsettled = Some(msg.clone());
+                    self.unsettled = Some(msg);
                     self.settle_at = Some(tokio::time::Instant::now() + MOTION_SETTLE);
                     return Ok(());
                 }
@@ -440,16 +423,18 @@ impl InputSender {
             // 点击/按键/切屏前先确保对端光标已到最后位置（对端按序号去重）。
             self.settle(stats).await?;
         }
-        self.buttons = track_buttons(self.buttons, msg);
-        let wire = self.on_wire(msg).into_owned();
-        send_measured(&mut self.stream, &wire, stats).await
+        self.buttons = track_buttons(self.buttons, &msg);
+        send_measured(&mut self.stream, &msg, stats).await
     }
 
     /// 经可靠流补发最后一帧数据报移动（若有）。
     pub(super) async fn settle(&mut self, stats: &mut InputPerformance) -> Result<(), String> {
         self.settle_at = None;
         match self.unsettled.take() {
-            Some(last) => send_measured(&mut self.stream, &last, stats).await,
+            Some(mut last) => {
+                self.stamp(&mut last);
+                send_measured(&mut self.stream, &last, stats).await
+            }
             None => Ok(()),
         }
     }

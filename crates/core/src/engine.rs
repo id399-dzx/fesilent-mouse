@@ -3,7 +3,9 @@
 //! "要发给对端的消息 + 要执行的平台动作 + 要注入的命令"，便于回环端到端单测。
 
 use ms_platform::{Button, InputEvent, Rect};
-use ms_proto::{self as proto, Layout, Msg};
+use ms_proto::{self as proto, Msg};
+
+use crate::layout::Layout;
 
 use crate::control::{Action, ControlEvent, ControlMachine, ControlState, Signal};
 use crate::input_map::{ModifierMode, Shortcut, ShortcutTracker, map_modifier};
@@ -108,10 +110,8 @@ pub struct Engine {
     scroll_scaler: ScrollScaler,
     /// 控制端位移换算到对端坐标单位的倍率（两端逻辑像素一致，见 [`cross_scale`]）。
     motion_scale: f64,
-    /// 移动帧走不可靠数据报（两端均支持时由会话开启）。开启后控制端序号跨多轮
-    /// 控制连续递增，被控端不随 EnterScreen 清空序号门，迟到的旧帧不会拉回光标。
-    datagram_motion: bool,
-    /// 控制端最近发出的移动序号（数据报模式下作为下一轮的起点）。
+    /// 控制端最近发出的移动序号。移动走不可靠数据报，序号跨多轮控制连续递增，
+    /// 被控端据此丢掉迟到的旧帧，不会把光标拉回去。
     motion_seq: u32,
     /// 边缘"刻意触发"推挤阈值（像素，T-511，FR-205/207）：贴住朝对端那条边后，须继续
     /// 朝该边累计推够此距离才穿越，避免一碰边就穿越（够不着菜单栏/任务栏）。
@@ -187,7 +187,6 @@ impl Engine {
             invert_scroll: false,
             scroll_scaler: ScrollScaler::default(),
             motion_scale: 1.0,
-            datagram_motion: false,
             motion_seq: 0,
             edge_push_dist: 0.0,
             edge_push_accum: 0.0,
@@ -259,11 +258,6 @@ impl Engine {
         self.motion_scale
     }
 
-    /// 两端协商支持移动数据报时开启（每个会话一次，在首次切屏前设置）。
-    pub fn set_datagram_motion(&mut self, enabled: bool) {
-        self.datagram_motion = enabled;
-    }
-
     /// 实时更新屏幕布局（对端方位），用于设置改动即时生效（不必重启互控）。
     pub fn set_layout(&mut self, layout: Layout) {
         self.layout = layout;
@@ -292,7 +286,7 @@ impl Engine {
         self.own_physical = crate::physical::sanitized(monitors);
     }
 
-    /// 对端报来的显示器尺寸（ALPN v11 DisplayPhysical，F-1067）。
+    /// 对端报来的显示器尺寸（F-1067）。
     pub fn set_peer_physical(&mut self, monitors: Vec<crate::physical::Monitor>) {
         self.peer_physical = Some(crate::physical::sanitized(monitors));
     }
@@ -478,11 +472,11 @@ impl Engine {
                     let e = entry.unwrap_or_else(|| {
                         entry_point_off_corners(&self.peer_rect, edge, ratio, self.cfg.corner_dead)
                     });
-                    self.shadow = Some(if self.datagram_motion {
-                        ShadowCursor::reset_continuing(e, self.peer_rect, self.motion_seq)
-                    } else {
-                        ShadowCursor::reset(e, self.peer_rect)
-                    });
+                    self.shadow = Some(ShadowCursor::reset_continuing(
+                        e,
+                        self.peer_rect,
+                        self.motion_seq,
+                    ));
                     // 新一次 REMOTE：返回检测复位，须等影子离开返回带后才激活（问题 A 迟滞）
                     self.remote_armed = false;
                 }
@@ -712,6 +706,8 @@ impl Engine {
                     seq: f.seq,
                     x: f.x,
                     y: f.y,
+                    // 发送时刻由会话在真正发出时填。
+                    sent_us: 0,
                 }));
                 // 影子是否回到「朝向本机的返回边」触发带（peer_rect 上反向布局判定）
                 let reversed = Layout {
@@ -912,9 +908,6 @@ impl Engine {
                     edge: e.entry_edge,
                     ratio: e.ratio,
                 });
-                if !self.datagram_motion {
-                    self.gate = SeqGate::new();
-                }
                 self.apply_actions(acts, &mut out, None);
             }
             Msg::LeaveScreen(_) => {
@@ -2090,16 +2083,16 @@ mod tests {
                 seq,
                 x: seq as f32,
                 y: 1.0,
+                sent_us: 0,
             }))
             .inject
             .is_empty()
     }
 
     #[test]
-    fn 数据报模式_序号跨轮次递增_迟到旧帧被丢弃() {
+    fn 序号跨轮次递增_迟到旧帧被丢弃() {
         // 控制端：两轮控制之间序号继续递增。
         let mut a = remote_engine_invert(false);
-        a.set_datagram_motion(true);
         let mv = InputEvent::MouseMove {
             dx: 5.0,
             dy: 0.0,
@@ -2115,25 +2108,15 @@ mod tests {
         let next = sent_seq(&a.feed_local(mv));
         assert!(next > first, "新一轮序号须延续上一轮: {first} → {next}");
 
-        // 被控端：数据报模式下新一轮不清空序号门，迟到的上一轮帧被拒。
+        // 被控端：新一轮不清空序号门，迟到的上一轮帧被拒。
         let mut b = remote_engine_invert(false);
         let _ = b.toggle_control();
-        b.set_datagram_motion(true);
         enter(&mut b);
         assert!(peer_move(&mut b, 10));
         b.feed_peer(Msg::LeaveScreen(proto::LeaveScreen {}));
         enter(&mut b);
         assert!(peer_move(&mut b, 12), "新一轮帧接受");
         assert!(!peer_move(&mut b, 11), "迟到的旧帧必须丢弃");
-
-        // 兼容模式（旧版对端）：保持原行为，每轮序号从头开始且序号门清空。
-        let mut c = remote_engine_invert(false);
-        let _ = c.toggle_control();
-        enter(&mut c);
-        assert!(peer_move(&mut c, 10));
-        c.feed_peer(Msg::LeaveScreen(proto::LeaveScreen {}));
-        enter(&mut c);
-        assert!(peer_move(&mut c, 1));
     }
 
     fn sent_scroll_dy(out: &EngineOut) -> f32 {

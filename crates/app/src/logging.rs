@@ -37,9 +37,13 @@ fn file_appender(
         .map_err(std::io::Error::other)
 }
 
-/// 记哪些：RUST_LOG 优先；默认 mouseshare=info（SPEC §7：target 统一以 mouseshare:: 前缀）。
+/// 记哪些：RUST_LOG 优先，否则只记我们自己的代码。
 pub fn filter() -> EnvFilter {
-    EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("mouseshare=info"))
+    EnvFilter::try_from_default_env().unwrap_or_else(|_| default_filter())
+}
+
+fn default_filter() -> EnvFilter {
+    EnvFilter::new("mouseshare=info,ms_=info,fesilent_mouse=info")
 }
 
 /// 初始化全局日志。返回的 guard 必须存活到进程结束，否则文件日志会丢尾。
@@ -60,6 +64,43 @@ pub fn init(log_dir: &Path) -> std::io::Result<WorkerGuard> {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    /// 收下写出来的日志，供测试查看。
+    #[derive(Clone, Default)]
+    struct Written(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Written {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn 没写来源前缀的代码也进日志() {
+        let written = Written::default();
+        let writer = written.clone();
+        let subscriber = tracing_subscriber::registry()
+            .with(default_filter())
+            .with(fmt::layer().with_writer(move || writer.clone()));
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::warn!(target: "ms_net::socket", "网络库");
+            tracing::info!("主程序");
+            tracing::info!(target: "mouseshare::app", "带前缀");
+            tracing::debug!(target: "ms_net::socket", "网络库的细节");
+            tracing::info!(target: "quinn::endpoint", "第三方库");
+        });
+        let log = String::from_utf8(written.0.lock().unwrap().clone()).unwrap();
+        for wanted in ["网络库", "主程序", "带前缀"] {
+            assert!(log.contains(wanted), "缺「{wanted}」：{log}");
+        }
+        for unwanted in ["细节", "第三方库"] {
+            assert!(!log.contains(unwanted), "不该有「{unwanted}」：{log}");
+        }
+    }
 
     #[test]
     fn 日志只保留最近7个文件() {

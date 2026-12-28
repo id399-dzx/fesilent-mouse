@@ -163,7 +163,7 @@ mod imp {
             Ok(Box::new(WinInject::new()))
         }
         fn clipboard(&self) -> Result<Box<dyn ClipboardAccess>> {
-            Ok(Box::new(WinClipboard::new()))
+            Ok(Box::new(WinClipboard))
         }
         fn screen_info(&self) -> Result<Box<dyn ScreenInfo>> {
             Ok(Box::new(WinScreenInfo::new()))

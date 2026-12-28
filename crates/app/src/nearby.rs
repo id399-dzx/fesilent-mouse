@@ -78,7 +78,7 @@ impl NearbyService {
         status.clear_nearby();
         let sink = Arc::clone(&status);
         let task = tokio::spawn(async move {
-            while let Some(event) = events.recv().await {
+            while let Some(event) = events.next().await {
                 match event {
                     DiscoveryEvent::Found(peer) => sink.upsert_nearby(peer),
                     DiscoveryEvent::Lost { device_id } => sink.remove_nearby(&device_id),
@@ -167,11 +167,6 @@ impl Drop for NearbyService {
         if let Some(t) = self.battery_task.take() {
             t.abort();
         }
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .discovery
-            .shutdown();
         self.status.clear_nearby();
     }
 }

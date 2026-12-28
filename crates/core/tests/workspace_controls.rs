@@ -5,9 +5,10 @@
 use ms_core::control::{Action, ControlState};
 use ms_core::engine::{EdgeConfig, Engine, EngineOut, Inject};
 use ms_core::input_map::{Shortcut, ShortcutTracker};
+use ms_core::layout::Layout;
 use ms_core::layout::{Point, offset_entry_ratio};
 use ms_platform::{HidKey, InputEvent, Rect};
-use ms_proto::{self as proto, Edge, Layout, Msg};
+use ms_proto::{self as proto, Edge, Msg};
 
 fn rect(width: f64, height: f64) -> Rect {
     Rect {

@@ -17,7 +17,7 @@
 键鼠互控 / 剪贴板三类 / 文件传输（进度·取消·大文件确认·传输日志面板）/ 双击 / 自动重连 /
 设置即时生效 / mac 权限引导 / **强制退出(⌘⌥⎋)** 均已实现，**mac 侧大多真机验证通过**。
 **当前 3 个待用户验证 + 1 个待查 bug + 2 个下一步功能**（见 §3、§4）。
-**架构注**：文件传输已搬回开源核心 `ms-net::transfer`，默认即用（付费/分发模型暂缓，见 SPEC §7）。
+**架构注**：剪贴板与文件都在 `crates/app/src/share/`，默认即用。
 
 ## 2. 已完成且真机验证通过（用户确认）
 
@@ -67,7 +67,7 @@
 - 日志：mac `~/Library/Logs/MouseShare/`，Windows `%LOCALAPPDATA%\MouseShare\logs\`；默认级别 `mouseshare=info`，更细 `RUST_LOG=mouseshare=debug`。
 - 文件接收目录：mac `~/Downloads/MouseShare/`，Windows `%USERPROFILE%\Downloads\MouseShare\`。
 - 产物在 `dist/`（已 gitignore）：`MouseShare.app` + `mouseshare.exe`。
-- 关键模块：daemon 主循环+重连/会话 `crates/app/src/daemon.rs`；剪贴板/文件接线 `clip.rs`/`xfer.rs`/`transfers.rs`；
-  文件传输实现 `crates/net/src/transfer.rs`；引擎/边缘/逃生 `crates/core/src/{engine,layout,control}.rs`；
+- 关键模块：daemon 主循环+重连/会话 `crates/app/src/daemon.rs`；剪贴板与文件 `crates/app/src/share/`；
+  引擎/边缘/逃生 `crates/core/src/{engine,layout,control}.rs`；
   mac 平台 `crates/platform-macos/src/{inject,clipboard,permission,screen}.rs`。
 - 踩坑库 TECH-REVIEW：B-7 TCC 失效 / B-8 合成双击 clickState / B-9 合成系统热键(强制退出)被过滤。

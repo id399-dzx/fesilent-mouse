@@ -1,12 +1,13 @@
 //! 真实 QUIC 会话驱动假平台，验证 capture 启动后的错误、撤权、暂停与屏幕变化。
-//! 不调用系统捕获、注入、剪贴板，也不初始化日志或持久化配置。
+//! 不调用系统捕获、注入、剪贴板，也不初始化日志或持久化配置；收到的文件放在 target 里。
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use super::*;
 use crate::auto_lock::Cause;
 use ms_platform::{
-    Autostart, Button, EventSink, HidKey, PlatformError, ScreenInfo, SecureStore, VirtualScreen,
+    Autostart, Button, ClipboardAccess, ClipboardContent, EventSink, HidKey, PlatformError,
+    ScreenInfo, SecureStore, VirtualScreen,
 };
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -21,6 +22,8 @@ struct FakeState {
     permission: AtomicBool,
     fail_key: AtomicBool,
     screen_width: AtomicU64,
+    /// 剪贴板的变更序号和内容。
+    clipboard: Mutex<(u64, Option<ClipboardContent>)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -41,11 +44,18 @@ impl FakeState {
             permission: AtomicBool::new(true),
             fail_key: AtomicBool::new(false),
             screen_width: AtomicU64::new(800),
+            clipboard: Mutex::default(),
         })
     }
 
     fn record(&self, call: &'static str) {
         self.calls.lock().unwrap().push(call);
+    }
+
+    /// 剪贴板换成这个内容。
+    fn copy(&self, content: ClipboardContent) {
+        let mut clipboard = self.clipboard.lock().unwrap();
+        *clipboard = (clipboard.0 + 1, Some(content));
     }
 }
 
@@ -128,6 +138,31 @@ impl InputInject for FakeInject {
     }
 }
 
+struct FakeClipboard(Arc<FakeState>);
+
+impl ClipboardAccess for FakeClipboard {
+    fn change_count(&mut self) -> ms_platform::Result<u64> {
+        Ok(self.0.clipboard.lock().unwrap().0)
+    }
+
+    fn read_files(&mut self) -> ms_platform::Result<Vec<PathBuf>> {
+        Ok(Vec::new())
+    }
+
+    fn write_files(&mut self, _: &[PathBuf]) -> ms_platform::Result<()> {
+        panic!("这里的测试只拖文件，拖来的不进剪贴板")
+    }
+
+    fn read(&mut self) -> ms_platform::Result<Option<ClipboardContent>> {
+        Ok(self.0.clipboard.lock().unwrap().1.clone())
+    }
+
+    fn write(&mut self, content: &ClipboardContent) -> ms_platform::Result<()> {
+        self.0.copy(content.clone());
+        Ok(())
+    }
+}
+
 struct FakeScreen(Arc<FakeState>);
 
 impl ScreenInfo for FakeScreen {
@@ -162,7 +197,7 @@ impl Platform for FakePlatform {
         Ok(Box::new(FakeInject(self.0.clone())))
     }
     fn clipboard(&self) -> ms_platform::Result<Box<dyn ClipboardAccess>> {
-        panic!("no_clipboard 会话不可访问系统剪贴板")
+        Ok(Box::new(FakeClipboard(self.0.clone())))
     }
     fn screen_info(&self) -> ms_platform::Result<Box<dyn ScreenInfo>> {
         Ok(Box::new(FakeScreen(self.0.clone())))
@@ -201,25 +236,33 @@ struct Session {
     task: JoinHandle<Result<(), String>>,
     peer_task: JoinHandle<()>,
     /// 假对端从可靠流收到的消息编号，按到达顺序。
-    peer_received: Arc<Mutex<Vec<u8>>>,
+    peer_received: Arc<Mutex<Vec<std::mem::Discriminant<Msg>>>>,
+}
+
+/// 只比消息种类，不比内容。
+fn kind(message: &Msg) -> std::mem::Discriminant<Msg> {
+    std::mem::discriminant(message)
 }
 
 impl Session {
-    /// 对端为旧版（ALPN v1）：全部输入走可靠流、每轮序号从 1 开始。
     async fn start() -> Self {
-        Self::start_with(false).await
-    }
-
-    /// `datagrams`：对端为新版，协商移动数据报（序号跨轮次连续）。
-    async fn start_with(datagrams: bool) -> Self {
-        Self::start_on(Arc::new(ConnStatus::new()), datagrams, |_| {}).await
+        Self::start_on(Arc::new(ConnStatus::new()), |_| {}).await
     }
 
     /// `status` 接着上一轮会话的用；`tune` 改这一轮的设置。
-    async fn start_on(
+    async fn start_on(status: Arc<ConnStatus>, tune: impl FnOnce(&mut Config)) -> Self {
+        Self::launch(status, tune, false).await
+    }
+
+    /// 剪贴板和文件共享也开着的会话。
+    async fn start_sharing() -> Self {
+        Self::launch(Arc::new(ConnStatus::new()), |_| {}, true).await
+    }
+
+    async fn launch(
         status: Arc<ConnStatus>,
-        datagrams: bool,
         tune: impl FnOnce(&mut Config),
+        sharing: bool,
     ) -> Self {
         let own_ep = Endpoint::new(
             "127.0.0.1:0".parse().unwrap(),
@@ -227,12 +270,7 @@ impl Session {
         )
         .unwrap();
         let peer_identity = Identity::generate().unwrap();
-        let peer_ep = if datagrams {
-            Endpoint::new("127.0.0.1:0".parse().unwrap(), &peer_identity)
-        } else {
-            Endpoint::new_legacy_v1("127.0.0.1:0".parse().unwrap(), &peer_identity)
-        }
-        .unwrap();
+        let peer_ep = Endpoint::new("127.0.0.1:0".parse().unwrap(), &peer_identity).unwrap();
         let (own, peer) = tokio::join!(
             own_ep.connect(peer_ep.local_addr().unwrap()),
             peer_ep.accept()
@@ -262,7 +300,7 @@ impl Session {
             // 独立读任务持有 recv future，不因测试命令或心跳定时器取消半帧读取。
             let reader = tokio::spawn(async move {
                 while let Ok(Some(message)) = receiver.recv().await {
-                    received_log.lock().unwrap().push(message.msg_type());
+                    received_log.lock().unwrap().push(kind(&message));
                     if let Msg::Ping(ping) = message {
                         let _ = responding.send(Msg::Pong(Pong {
                             seq: ping.seq,
@@ -286,7 +324,7 @@ impl Session {
         let running = Arc::new(AtomicBool::new(true));
         let args = Args {
             no_tray: true,
-            no_clipboard: true,
+            no_clipboard: !sharing,
             screen: (800.0, 600.0),
             peer_screen: (800.0, 600.0),
             side: "right".into(),
@@ -307,11 +345,10 @@ impl Session {
             let running = running.clone();
             let config = config.clone();
             tokio::spawn(async move {
-                let files_link = Arc::new(crate::xfer::FileLink::new(conn.clone(), None));
                 run_session(
                     &conn,
                     &ep,
-                    &files_link,
+                    &None,
                     &FakePlatform(state),
                     &args,
                     &config,
@@ -421,6 +458,88 @@ impl Session {
 }
 
 #[tokio::test]
+async fn 会话_光标推去对端时剪贴板跟着过去() {
+    let session = Session::start_sharing().await;
+    session
+        .state
+        .copy(ClipboardContent::Text("本机复制的".into()));
+    session.grab().await;
+    let receiving = async {
+        let mut stream = session.peer.accept_msg_stream().await.unwrap();
+        let mut got = Vec::new();
+        while let Some(msg) = stream.recv().await.unwrap() {
+            got.push(msg);
+        }
+        got
+    };
+    let got = tokio::time::timeout(Duration::from_secs(2), receiving)
+        .await
+        .expect("光标过去了，剪贴板没有跟过去");
+    let data = "本机复制的".as_bytes().to_vec();
+    assert_eq!(
+        got,
+        [
+            Msg::from(ms_proto::ClipboardOffer {
+                copy: 1,
+                format: ms_proto::ClipboardFormat::Text,
+                size: 15,
+            }),
+            ms_proto::Chunk { data }.into(),
+        ]
+    );
+    session.stop().await;
+}
+
+#[tokio::test]
+async fn 会话_对端的光标离开时本机新复制的跟着走() {
+    let session = Session::start_sharing().await;
+    let enter = ms_proto::EnterScreen {
+        entry_edge: Edge::Left,
+        ratio: 0.5,
+    };
+    session.commands.send(enter.into()).unwrap();
+    until(|| session.status.control_state() == ControlState::Controlled).await;
+    session
+        .state
+        .copy(ClipboardContent::Text("在这边复制的".into()));
+    session.commands.send(ms_proto::LeaveScreen.into()).unwrap();
+    let mut stream = tokio::time::timeout(Duration::from_secs(2), session.peer.accept_msg_stream())
+        .await
+        .expect("光标走了，剪贴板没有跟过去")
+        .unwrap();
+    let first = stream.recv().await.unwrap();
+    assert!(matches!(first, Some(Msg::ClipboardOffer(_))), "{first:?}");
+    session.stop().await;
+}
+
+#[tokio::test]
+async fn 会话_对端拖来的文件松手后马上落地() {
+    let session = Session::start_sharing().await;
+    let id = uuid::Uuid::new_v4();
+    let name = format!("{id}.txt");
+    let drop = ms_proto::DragDrop { files: vec![id] };
+    session.commands.send(drop.into()).unwrap();
+    let mut stream = session.peer.open_msg_stream().await.unwrap();
+    let offer = ms_proto::FileOffer {
+        id,
+        name: name.clone(),
+        size: 2,
+        copy: 1,
+        dropped: true,
+    };
+    stream.send(&offer.into()).await.unwrap();
+    let data = b"ok".to_vec();
+    stream.send(&ms_proto::Chunk { data }.into()).await.unwrap();
+    let finishing = tokio::spawn(async move { stream.finish().await });
+    // 不知道松手在哪的文件要等 3 秒才放；2 秒内落地，说明松手的消息接上了。
+    let path = receive_dir().unwrap().join(name);
+    until(|| std::fs::read(&path).is_ok_and(|data| data == b"ok")).await;
+    finishing.await.unwrap().unwrap();
+    std::fs::remove_file(&path).unwrap();
+    session.stop().await;
+}
+
+#[tokio::test]
 async fn 会话_真实对端键盘注入失败仍按固定顺序释放并关闭连接() {
     let session = Session::start().await;
     session
@@ -493,7 +612,7 @@ async fn 会话_屏幕刚变过又变_多等一会儿再断开() {
     let status = Arc::new(ConnStatus::new());
     // 上一轮会话刚因为屏幕变化断开
     status.set_screen_changed_at(Some(std::time::Instant::now()));
-    let session = Session::start_on(status.clone(), false, |_| {}).await;
+    let session = Session::start_on(status.clone(), |_| {}).await;
     session.state.screen_width.store(1024, Ordering::Release);
     tokio::time::sleep(Duration::from_millis(3700)).await;
     assert!(status.connected(), "多半还会再变，不该这么快又断开");
@@ -512,7 +631,7 @@ async fn 会话_手机连入时收回控制并暂停穿屏_断开后恢复() {
         "正控制对端就先收回来"
     );
     assert_eq!(session.status.auto_lock_cause(), Some(Cause::Phone));
-    let release = Msg::ReleaseAll(ms_proto::ReleaseAll {}).msg_type();
+    let release = kind(&Msg::ReleaseAll(ms_proto::ReleaseAll {}));
     until(|| session.peer_received.lock().unwrap().contains(&release)).await;
     // 手机屏排在主屏旁边，在它上面怎么滑都不算往外推；真在主屏边上推才说明原因
     for _ in 0..10 {
@@ -541,7 +660,7 @@ async fn 会话_手机连入时收回控制并暂停穿屏_断开后恢复() {
 async fn 会话_手机连着时用户解锁_重连后仍不锁() {
     let status = Arc::new(ConnStatus::new());
     status.set_phone_remote(true);
-    let start = || Session::start_on(status.clone(), false, |_| {});
+    let start = || Session::start_on(status.clone(), |_| {});
     // 没解锁过：手机连着时换一轮会话，要接着锁
     for _ in 0..2 {
         let session = start().await;
@@ -570,7 +689,7 @@ async fn 会话_手机连着时用户解锁_重连后仍不锁() {
 async fn 会话_手机连着时按快捷键解锁_同样算数() {
     let status = Arc::new(ConnStatus::new());
     status.set_phone_remote(true);
-    let session = Session::start_on(status.clone(), false, |c| c.shortcuts_enabled = true).await;
+    let session = Session::start_on(status.clone(), |c| c.shortcuts_enabled = true).await;
     until(|| status.local_locked()).await;
     let lock = session.config.lock().unwrap().lock_shortcut.binding();
     let modifiers = [
@@ -594,7 +713,7 @@ async fn 会话_手机连着时按快捷键解锁_同样算数() {
     }
     until(|| !status.local_locked()).await;
     session.stop().await;
-    let session = Session::start_on(status.clone(), false, |_| {}).await;
+    let session = Session::start_on(status.clone(), |_| {}).await;
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(!status.local_locked(), "重连后不能又锁上");
     session.grab().await;
@@ -625,7 +744,7 @@ async fn 会话_用户自己锁上的_手机走了也不解开() {
 async fn 会话_手机连着时改设置_仍锁着且不算手动锁定() {
     let status = Arc::new(ConnStatus::new());
     status.set_phone_remote(true);
-    let session = Session::start_on(status.clone(), false, |_| {}).await;
+    let session = Session::start_on(status.clone(), |_| {}).await;
     until(|| status.local_locked()).await;
     session.config.lock().unwrap().display_offset = 0.25;
     // 设置每秒看一次
@@ -654,6 +773,7 @@ async fn 会话_移动洪流保持点击落点且不穿越离开与重入边界(
                 seq,
                 x: seq as f32,
                 y: 40.0,
+                sent_us: 0,
             }))
             .unwrap();
     }
@@ -683,15 +803,17 @@ async fn 会话_移动洪流保持点击落点且不穿越离开与重入边界(
             seq: 131,
             x: 700.0,
             y: 40.0,
+            sent_us: 0,
         }))
         .unwrap();
     session.commands.send(enter).unwrap();
     session
         .commands
         .send(Msg::MouseMove(ms_proto::MouseMove {
-            seq: 1,
+            seq: 132,
             x: 33.0,
             y: 10.0,
+            sent_us: 0,
         }))
         .unwrap();
     until(|| session.state.pointer.lock().unwrap().last() == Some(&PointerCall::Move(33.0, 10.0)))
@@ -723,9 +845,8 @@ async fn 会话_移动洪流保持点击落点且不穿越离开与重入边界(
 }
 
 #[tokio::test]
-async fn 会话_新版对端移动走数据报_点击落点正确且迟到旧帧被丢弃() {
-    let session = Session::start_with(true).await;
-    assert!(session.own.motion_datagrams() && session.peer.motion_datagrams());
+async fn 会话_移动走数据报_点击落点正确且迟到旧帧被丢弃() {
+    let session = Session::start().await;
     let enter = Msg::EnterScreen(ms_proto::EnterScreen {
         entry_edge: Edge::Left,
         ratio: 0.5,
@@ -735,7 +856,12 @@ async fn 会话_新版对端移动走数据报_点击落点正确且迟到旧帧
     let datagram = |seq: u32, x: f32, y: f32| {
         session
             .peer
-            .send_datagram(&Msg::MouseMove(ms_proto::MouseMove { seq, x, y }))
+            .send_datagram(&Msg::MouseMove(ms_proto::MouseMove {
+                seq,
+                x,
+                y,
+                sent_us: 0,
+            }))
             .unwrap();
     };
     for seq in 1..=40 {
@@ -795,57 +921,20 @@ async fn 会话_新版对端移动走数据报_点击落点正确且迟到旧帧
 }
 
 #[tokio::test]
-async fn 会话_v10对端带时间戳的移动经数据报和可靠流都能注入() {
-    let session = Session::start_with(true).await;
-    assert!(session.own.move_stamps() && session.peer.move_stamps());
-    session
-        .commands
-        .send(Msg::EnterScreen(ms_proto::EnterScreen {
-            entry_edge: Edge::Left,
-            ratio: 0.5,
-        }))
-        .unwrap();
-    until(|| session.status.control_state() == ms_core::control::ControlState::Controlled).await;
-    let stamped = |seq: u32, x: f32| {
-        Msg::from(ms_proto::MouseMoveStamped {
-            seq,
-            x,
-            y: 40.0,
-            sent_us: seq * 1_000,
-        })
-    };
-    for seq in 1..=20 {
-        session
-            .peer
-            .send_datagram(&stamped(seq, seq as f32))
-            .unwrap();
-    }
-    until(|| session.state.pointer.lock().unwrap().last() == Some(&PointerCall::Move(20.0, 40.0)))
-        .await;
-    // 可靠流上的带时间戳移动（拖动或兜底路径）同样还原为普通移动。
-    session.commands.send(stamped(21, 300.0)).unwrap();
-    until(|| session.state.pointer.lock().unwrap().last() == Some(&PointerCall::Move(300.0, 40.0)))
-        .await;
-    session.running.store(false, Ordering::Release);
-    session.finish(None).await;
-}
-
-#[tokio::test]
-async fn 会话_v3对端互发机型_本端记录对端机型() {
-    let session = Session::start_with(true).await;
-    assert!(session.own.protocol_version() >= 3, "新版之间至少协商到 v3");
-    assert!(session.own.device_info() && session.peer.device_info());
+async fn 会话_互发机型_本端记录对端机型() {
+    let session = Session::start().await;
     until(|| {
-        session.peer_received.lock().unwrap().contains(
-            &Msg::from(ms_proto::DeviceInfo {
+        session
+            .peer_received
+            .lock()
+            .unwrap()
+            .contains(&kind(&Msg::from(ms_proto::DeviceInfo {
                 form: 0,
                 model: String::new(),
-            })
-            .msg_type(),
-        )
+            })))
     })
     .await;
-    let peer_fp = session.own.peer_fingerprint().expect("双向证书");
+    let peer_fp = session.own.peer_fingerprint();
     session
         .commands
         .send(Msg::DeviceInfo(ms_proto::DeviceInfo {
@@ -866,56 +955,24 @@ async fn 会话_v3对端互发机型_本端记录对端机型() {
 }
 
 #[tokio::test]
-async fn 会话_v1对端不会收到机型消息() {
+async fn 会话_互通名称_连接时报名_收到改名交给界面_排队的改名随心跳发出() {
     let session = Session::start().await;
-    assert_eq!(session.own.protocol_version(), 1);
-    assert!(!session.own.device_info());
-    // 心跳 Ping 到达说明握手后的消息已开始流动，此时仍不应出现 DeviceInfo。
-    until(|| {
-        session
-            .peer_received
-            .lock()
-            .unwrap()
-            .contains(&Msg::from(Ping { seq: 0, t0: 0 }).msg_type())
-    })
-    .await;
-    let device_info = Msg::from(ms_proto::DeviceInfo {
-        form: 0,
-        model: String::new(),
-    })
-    .msg_type();
-    assert!(!session.peer_received.lock().unwrap().contains(&device_info));
-    let device_name = Msg::from(ms_proto::DeviceName {
+    let name_kind = kind(&Msg::from(ms_proto::DeviceName {
         name: String::new(),
         yours: false,
-    })
-    .msg_type();
-    assert!(!session.peer_received.lock().unwrap().contains(&device_name));
-    session.running.store(false, Ordering::Release);
-    session.finish(None).await;
-}
-
-#[tokio::test]
-async fn 会话_v4对端互通名称_连接时报名_收到改名交给界面_排队的改名随心跳发出() {
-    let session = Session::start_with(true).await;
-    assert!(session.own.name_sync() && session.peer.name_sync());
-    let name_code = Msg::from(ms_proto::DeviceName {
-        name: String::new(),
-        yours: false,
-    })
-    .msg_type();
+    }));
     let count_names = || {
         session
             .peer_received
             .lock()
             .unwrap()
             .iter()
-            .filter(|code| **code == name_code)
+            .filter(|received| **received == name_kind)
             .count()
     };
     // 连接时报上本机名字。
     until(|| count_names() >= 1).await;
-    let peer_fp = session.own.peer_fingerprint().expect("双向证书");
+    let peer_fp = session.own.peer_fingerprint();
     // 对方报来自己的名字（含控制字符与超长部分会被清洗）。
     session
         .commands

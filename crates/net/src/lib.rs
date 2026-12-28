@@ -1,20 +1,19 @@
-//! ms-net —— 传输层：QUIC(quinn) 连接、mDNS 发现、心跳/断连/重连状态机。
-//! 网络常量以 SPEC.md §2 为准；断连原因码枚举见 SPEC.md §5（T-204 落地）。
+//! 两台电脑之间的加密连接、配对、局域网发现和断线重试的计时。
 
-pub mod cert;
-pub mod discovery;
-pub mod pairing;
-pub mod qos;
-pub mod quic;
-pub mod reconnect;
-pub mod session;
-pub mod transfer;
-pub mod verify;
+mod conn;
+mod discovery;
+mod endpoint;
+mod error;
+mod identity;
+mod pairing;
+mod socket;
+mod timing;
+mod tls;
 
-pub use cert::{Identity, fingerprint_hex, fingerprint_of};
-pub use discovery::{
-    Advertisement, Discovery, DiscoveryEvent, PeerInfo, PeerPeripheral, SERVICE_TYPE,
-};
-pub use pairing::{TrustStore, compute_sas};
-pub use quic::{Conn, Endpoint, FilesEndpoint, NetError};
-pub use reconnect::{Backoff, ConnState, DisconnectReason, HeartbeatTracker};
+pub use conn::{Conn, MsgRecvStream, MsgSendStream};
+pub use discovery::{Advertisement, Browser, Discovery, DiscoveryEvent, PeerInfo};
+pub use endpoint::{Endpoint, FilesEndpoint};
+pub use error::{NetError, Result};
+pub use identity::{Identity, discovery_id};
+pub use pairing::TrustStore;
+pub use timing::{Backoff, DisconnectReason, Heartbeat};
