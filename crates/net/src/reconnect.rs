@@ -1,7 +1,7 @@
 //! 心跳、断连与重连状态机（DEVELOPMENT.md §4.4，FR-6xx 核心）。
 //!
 //! 本模块为纯逻辑（退避序列、心跳判死、状态转移、reason code），便于确定性单测；
-//! 真实异步驱动（定时器、收发 Ping/Pong、重建连接）见 [`crate::session`]。
+//! 真实异步驱动（定时器、收发 Ping/Pong、重建连接）在 ms-app 的 daemon。
 
 use std::time::Duration;
 
@@ -32,15 +32,6 @@ impl DisconnectReason {
                 | DisconnectReason::VersionMismatch
         )
     }
-}
-
-/// 连接状态机状态（DEVELOPMENT.md §4.4）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ConnState {
-    Discovering,
-    Connecting,
-    Connected,
-    Reconnecting,
 }
 
 /// 指数退避（SPEC §2：0.5→1→2→4→8→10→10…，封顶 10s，无限重试）。

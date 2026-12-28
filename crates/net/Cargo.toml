@@ -17,7 +17,6 @@ rustls.workspace = true
 rustls-pki-types.workspace = true
 rcgen.workspace = true
 sha2.workspace = true
-futures-util.workspace = true
 bytes.workspace = true
 mdns-sd.workspace = true
 socket2.workspace = true

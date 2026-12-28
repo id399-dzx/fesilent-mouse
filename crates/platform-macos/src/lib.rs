@@ -54,9 +54,6 @@ pub mod screen;
 pub mod secure_store;
 
 #[cfg(target_os = "macos")]
-pub mod watchdog;
-
-#[cfg(target_os = "macos")]
 pub mod window;
 
 #[cfg(target_os = "macos")]

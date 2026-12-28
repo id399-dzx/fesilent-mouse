@@ -7,7 +7,6 @@ pub mod pairing;
 pub mod qos;
 pub mod quic;
 pub mod reconnect;
-pub mod session;
 pub mod transfer;
 pub mod verify;
 
@@ -17,4 +16,4 @@ pub use discovery::{
 };
 pub use pairing::{TrustStore, compute_sas};
 pub use quic::{Conn, Endpoint, FilesEndpoint, NetError};
-pub use reconnect::{Backoff, ConnState, DisconnectReason, HeartbeatTracker};
+pub use reconnect::{Backoff, DisconnectReason, HeartbeatTracker};

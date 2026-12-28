@@ -9,7 +9,6 @@ pub mod brightness;
 pub mod display_modes;
 pub mod scroll;
 pub mod smooth_scroll;
-pub mod stub;
 pub mod synthetic;
 
 use std::fmt;

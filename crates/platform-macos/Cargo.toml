@@ -6,7 +6,6 @@ rust-version.workspace = true
 
 [dependencies]
 ms-platform.workspace = true
-ms-core.workspace = true
 tracing.workspace = true
 
 # macOS 原生依赖只在目标平台引入

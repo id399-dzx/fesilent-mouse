@@ -61,6 +61,7 @@ else
 fi
 
 step "任务编号（不重复、提交已登记）" python3 scripts/check-task-ids.py
+step "上游代码（只减不增）" python3 scripts/upstream-lines.py check
 
 if [[ "$QUICK" == 0 ]]; then
   step "全部测试（不提前停止）" cargo test --workspace --no-fail-fast --locked
