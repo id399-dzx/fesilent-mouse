@@ -282,4 +282,4 @@
 | F-1115 | 重写第三批：剪贴板与文件（`clip` `clip_sync` `transfers` `xfer`、`ms-net::transfer`、两端剪贴板读写）。验证：`python3 scripts/upstream-lines.py check`、`bash scripts/verify.sh`；[HUMAN H-2] 两个方向各复制文字、图片、文件，拖一次文件 | 待办 |
 | F-1116 | 重写第四批：键鼠引擎（`ms-core`）和两端的捕获、注入、键位表。`crossing_matrix` 的场景一格不能少。验证：`python3 scripts/upstream-lines.py check`、`bash scripts/verify.sh`；[HUMAN H-2/H-5] 两边鼠标各推过去、收回、锁定 | 待办 |
 | F-1117 | 重写第五批：主程序里零散的上游代码（`daemon` `ui` `config` `cli` `diag` 等）和文档（SPEC / REQUIREMENTS / DEVELOPMENT / TECH-REVIEW），改写 NOTICE。验证：`python3 scripts/upstream-lines.py` 只剩语言本身绕不开的写法、`bash scripts/verify.sh` | 待办 |
-| F-1118 | 后台占用降到五分之一：主程序加手机屏组件，日常平均占一个核心的 2.25%（2026-12-27 按 47 小时累计算出）降到 0.45% 以下，没连手机时手机屏组件不再定时检查。验证：装机后连续运行 24 小时，用累计 CPU 时间算 | 待办 |
+| F-1118 | 后台占用降到五分之一：主程序加手机屏组件，日常平均占一个核心的 2.25%（2026-12-27 按 47 小时累计算出）降到 0.45% 以下，没连手机时手机屏组件不再定时检查。验证：装机后连续运行 24 小时，用累计 CPU 时间算 | 待人工：代码已改好、未装机。47 小时累计里主程序 15 分钟，其中 4 分钟是「等第二次启动」的线程每 10 毫秒醒一次（改成一直睡到有人连）、状态胶囊每 0.9 秒重画一次（改成内容没变就不画）；手机屏组件 49.5 分钟是每 0.5 秒查一遍远控（没人连、没有手机屏、装的远控都会打推流日志时改成 5 秒一次，一开推流马上叫醒）。装机后跑满 24 小时，`ps -o etime,time` 算两个进程的累计占用，合计低于 0.45% 才算完成；再用手机连一次，进手机屏不应比以前慢 |

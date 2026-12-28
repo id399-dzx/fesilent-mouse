@@ -34,6 +34,7 @@ pub struct InstanceGuard {
     receiver: Option<Receiver<()>>,
     stop: Arc<AtomicBool>,
     accepting: Arc<AtomicBool>,
+    address: SocketAddr,
     server: Option<JoinHandle<()>>,
 }
 
@@ -51,7 +52,11 @@ impl Drop for InstanceGuard {
     fn drop(&mut self) {
         self.accepting.store(false, Ordering::Release);
         self.stop.store(true, Ordering::Release);
-        if let Some(server) = self.server.take() {
+        // 监听线程平时一直睡着等人来（F-1118）；连它一下叫醒，好让它看到该退出了。
+        // 连不上就不等它：进程退出时它自然结束。
+        if let Some(server) = self.server.take()
+            && TcpStream::connect_timeout(&self.address, REQUEST_TIMEOUT).is_ok()
+        {
             // 每个客户端都有总超时，恶意或异常连接不能让退出无限等待。
             let _ = server.join();
         }
@@ -179,7 +184,6 @@ fn open_private(path: &Path, truncate: bool) -> io::Result<File> {
 
 fn start_primary(file: File, directory: &Path) -> io::Result<Launch> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
-    listener.set_nonblocking(true)?;
     // 使用现有密码学随机源生成一次性秘密。只在内存创建，不读取或保存设备身份。
     let random = ms_net::cert::Identity::generate()
         .map_err(|_| io::Error::other("无法创建本机窗口唤出凭据。"))?;
@@ -188,9 +192,10 @@ fn start_primary(file: File, directory: &Path) -> io::Result<Launch> {
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect();
+    let address = listener.local_addr()?;
     let endpoint = Endpoint {
         version: 1,
-        port: listener.local_addr()?.port(),
+        port: address.port(),
         primary_pid: std::process::id(),
         token: token.clone(),
     };
@@ -209,15 +214,16 @@ fn start_primary(file: File, directory: &Path) -> io::Result<Launch> {
     let server = std::thread::Builder::new()
         .name("fesilent-instance".into())
         .spawn(move || {
-            while !server_stop.load(Ordering::Acquire) {
-                match listener.accept() {
+            loop {
+                let accepted = listener.accept();
+                if server_stop.load(Ordering::Acquire) {
+                    break;
+                }
+                match accepted {
                     Ok((stream, address)) if address.ip().is_loopback() => {
                         handle_request(stream, &token, &sender, &server_accepting);
                     }
                     Ok(_) => {}
-                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(10))
-                    }
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                     Err(_) => break,
                 }
@@ -228,6 +234,7 @@ fn start_primary(file: File, directory: &Path) -> io::Result<Launch> {
         receiver: Some(receiver),
         stop,
         accepting,
+        address,
         server: Some(server),
     }))
 }

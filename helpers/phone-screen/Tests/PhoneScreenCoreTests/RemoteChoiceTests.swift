@@ -22,6 +22,13 @@ private func remotes(running: [RemoteIdentity] = [], closed: [RemoteIdentity] = 
 }
 
 struct RemoteChoiceTests {
+    @Test func 装着的都会在开推流时打日志_才不用每拍去看() {
+        #expect(remotes(running: [uu], closed: [askLink, toDesk]).logCapture)
+        for silent in [crossDesk, rustDesk] {
+            #expect(!remotes(running: [uu], closed: [silent]).logCapture, "\(silent.logName) 没有这种日志")
+        }
+    }
+
     private func likely(_ all: [RemotePresence], connected: RemoteIdentity? = nil, last: String? = nil) -> String? {
         all.likely(connected: connected, last: last)?.remote.displayName
     }

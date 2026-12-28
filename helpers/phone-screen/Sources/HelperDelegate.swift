@@ -146,8 +146,10 @@ final class HelperDelegate: NSObject, NSApplicationDelegate {
 
     /// 有开着的远控只在连上那一刻认屏，就先把屏备好；它退出了再撤
     private func remotesChanged() {
+        controller.remotesLogCapture = own.remotes.logCapture
         guard started, !preview, !controller.state.quitting else { return }
         controller.setKeepScreensReady(own.remotes.needScreenReady)
+        controller.wake()
     }
 
     private func conflictsChanged() {

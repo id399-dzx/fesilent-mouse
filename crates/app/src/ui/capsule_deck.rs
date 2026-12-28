@@ -1658,6 +1658,45 @@ mod tests {
     }
 
     #[test]
+    fn 收起的胶囊_看得见的内容变了才要重画() {
+        let look = |change: fn(&mut CapsuleSnapshot)| {
+            let mut snap = Deck::new(DeckTab::Clipboard).snap;
+            change(&mut snap);
+            CompactLook::of(&snap)
+        };
+        let before = look(|_| {});
+        // 上面不显示的：内容照旧，不用画
+        assert_eq!(before, look(|s| s.displays_loading = false));
+        assert_eq!(before, look(|s| s.keep_awake = true));
+        // 显示出来的，一样变了都要画
+        let shown: [fn(&mut CapsuleSnapshot); 9] = [
+            |s| s.dark = true,
+            |s| s.edge = CapsuleEdge::Left,
+            |s| s.phase = ConnectionPhase::Reconnecting,
+            |s| s.control_state = ControlState::Local,
+            |s| s.locked = true,
+            |s| s.rtt_ms = Some(52),
+            |s| s.active_device_name = Some("客厅的电脑".into()),
+            |s| s.active_device_battery = Some((99, true)),
+            |s| {
+                s.peripherals.push(CapsulePeripheral {
+                    name: "MX Master 3S Mouse".into(),
+                    percent: Some(15),
+                    estimated: false,
+                    wired: false,
+                    from_peer: false,
+                    stale: false,
+                });
+            },
+        ];
+        for (at, change) in shown.into_iter().enumerate() {
+            assert_ne!(before, look(change), "第 {at} 样");
+        }
+        // 延迟不高时不显示数字，小幅波动不用画
+        assert_eq!(look(|s| s.rtt_ms = Some(3)), look(|s| s.rtt_ms = Some(4)));
+    }
+
+    #[test]
     fn 回车只在剪贴板页粘贴() {
         for &(tab, title) in DeckTab::ALL {
             let mut deck = Deck::new(tab);

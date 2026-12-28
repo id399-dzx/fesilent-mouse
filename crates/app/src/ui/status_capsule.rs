@@ -536,6 +536,10 @@ pub(super) struct StatusCapsule {
     last_frame: Instant,
     next_wake: Option<Instant>,
     redraw_pending: bool,
+    /// 这次重画只是到点刷新：看得见的内容没变就不画（F-1118）
+    timed_refresh: bool,
+    /// 收起的胶囊画停稳时的样子
+    resting: Option<CompactLook>,
     pointer_inside: bool,
     hover_enter_at: Option<Instant>,
     hover_leave_at: Option<Instant>,
@@ -614,6 +618,8 @@ impl StatusCapsule {
             last_frame: now,
             next_wake: None,
             redraw_pending: false,
+            timed_refresh: false,
+            resting: None,
             pointer_inside: false,
             hover_enter_at: None,
             hover_leave_at: None,
@@ -1385,6 +1391,7 @@ impl StatusCapsule {
         }
         if self.visible && !self.redraw_pending && self.next_wake.is_some_and(|due| now >= due) {
             self.request_frame();
+            self.timed_refresh = true;
         }
     }
 
@@ -1416,11 +1423,13 @@ impl StatusCapsule {
             return;
         }
         self.redraw_pending = true;
+        self.timed_refresh = false;
         self.window.request_redraw();
     }
 
     pub(super) fn draw(&mut self, snap: &CapsuleSnapshot, make_current: bool) -> CapsuleAction {
         self.redraw_pending = false;
+        let timed = std::mem::take(&mut self.timed_refresh);
         if !self.visible || self.stage == Stage::Hidden {
             self.next_wake = None;
             return CapsuleAction::None;
@@ -1437,6 +1446,11 @@ impl StatusCapsule {
         }
 
         let now = Instant::now();
+        let look = CompactLook::of(snap);
+        if timed && !self.pointer_inside && self.resting.as_ref() == Some(&look) {
+            self.next_wake = Some(now + IDLE_REFRESH);
+            return CapsuleAction::None;
+        }
         if let Some(start) = self.preview_morph_start {
             let t = now.saturating_duration_since(start).as_secs_f32();
             if t > 3.5 && self.stage == Stage::Expanded {
@@ -1732,6 +1746,8 @@ impl StatusCapsule {
             || self.drag_origin.is_some()
             || self.stage == Stage::Toast
             || active_transfer.is_some();
+        let resting = self.stage == Stage::Compact && !needs_anim && !self.preview_locked;
+        self.resting = resting.then_some(look);
         self.next_wake = if !self.visible {
             None
         } else if needs_anim {
@@ -1813,6 +1829,33 @@ fn status_accent(snap: &CapsuleSnapshot) -> (Color32, String, Option<String>) {
         }
         ConnectionPhase::Listening => (ACCENT_GREEN, "等待接入".into(), None),
         ConnectionPhase::Idle => (c_muted(), "待连接".into(), None),
+    }
+}
+
+/// 收起的胶囊上看得见的全部内容。没变就不用重画。
+#[derive(Debug, PartialEq)]
+pub(super) struct CompactLook {
+    dark: bool,
+    size: (f64, f64),
+    status: (Color32, String, Option<String>),
+    connected: bool,
+    transfer: bool,
+    battery: Option<(u8, bool)>,
+    peripherals: Vec<(PeripheralKind, u8)>,
+}
+
+impl CompactLook {
+    pub(super) fn of(snap: &CapsuleSnapshot) -> Self {
+        let transfer = active_transfer_summary().is_some();
+        Self {
+            dark: snap.dark,
+            size: compact_size_for(snap.edge, snap, transfer),
+            status: status_accent(snap),
+            connected: snap.phase == ConnectionPhase::Connected,
+            transfer,
+            battery: snap.active_device_battery,
+            peripherals: compact_peripherals(&snap.peripherals),
+        }
     }
 }
 
