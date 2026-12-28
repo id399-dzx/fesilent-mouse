@@ -212,3 +212,164 @@ impl Drop for Prepared {
         let _ = unsafe { GlobalFree(Some(self.memory)) };
     }
 }
+
+/// 会改掉系统剪贴板，所以平时不跑；只在 CI 的 Windows 机器上跑（见 build.yml）。
+/// 每种内容都让系统自带的 PowerShell 读一次、写一次，证明别的程序也认。
+#[cfg(test)]
+mod real_clipboard {
+    use std::error::Error as StdError;
+    use std::process::Command;
+    use std::{env, fs, result};
+
+    use super::*;
+
+    type TestResult<T = ()> = result::Result<T, Box<dyn StdError>>;
+
+    const TEXT: &str = "第一行\r\n表情😀 a&b";
+
+    fn powershell(script: &str) -> TestResult<String> {
+        let script = format!(
+            "$ErrorActionPreference='Stop'; Add-Type -AssemblyName System.Windows.Forms,System.Drawing; {script}"
+        );
+        let output = Command::new("powershell")
+            .args(["-NoProfile", "-STA", "-Command", &script])
+            .output()?;
+        if !output.status.success() {
+            return Err(String::from_utf8_lossy(&output.stderr).into());
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    }
+
+    /// PowerShell 输出中文要看系统语言，改成输出每个字的编号来比。
+    fn codes(text: &str) -> String {
+        let units: Vec<_> = text.encode_utf16().map(|unit| unit.to_string()).collect();
+        units.join(",")
+    }
+
+    fn png(width: u32, height: u32, pixel: [u8; 4]) -> TestResult<Vec<u8>> {
+        let mut bytes = Vec::new();
+        let mut encoder = png::Encoder::new(&mut bytes, width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let pixels = usize::try_from(width * height)?;
+        encoder
+            .write_header()?
+            .write_image_data(&pixel.repeat(pixels))?;
+        Ok(bytes)
+    }
+
+    #[test]
+    #[ignore = "会改掉系统剪贴板，只在 CI 上跑"]
+    fn text() -> TestResult {
+        let mut clipboard = WinClipboard;
+        let before = clipboard.change_count()?;
+        clipboard.write(&ClipboardContent::Text(TEXT.into()))?;
+        assert_ne!(clipboard.change_count()?, before);
+        assert_eq!(clipboard.read()?, Some(ClipboardContent::Text(TEXT.into())));
+        assert!(clipboard.read_files()?.is_empty());
+        let seen = powershell("[int[]][char[]](Get-Clipboard -Raw) -join ','")?;
+        assert_eq!(seen, codes(TEXT));
+
+        powershell("Set-Clipboard -Value '别的程序写的'")?;
+        assert_eq!(
+            clipboard.read()?,
+            Some(ClipboardContent::Text("别的程序写的".into()))
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "会改掉系统剪贴板，只在 CI 上跑"]
+    fn html() -> TestResult {
+        let mut clipboard = WinClipboard;
+        let content = ClipboardContent::Html("<p>中</p><p>文</p>".into());
+        clipboard.write(&content)?;
+        assert_eq!(clipboard.read()?, Some(content));
+        let seen = powershell(
+            "[int[]][char[]](Get-Clipboard -Raw) -join ','; [Windows.Forms.Clipboard]::ContainsText('Html')",
+        )?;
+        assert_eq!(
+            seen.replace("\r\n", " "),
+            format!("{} True", codes("中\n文"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "会改掉系统剪贴板，只在 CI 上跑"]
+    fn picture() -> TestResult {
+        let mut clipboard = WinClipboard;
+        let orange = png(3, 2, [255, 128, 0, 255])?;
+        clipboard.write(&ClipboardContent::Png(orange.clone()))?;
+        let Some(ClipboardContent::Png(back)) = clipboard.read()? else {
+            return Err("读回来的不是图片".into());
+        };
+        assert!(back.starts_with(&orange));
+        let seen = powershell(
+            "$i=Get-Clipboard -Format Image; \"$($i.Width)x$($i.Height) $($i.GetPixel(2,1).ToArgb().ToString('x8'))\"",
+        )?;
+        assert_eq!(seen, "3x2 ffff8000");
+
+        // 截图工具多半只放位图，没有 PNG。
+        powershell(
+            "$b=New-Object Drawing.Bitmap 4,3; $b.SetPixel(1,2,[Drawing.Color]::Red); [Windows.Forms.Clipboard]::SetImage($b)",
+        )?;
+        let Some(ClipboardContent::Png(shot)) = clipboard.read()? else {
+            return Err("截图没有读成图片".into());
+        };
+        let mut reader = png::Decoder::new(std::io::Cursor::new(shot)).read_info()?;
+        let mut pixels = vec![0; reader.output_buffer_size()];
+        let info = reader.next_frame(&mut pixels)?;
+        assert_eq!((info.width, info.height), (4, 3));
+        let channels = info.color_type.samples();
+        let at = (2 * 4 + 1) * channels;
+        assert_eq!(pixels.get(at..at + 3), Some([255, 0, 0].as_slice()));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "会改掉系统剪贴板，只在 CI 上跑"]
+    fn files() -> TestResult {
+        let mut clipboard = WinClipboard;
+        let dir = env::temp_dir().join("fesilent 剪贴板测试");
+        fs::create_dir_all(&dir)?;
+        // 临时目录可能是短名，换成完整的再比。
+        let full = |path: &PathBuf| fs::canonicalize(path);
+        let paths = ["报告 1.txt", "图#%片.png"].map(|name| dir.join(name));
+        for path in &paths {
+            fs::write(path, "x")?;
+        }
+        clipboard.write_files(&paths)?;
+        assert_eq!(clipboard.read_files()?, paths);
+        let seen = powershell(
+            "$n=(Get-Clipboard -Format FileDropList | ForEach-Object Name) -join '|'; [int[]][char[]]$n -join ','",
+        )?;
+        assert_eq!(seen, codes("报告 1.txt|图#%片.png"));
+
+        clipboard.write(&ClipboardContent::Text("换掉".into()))?;
+        let [first, second] = paths.each_ref().map(|path| path.display());
+        powershell(&format!("Set-Clipboard -LiteralPath '{first}','{second}'"))?;
+        let back: Vec<_> = clipboard
+            .read_files()?
+            .iter()
+            .map(full)
+            .collect::<result::Result<_, _>>()?;
+        let expected: Vec<_> = paths.iter().map(full).collect::<result::Result<_, _>>()?;
+        assert_eq!(back, expected);
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "会改掉系统剪贴板，只在 CI 上跑"]
+    fn concealed_content_is_left_alone() -> TestResult {
+        let ignore = registered(w!("Clipboard Viewer Ignore"))?;
+        let password = crate::clipboard_fmt::text_to_utf16("密码");
+        replace_clipboard(vec![
+            Prepared::new(CF_UNICODETEXT.0.into(), &password)?,
+            Prepared::new(ignore, &[1])?,
+        ])?;
+        assert_eq!(WinClipboard.read()?, None);
+        Ok(())
+    }
+}
