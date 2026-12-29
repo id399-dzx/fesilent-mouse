@@ -125,6 +125,15 @@ impl Transfers {
         !self.lock().running.is_empty()
     }
 
+    /// 这几条里还有没传完的，而且没有一条失败或取消。
+    pub fn on_their_way(&self, ids: &[u64]) -> bool {
+        let lists = self.lock();
+        let ours = |transfer: &Transfer| ids.contains(&transfer.id);
+        let mut ended = lists.ended.iter().filter(|transfer| ours(transfer));
+        lists.running.iter().any(|running| ours(&running.transfer))
+            && ended.all(|transfer| transfer.phase == Phase::Done)
+    }
+
     /// 所有正在收的合起来收了几成；没有在收的为 `None`。
     pub fn receive_progress(&self) -> Option<f32> {
         let lists = self.lock();
@@ -252,6 +261,11 @@ pub struct Ticket {
 }
 
 impl Ticket {
+    /// 在传输列表里的编号。
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
     /// 干完这条传输的活儿并记下结果；用户取消就立刻丢开它。没有干完返回 `None`。
     pub async fn run<T>(&self, work: impl Future<Output = Result<T>>) -> Option<T> {
         let mut approved = self.approved.clone();

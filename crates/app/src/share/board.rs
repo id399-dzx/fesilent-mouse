@@ -80,25 +80,18 @@ impl Board {
 impl State {
     /// 用户新复制的东西；没有新的、不能发的返回 `None`。
     pub fn take_new(&mut self) -> Result<Option<Copied>> {
-        let mut now = self.access.change_count()?;
-        if Some(now) == self.sent || Some(now) == self.written {
+        // 先记序号再读：读的时候用户又复制了，下次离开还会再发。
+        let now = Some(self.access.change_count()?);
+        if now == self.sent || now == self.written {
             return Ok(None);
         }
-        let (mut files, mut content) = self.read()?;
-        // 很多软件等人来读才给数据，给的时候序号也会变，和用户又复制了一次分不出来。
-        // 变了就再读：给过的不会再给，又复制的这就读到了。一直在变就先发，下次离开再看。
-        for _ in 0..3 {
-            let after = self.access.change_count()?;
-            if after == now {
-                break;
-            }
-            now = after;
-            (files, content) = self.read()?;
-        }
-        self.sent = Some(now);
+        let files = self.access.read_files()?;
         if !files.is_empty() {
+            self.sent = now;
             return Ok(Some(Copied::Files(files)));
         }
+        let content = self.access.read()?;
+        self.sent = now;
         let Some(content) = content else {
             return Ok(None);
         };
@@ -115,17 +108,6 @@ impl State {
             size,
         };
         Ok(Some(Copied::Content(offer, content)))
-    }
-
-    /// 剪贴板里现在的东西；有文件就不看别的。
-    fn read(&mut self) -> Result<(Vec<PathBuf>, Option<ClipboardContent>)> {
-        let files = self.access.read_files()?;
-        let content = if files.is_empty() {
-            self.access.read()?
-        } else {
-            None
-        };
-        Ok((files, content))
     }
 
     /// 一份内容收完了。

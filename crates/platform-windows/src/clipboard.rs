@@ -360,13 +360,13 @@ mod real_clipboard {
         Ok(())
     }
 
-    /// 资源管理器这类软件复制时先不给数据（`OleSetClipboard`），有人来读才给；那一读序号就变，
-    /// 再读就不变了。`ms-app` 靠这一点分清「给数据」和「用户又复制了一次」（F-1123）。
+    /// 不管是我们来读，还是别的程序拿去粘贴，序号都不变；
+    /// `ms-app` 靠序号判断用户有没有又复制。
     #[test]
     #[ignore = "会改掉系统剪贴板，只在 CI 上跑"]
-    fn files_given_on_read_settle_after_one_read() -> TestResult {
+    fn reading_does_not_look_like_another_copy() -> TestResult {
         let mut clipboard = WinClipboard;
-        let file = env::temp_dir().join("fesilent-given-on-read.txt");
+        let file = env::temp_dir().join("fesilent-reading.txt");
         fs::write(&file, "x")?;
         clipboard.write(&ClipboardContent::Text("before".into()))?;
         let before = clipboard.change_count()?;
@@ -396,17 +396,11 @@ mod real_clipboard {
             sleep(Duration::from_millis(500));
             let copied = clipboard.change_count()?;
             assert_eq!(clipboard.read_files()?.len(), 1);
-            let given = clipboard.change_count()?;
-            println!("复制后 {copied}，读过一次 {given}");
-            assert_ne!(given, copied, "读的那一下序号没有变");
-            for _ in 0..3 {
-                assert_eq!(clipboard.read_files()?.len(), 1);
-            }
-            assert_eq!(clipboard.change_count()?, given);
+            assert_eq!(clipboard.change_count()?, copied);
             powershell(
                 "$d=[Windows.Forms.Clipboard]::GetDataObject(); foreach($f in $d.GetFormats()){$null=$d.GetData($f)}",
             )?;
-            println!("在本机粘贴过 {}", clipboard.change_count()?);
+            assert_eq!(clipboard.change_count()?, copied);
             Ok(())
         })();
         copier.kill()?;

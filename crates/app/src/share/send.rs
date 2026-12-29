@@ -4,6 +4,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::SystemTime;
 
 use ms_net::{Conn, MsgSendStream};
 use ms_platform::ClipboardContent;
@@ -25,10 +26,26 @@ const CONFIRM_ABOVE: u64 = 1024 * 1024 * 1024;
 
 /// 光标每离开一次，就把用户新复制的发出去。上一次还没读完时又离开几次，合起来只再看一次。
 pub async fn follow_cursor(session: Arc<Session>) {
+    let mut last = Batch::default();
     loop {
         session.cursor_left.notified().await;
         match session.board.run(State::take_new).await {
-            Ok(Some(Copied::Files(paths))) => send_copied(&session, paths),
+            Ok(Some(Copied::Files(paths))) => {
+                let files = stamped(paths).await;
+                // 大文件没传完时粘贴不了，用户常会回来再复制一次。等正在传的那份就好；
+                // 重发的话，那份收完了也不进剪贴板，还多出一个文件（F-1123）。
+                if last.files == files && last.on_its_way(&session) {
+                    tracing::info!("复制的文件还在传，不重复发");
+                    continue;
+                }
+                let paths = files.iter().map(|(path, _)| path.clone()).collect();
+                let (copy, transfers) = send_copied(&session, paths);
+                last = Batch {
+                    copy,
+                    files,
+                    transfers,
+                };
+            }
             Ok(Some(Copied::Content(mut offer, content))) => {
                 offer.copy = session.next_copy.fetch_add(1, Ordering::Relaxed);
                 session.spawn(send_content(session.clone(), offer, content));
@@ -37,6 +54,35 @@ pub async fn follow_cursor(session: Arc<Session>) {
             Err(error) => tracing::warn!("读剪贴板失败，下次离开时再试：{error}"),
         }
     }
+}
+
+/// 光标离开时发的上一批文件。
+#[derive(Default)]
+struct Batch {
+    copy: u64,
+    files: Vec<(PathBuf, Stamp)>,
+    transfers: Vec<u64>,
+}
+
+/// 大小和修改时间，变了就是另一个文件；读不到的为 `None`。
+type Stamp = Option<(u64, Option<SystemTime>)>;
+
+impl Batch {
+    /// 还是最新的一次复制，也还在好好地传。
+    fn on_its_way(&self, session: &Session) -> bool {
+        session.next_copy.load(Ordering::Relaxed) == self.copy + 1
+            && session.transfers.on_their_way(&self.transfers)
+    }
+}
+
+async fn stamped(paths: Vec<PathBuf>) -> Vec<(PathBuf, Stamp)> {
+    let mut files = Vec::with_capacity(paths.len());
+    for path in paths {
+        let meta = fs::metadata(&path).await.ok();
+        let stamp = meta.map(|meta| (meta.len(), meta.modified().ok()));
+        files.push((path, stamp));
+    }
+    files
 }
 
 async fn send_content(session: Arc<Session>, offer: ClipboardOffer, content: ClipboardContent) {
@@ -54,19 +100,25 @@ async fn send_content(session: Arc<Session>, offer: ClipboardOffer, content: Cli
     }
 }
 
-/// 发用户复制的文件，算一次复制。
-pub fn send_copied(session: &Arc<Session>, paths: Vec<PathBuf>) {
+/// 发用户复制的文件，算一次复制。返回是第几次复制，以及每个文件在传输列表里的编号。
+pub fn send_copied(session: &Arc<Session>, paths: Vec<PathBuf>) -> (u64, Vec<u64>) {
     let files = paths.into_iter().map(|path| (path, Uuid::new_v4()));
     let copy = session.next_copy.fetch_add(1, Ordering::Relaxed);
-    send_files(session, files.collect(), Some(copy));
+    (copy, send_files(session, files.collect(), Some(copy)))
 }
 
 /// 在后台各发各的。`copy` 是第几次复制，拖放的没有。
-pub fn send_files(session: &Arc<Session>, files: Vec<(PathBuf, Uuid)>, copy: Option<u64>) {
+pub fn send_files(
+    session: &Arc<Session>,
+    files: Vec<(PathBuf, Uuid)>,
+    copy: Option<u64>,
+) -> Vec<u64> {
+    let mut transfers = Vec::with_capacity(files.len());
     for (path, id) in files {
         let name = path.file_name().unwrap_or(path.as_os_str());
         let name = name.to_string_lossy().into_owned();
         let ticket = session.transfers.begin(name.clone(), Dir::Outgoing, 0);
+        transfers.push(ticket.id());
         let offer = FileOffer {
             id,
             name,
@@ -82,6 +134,7 @@ pub fn send_files(session: &Arc<Session>, files: Vec<(PathBuf, Uuid)>, copy: Opt
             }
         });
     }
+    transfers
 }
 
 async fn send_file(

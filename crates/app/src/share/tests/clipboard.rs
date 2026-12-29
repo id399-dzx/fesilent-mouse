@@ -62,44 +62,6 @@ async fn 同样的内容离开两次只发一次() {
 }
 
 #[tokio::test]
-async fn 等人来读才给数据的内容也只发一次() {
-    let p = sharing("读时才给").await;
-    let content = Text("读时才给".into());
-    p.a.clipboard.with(|state| state.given_on_read = 1);
-    p.a.copy_and_leave("读时才给");
-    until("到了 b", || p.b.clipboard.text().is_some()).await;
-    for _ in 0..2 {
-        p.a.share().cursor_left();
-        a_while().await;
-    }
-    assert_eq!(p.b.clipboard.with(|state| state.writes), 1);
-    assert_eq!(records_of(&content), [false, true]);
-}
-
-#[tokio::test]
-async fn 读的同时用户又复制的也会发() {
-    let p = sharing("读的同时").await;
-    p.a.clipboard
-        .with(|state| state.copied_meanwhile = Some(Text("读的同时：后复制的".into())));
-    p.a.copy_and_leave("读的同时：先复制的");
-    a_while().await;
-    p.a.share().cursor_left();
-    until("后复制的到了", || {
-        p.b.clipboard.text().as_deref() == Some("读的同时：后复制的")
-    })
-    .await;
-}
-
-#[tokio::test]
-async fn 剪贴板一直在变也照样发() {
-    let p = sharing("一直在变").await;
-    p.a.clipboard.with(|state| state.given_on_read = u32::MAX);
-    p.a.copy_and_leave("一直在变");
-    until("到了 b", || p.b.clipboard.text().is_some()).await;
-    assert!(p.a.clipboard.with(|state| state.reads) < 10, "不能一直读");
-}
-
-#[tokio::test]
 async fn 新会话里从没发过() {
     let mut p = sharing("新会话").await;
     p.a.copy_and_leave("新会话");
