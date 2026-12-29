@@ -10,10 +10,8 @@ on:
     paths-ignore:
       - '**/*.md'
       - 'docs/**'
+  # 不能忽略只改文档的 PR：main 要求 Windows 检查通过才能合并，检查不启动就永远合不进去。
   pull_request:
-    paths-ignore:
-      - '**/*.md'
-      - 'docs/**'
   workflow_dispatch:
 
 permissions:
