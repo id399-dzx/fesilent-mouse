@@ -112,7 +112,7 @@ jobs:
       - name: Test the real system clipboard
         shell: pwsh
         run: |
-          cargo test -p ms-platform-windows --target x86_64-pc-windows-msvc --locked real_clipboard -- --ignored --test-threads=1 | Tee-Object -FilePath clipboard.log
+          cargo test -p ms-platform-windows --target x86_64-pc-windows-msvc --locked real_clipboard -- --ignored --nocapture --test-threads=1 | Tee-Object -FilePath clipboard.log
           if ($LASTEXITCODE -ne 0) { throw 'real clipboard tests failed' }
           if (-not (Select-String -Path clipboard.log -Pattern 'test result: ok\. [1-9]' -Quiet)) { throw 'no real clipboard test ran' }
       - name: Check Clippy warnings

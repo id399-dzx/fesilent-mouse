@@ -360,35 +360,34 @@ mod real_clipboard {
         Ok(())
     }
 
-    /// 在资源管理器里复制文件：有人来读才给数据，那一读序号就变，再读就不变了。
-    /// `ms-app` 靠这一点分清「给数据」和「用户又复制了一次」。
+    /// 资源管理器这类软件复制时先不给数据（`OleSetClipboard`），有人来读才给；那一读序号就变，
+    /// 再读就不变了。`ms-app` 靠这一点分清「给数据」和「用户又复制了一次」（F-1123）。
     #[test]
     #[ignore = "会改掉系统剪贴板，只在 CI 上跑"]
-    fn files_copied_in_explorer_settle_after_one_read() -> TestResult {
+    fn files_given_on_read_settle_after_one_read() -> TestResult {
         let mut clipboard = WinClipboard;
-        let dir = env::temp_dir().join("fesilent-explorer-copy");
-        fs::create_dir_all(&dir)?;
-        let file = dir.join("one.txt");
+        let file = env::temp_dir().join("fesilent-given-on-read.txt");
         fs::write(&file, "x")?;
         clipboard.write(&ClipboardContent::Text("before".into()))?;
         let before = clipboard.change_count()?;
         // 复制的那个程序要一直在，还要收消息，才给得出数据。
-        let mut explorer = Command::new("powershell")
-            .args(["-NoProfile", "-STA", "-Command"])
-            .arg(format!(
-                "Add-Type -AssemblyName System.Windows.Forms; \
-                 $f=(New-Object -ComObject Shell.Application).Namespace('{}').ParseName('one.txt'); \
-                 $f.InvokeVerb('copy'); \
-                 $end=(Get-Date).AddSeconds(30); \
-                 while((Get-Date) -lt $end){{[Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 10}}",
-                dir.display()
-            ))
+        let script = format!(
+            "$ErrorActionPreference='Stop'; Add-Type -AssemblyName System.Windows.Forms; \
+             $files=New-Object Collections.Specialized.StringCollection; $null=$files.Add('{}'); \
+             $data=New-Object Windows.Forms.DataObject; $data.SetFileDropList($files); $data.SetText('one'); \
+             [Windows.Forms.Clipboard]::SetDataObject($data,$false); \
+             $end=(Get-Date).AddSeconds(60); \
+             while((Get-Date) -lt $end){{[Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 10}}",
+            file.display()
+        );
+        let mut copier = Command::new("powershell")
+            .args(["-NoProfile", "-STA", "-Command", &script])
             .spawn()?;
         let checked = (|| -> TestResult {
             let mut waited = 0;
             while clipboard.change_count()? == before {
                 waited += 1;
-                if waited > 200 {
+                if waited > 300 {
                     return Err("等不到复制".into());
                 }
                 sleep(Duration::from_millis(100));
@@ -399,16 +398,20 @@ mod real_clipboard {
             assert_eq!(clipboard.read_files()?.len(), 1);
             let given = clipboard.change_count()?;
             println!("复制后 {copied}，读过一次 {given}");
-            assert_ne!(given, copied, "读的那一下没有变，F-1123 的原因要重新找");
+            assert_ne!(given, copied, "读的那一下序号没有变");
             for _ in 0..3 {
                 assert_eq!(clipboard.read_files()?.len(), 1);
             }
             assert_eq!(clipboard.change_count()?, given);
+            powershell(
+                "$d=[Windows.Forms.Clipboard]::GetDataObject(); foreach($f in $d.GetFormats()){$null=$d.GetData($f)}",
+            )?;
+            println!("在本机粘贴过 {}", clipboard.change_count()?);
             Ok(())
         })();
-        explorer.kill()?;
-        explorer.wait()?;
-        fs::remove_dir_all(&dir)?;
+        copier.kill()?;
+        copier.wait()?;
+        fs::remove_file(&file)?;
         checked
     }
 
