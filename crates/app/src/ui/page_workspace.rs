@@ -171,12 +171,13 @@ impl App {
                     | ConnectionPhase::Connecting
                     | ConnectionPhase::Reconnecting
             );
-        let status_frame = self
-            .motion
-            .status
-            .update(&title, color, pulsing, now, reduced_motion);
-        if status_frame.animating {
-            ui.ctx().request_repaint();
+        let touched = ui.input(|input| !input.events.is_empty());
+        let status_frame =
+            self.motion
+                .status
+                .update(&title, color, pulsing, touched, now, reduced_motion);
+        if let Some(wait) = status_frame.next_frame {
+            ui.ctx().request_repaint_after(wait);
         }
         let card_top = ui.cursor().min;
         card(ui, "", "", |ui| {

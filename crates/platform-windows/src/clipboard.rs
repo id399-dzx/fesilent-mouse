@@ -360,6 +360,55 @@ mod real_clipboard {
         Ok(())
     }
 
+    /// 不管是我们来读，还是别的程序拿去粘贴，序号都不变；
+    /// `ms-app` 靠序号判断用户有没有又复制。
+    #[test]
+    #[ignore = "会改掉系统剪贴板，只在 CI 上跑"]
+    fn reading_does_not_look_like_another_copy() -> TestResult {
+        let mut clipboard = WinClipboard;
+        let file = env::temp_dir().join("fesilent-reading.txt");
+        fs::write(&file, "x")?;
+        clipboard.write(&ClipboardContent::Text("before".into()))?;
+        let before = clipboard.change_count()?;
+        // 复制的那个程序要一直在，还要收消息，才给得出数据。
+        let script = format!(
+            "$ErrorActionPreference='Stop'; Add-Type -AssemblyName System.Windows.Forms; \
+             $files=New-Object Collections.Specialized.StringCollection; $null=$files.Add('{}'); \
+             $data=New-Object Windows.Forms.DataObject; $data.SetFileDropList($files); $data.SetText('one'); \
+             [Windows.Forms.Clipboard]::SetDataObject($data,$false); \
+             $end=(Get-Date).AddSeconds(60); \
+             while((Get-Date) -lt $end){{[Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 10}}",
+            file.display()
+        );
+        let mut copier = Command::new("powershell")
+            .args(["-NoProfile", "-STA", "-Command", &script])
+            .spawn()?;
+        let checked = (|| -> TestResult {
+            let mut waited = 0;
+            while clipboard.change_count()? == before {
+                waited += 1;
+                if waited > 300 {
+                    return Err("等不到复制".into());
+                }
+                sleep(Duration::from_millis(100));
+            }
+            // 复制的那一下可能分几步写进去，等它写完。
+            sleep(Duration::from_millis(500));
+            let copied = clipboard.change_count()?;
+            assert_eq!(clipboard.read_files()?.len(), 1);
+            assert_eq!(clipboard.change_count()?, copied);
+            powershell(
+                "$d=[Windows.Forms.Clipboard]::GetDataObject(); foreach($f in $d.GetFormats()){$null=$d.GetData($f)}",
+            )?;
+            assert_eq!(clipboard.change_count()?, copied);
+            Ok(())
+        })();
+        copier.kill()?;
+        copier.wait()?;
+        fs::remove_file(&file)?;
+        checked
+    }
+
     #[test]
     #[ignore = "会改掉系统剪贴板，只在 CI 上跑"]
     fn concealed_content_is_left_alone() -> TestResult {

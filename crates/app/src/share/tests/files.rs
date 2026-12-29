@@ -1,8 +1,8 @@
 //! 复制来的文件：收发、改名、取消、出错、限速、大文件确认。
 
 use std::fs;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Instant, SystemTime};
 
 use ms_proto::Ping;
 
@@ -259,6 +259,93 @@ async fn 文件不盖掉用户在本机新复制的() {
     a_while().await;
     assert_eq!(p.b.clipboard.text().as_deref(), Some("用户复制的"));
     assert_eq!(p.b.received(), ["一.txt", "二.txt"]);
+}
+
+/// 用户复制了几个文件，光标去了对端，都还没传完。
+async fn copied_halfway(
+    name: &str,
+    files: &[&str],
+    limit: fn() -> Option<u64>,
+) -> (Pair, Vec<PathBuf>) {
+    let mut p = connected(name).await;
+    p.b.start();
+    let mut setup = p.a.setup();
+    setup.limit = limit;
+    p.a.start_with(setup);
+    let data = pattern(2 * MIB, 0);
+    let files: Vec<_> = files.iter().map(|name| p.dir.file(name, &data)).collect();
+    copy_files_and_leave(&p.a, &files);
+    until("都开始传了", || {
+        let list = p.b.transfers.list();
+        list.len() == files.len() && list.iter().any(|transfer| transfer.transferred > 0)
+    })
+    .await;
+    (p, files)
+}
+
+fn copy_files_and_leave(machine: &Machine, files: &[PathBuf]) {
+    machine.clipboard.copy_files(files);
+    machine.share().cursor_left();
+}
+
+#[tokio::test]
+async fn 还没传完又复制同一个文件不重发() {
+    static SLOW: AtomicBool = AtomicBool::new(true);
+    let limit = || SLOW.load(Ordering::Relaxed).then_some(200_000);
+    let (p, files) = copied_halfway("没传完又复制", &["文件.bin"], limit).await;
+    for _ in 0..2 {
+        copy_files_and_leave(&p.a, &files);
+        a_while().await;
+    }
+    SLOW.store(false, Ordering::Relaxed);
+    assert_eq!(phases(&p.a.settled(1).await), [Phase::Done]);
+    p.b.settled(1).await;
+    let got = p.b.inbox.join("文件.bin");
+    until("第一份就能粘贴", || {
+        p.b.clipboard.files() == [got.as_path()]
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn 还没传完但文件改过就重发() {
+    static SLOW: AtomicBool = AtomicBool::new(true);
+    let limit = || SLOW.load(Ordering::Relaxed).then_some(200_000);
+    let (p, files) = copied_halfway("没传完但改过", &["文件.bin"], limit).await;
+    // 很多软件保存时是换一个新文件，正在传的旧文件不受影响，照样传得完。
+    let saved = fs::File::options().write(true).open(&files[0]).unwrap();
+    let later = SystemTime::now() + Duration::from_secs(5);
+    saved.set_modified(later).unwrap();
+    copy_files_and_leave(&p.a, &files);
+    until("又发了一份", || p.a.transfers.list().len() == 2).await;
+    SLOW.store(false, Ordering::Relaxed);
+    assert_eq!(phases(&p.a.settled(2).await), [Phase::Done; 2]);
+}
+
+#[tokio::test]
+async fn 还没传完中间复制过别的就重发() {
+    static SLOW: AtomicBool = AtomicBool::new(true);
+    let limit = || SLOW.load(Ordering::Relaxed).then_some(200_000);
+    let (p, files) = copied_halfway("没传完复制过别的", &["文件.bin"], limit).await;
+    p.a.copy_and_leave("没传完复制过别的");
+    until("文字先到", || p.b.clipboard.text().is_some()).await;
+    copy_files_and_leave(&p.a, &files);
+    SLOW.store(false, Ordering::Relaxed);
+    until("最后复制的是文件", || {
+        p.b.clipboard.files().len() == 1
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn 有一个没传成时又复制就全部重发() {
+    static SLOW: AtomicBool = AtomicBool::new(true);
+    let limit = || SLOW.load(Ordering::Relaxed).then_some(200_000);
+    let (p, files) = copied_halfway("有一个没传成", &["一.bin", "二.bin"], limit).await;
+    p.a.transfers.cancel(p.a.transfers.list()[0].id);
+    copy_files_and_leave(&p.a, &files);
+    SLOW.store(false, Ordering::Relaxed);
+    until("两个都到了", || p.b.clipboard.files().len() == 2).await;
 }
 
 /// 一个正在慢慢发的文件：两边都已经开始、都还没完。
