@@ -163,6 +163,21 @@ async fn 还在排队的旧文件晚到也不盖掉后复制的文字() {
 }
 
 #[tokio::test]
+async fn 等人来读才给数据的文件也只发一次() {
+    let p = sharing("读时才给的文件").await;
+    let file = p.dir.file("只要一份.bin", &pattern(MIB, 3));
+    p.a.clipboard.with(|state| state.given_on_read = 1);
+    p.a.clipboard.copy_files(&[file]);
+    for _ in 0..3 {
+        p.a.share().cursor_left();
+        a_while().await;
+    }
+    p.b.settled(1).await;
+    assert_eq!(p.b.received(), ["只要一份.bin"]);
+    assert_eq!(p.b.clipboard.files(), [p.b.inbox.join("只要一份.bin")]);
+}
+
+#[tokio::test]
 async fn 每次复制按读到的先后编号() {
     let mut p = connected("复制的编号").await;
     let mut setup = p.a.setup();

@@ -75,6 +75,10 @@ pub struct ClipboardState {
     pub failing_reads: u32,
     /// 接下来几次写要出错。
     pub failing_writes: u32,
+    /// 接下来几次读到东西时，变更序号会跟着变：很多软件等有人来读才给数据。
+    pub given_on_read: u32,
+    /// 用户在下一次读内容的同时又复制的。
+    pub copied_meanwhile: Option<ClipboardContent>,
     pub writes: u32,
     pub reads: u32,
     /// 每次操作都要花这么久。
@@ -131,6 +135,15 @@ impl Clipboard {
     }
 }
 
+impl ClipboardState {
+    fn give(&mut self) {
+        if self.given_on_read > 0 {
+            self.given_on_read -= 1;
+            self.count += 1;
+        }
+    }
+}
+
 fn broken(remaining: &mut u32) -> ms_platform::Result<()> {
     if *remaining == 0 {
         return Ok(());
@@ -147,7 +160,12 @@ impl ClipboardAccess for Clipboard {
 
     fn read_files(&mut self) -> ms_platform::Result<Vec<PathBuf>> {
         self.busy();
-        Ok(self.files())
+        Ok(self.with(|state| {
+            if !state.files.is_empty() {
+                state.give();
+            }
+            state.files.clone()
+        }))
     }
 
     fn write_files(&mut self, paths: &[PathBuf]) -> ms_platform::Result<()> {
@@ -167,7 +185,15 @@ impl ClipboardAccess for Clipboard {
         self.with(|state| {
             state.reads += 1;
             broken(&mut state.failing_reads)?;
-            Ok(state.content.clone())
+            let content = state.content.clone();
+            if content.is_some() {
+                state.give();
+            }
+            if let Some(newer) = state.copied_meanwhile.take() {
+                state.count += 1;
+                state.content = Some(newer);
+            }
+            Ok(content)
         })
     }
 

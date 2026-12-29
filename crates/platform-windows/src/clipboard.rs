@@ -360,6 +360,58 @@ mod real_clipboard {
         Ok(())
     }
 
+    /// 在资源管理器里复制文件：有人来读才给数据，那一读序号就变，再读就不变了。
+    /// `ms-app` 靠这一点分清「给数据」和「用户又复制了一次」。
+    #[test]
+    #[ignore = "会改掉系统剪贴板，只在 CI 上跑"]
+    fn files_copied_in_explorer_settle_after_one_read() -> TestResult {
+        let mut clipboard = WinClipboard;
+        let dir = env::temp_dir().join("fesilent-explorer-copy");
+        fs::create_dir_all(&dir)?;
+        let file = dir.join("one.txt");
+        fs::write(&file, "x")?;
+        clipboard.write(&ClipboardContent::Text("before".into()))?;
+        let before = clipboard.change_count()?;
+        // 复制的那个程序要一直在，还要收消息，才给得出数据。
+        let mut explorer = Command::new("powershell")
+            .args(["-NoProfile", "-STA", "-Command"])
+            .arg(format!(
+                "Add-Type -AssemblyName System.Windows.Forms; \
+                 $f=(New-Object -ComObject Shell.Application).Namespace('{}').ParseName('one.txt'); \
+                 $f.InvokeVerb('copy'); \
+                 $end=(Get-Date).AddSeconds(30); \
+                 while((Get-Date) -lt $end){{[Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 10}}",
+                dir.display()
+            ))
+            .spawn()?;
+        let checked = (|| -> TestResult {
+            let mut waited = 0;
+            while clipboard.change_count()? == before {
+                waited += 1;
+                if waited > 200 {
+                    return Err("等不到复制".into());
+                }
+                sleep(Duration::from_millis(100));
+            }
+            // 复制的那一下可能分几步写进去，等它写完。
+            sleep(Duration::from_millis(500));
+            let copied = clipboard.change_count()?;
+            assert_eq!(clipboard.read_files()?.len(), 1);
+            let given = clipboard.change_count()?;
+            println!("复制后 {copied}，读过一次 {given}");
+            assert_ne!(given, copied, "读的那一下没有变，F-1123 的原因要重新找");
+            for _ in 0..3 {
+                assert_eq!(clipboard.read_files()?.len(), 1);
+            }
+            assert_eq!(clipboard.change_count()?, given);
+            Ok(())
+        })();
+        explorer.kill()?;
+        explorer.wait()?;
+        fs::remove_dir_all(&dir)?;
+        checked
+    }
+
     #[test]
     #[ignore = "会改掉系统剪贴板，只在 CI 上跑"]
     fn concealed_content_is_left_alone() -> TestResult {
