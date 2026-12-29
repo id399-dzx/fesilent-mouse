@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use egui::{Color32, Pos2, Rect, Stroke, Vec2};
 
@@ -18,6 +19,12 @@ pub(super) const WORKSPACE_DURATION: f64 = 0.28;
 pub(super) const DRAG_SCALE_DURATION: f64 = 0.14;
 /// 状态色值与激活焦点平滑过渡时长。
 pub(super) const STATUS_DURATION: f64 = 0.24;
+/// 状态圆点每秒呼吸几次（约 1.8 秒一次）。
+const BREATH_RATE: f64 = 0.55;
+/// 没人动、状态也没变，再呼吸几次就停；一直呼吸要整个窗口不停重画。
+const BREATHS: f64 = 5.0;
+/// 呼吸很慢，每秒二十来帧和每帧都画看不出差别。
+const BREATH_FRAME: Duration = Duration::from_millis(50);
 /// 折叠面板平滑展开/收起时长。
 pub(super) const COLLAPSE_DURATION: f64 = 0.24;
 /// 模态弹窗自锚点展开/退回时长。
@@ -1014,7 +1021,8 @@ pub(super) struct StatusFrame {
     pub pulse_radius: Option<f32>,
     pub pulse_alpha: f32,
     pub text_alpha: f32,
-    pub animating: bool,
+    /// 过多久再画下一帧；不用再画就没有。
+    pub next_frame: Option<Duration>,
 }
 
 /// 条目 4：连接状态指示点色值插值、温和呼吸光环与文案柔和切换。
@@ -1028,6 +1036,10 @@ pub(super) struct StatusMotion {
     last_title: String,
     text_start: f64,
     text_animating: bool,
+    /// 这一阵呼吸从什么时候开始，一共几次。
+    breath_from: f64,
+    breaths: f64,
+    pulsing: bool,
 }
 
 impl StatusMotion {
@@ -1042,17 +1054,38 @@ impl StatusMotion {
             last_title: String::new(),
             text_start: 0.0,
             text_animating: false,
+            breath_from: 0.0,
+            breaths: 0.0,
+            pulsing: false,
         }
     }
 
+    /// `touched`：用户刚在窗口里动过鼠标或键盘。
     pub(super) fn update(
         &mut self,
         title: &str,
         target_color: Color32,
         pulsing: bool,
+        touched: bool,
         now: f64,
         reduced_motion: bool,
     ) -> StatusFrame {
+        let breathed = (now - self.breath_from) * BREATH_RATE;
+        let resting = breathed >= self.breaths;
+        // 不看标题：一直连不上时，标题会在「搜索」和「连接」之间来回换。
+        let begins = pulsing && !self.pulsing;
+        self.pulsing = pulsing;
+        if touched || begins {
+            // 停着就从最小的圈开始，正呼吸着就接着来；都在一次呼完时停，圈已经淡没了。
+            if resting {
+                self.breath_from = now;
+                self.breaths = BREATHS;
+            } else {
+                self.breaths = breathed.floor() + BREATHS;
+            }
+        }
+        let breathed = (now - self.breath_from) * BREATH_RATE;
+        let breathing = pulsing && !reduced_motion && breathed < self.breaths;
         if !self.initialized {
             self.initialized = true;
             self.from_color = target_color;
@@ -1064,7 +1097,7 @@ impl StatusMotion {
                 pulse_radius: None,
                 pulse_alpha: 0.0,
                 text_alpha: 1.0,
-                animating: pulsing && !reduced_motion,
+                next_frame: breathing.then_some(BREATH_FRAME),
             };
         }
 
@@ -1113,9 +1146,9 @@ impl StatusMotion {
             1.0
         };
 
-        let (pulse_radius, pulse_alpha) = if pulsing && !reduced_motion {
-            // 温和低频呼吸（约 1.8s 周期），避免刺眼闪烁
-            let cycle = ((now * 0.55).fract()) as f32;
+        let (pulse_radius, pulse_alpha) = if breathing {
+            // 温和低频呼吸，避免刺眼闪烁
+            let cycle = breathed.fract() as f32;
             let eased = ease_continuity(cycle);
             (Some(4.0 + 5.5 * eased), 0.34 * (1.0 - eased))
         } else {
@@ -1127,7 +1160,11 @@ impl StatusMotion {
             pulse_radius,
             pulse_alpha,
             text_alpha,
-            animating: self.color_animating || self.text_animating || (pulsing && !reduced_motion),
+            next_frame: if self.color_animating || self.text_animating {
+                Some(Duration::ZERO)
+            } else {
+                breathing.then_some(BREATH_FRAME)
+            },
         }
     }
 }
@@ -1844,6 +1881,69 @@ impl ListMotion {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 每 50 毫秒看一眼，返回停下的时刻和停下前那一帧的圈有多浓。
+    fn watch_pulse(status: &mut StatusMotion, title: &str, from: f64) -> Option<(f64, f32)> {
+        let mut last = 0.0;
+        for step in 0..600 {
+            let now = from + f64::from(step) * 0.05;
+            let frame = status.update(title, Color32::RED, true, false, now, false);
+            if frame.next_frame.is_none() {
+                assert!(frame.pulse_radius.is_none(), "停下以后不能留着半个圈");
+                return Some((now - from, last));
+            }
+            last = frame.pulse_alpha;
+        }
+        None
+    }
+
+    #[test]
+    fn 呼吸动画没人动就停而且不会突然消失() {
+        let mut status = StatusMotion::new();
+        let Some((after, last)) = watch_pulse(&mut status, "正在搜索设备", 100.0) else {
+            panic!("一直没停");
+        };
+        assert!((5.0..=15.0).contains(&after), "{after} 秒后停下");
+        assert!(last < 0.02, "停下前还有 {last}");
+
+        // 动一下鼠标，或者状态变了，再呼吸一阵；从最小的圈开始。
+        let frame = status.update("正在搜索设备", Color32::RED, true, true, 200.0, false);
+        assert!(frame.pulse_radius.is_some_and(|radius| radius < 4.5));
+        assert!(watch_pulse(&mut status, "正在搜索设备", 200.0).is_some());
+        let _ = status.update("设备已连接", Color32::GREEN, false, false, 300.0, false);
+        let frame = status.update("连接中断", Color32::RED, true, false, 400.0, false);
+        assert!(frame.pulse_radius.is_some());
+    }
+
+    #[test]
+    fn 一直连不上时标题来回换也会停() {
+        let mut status = StatusMotion::new();
+        for second in 0..60 {
+            let title = ["正在搜索设备", "正在连接设备"][second / 5 % 2];
+            let now = second as f64;
+            let frame = status.update(title, Color32::RED, true, false, now, false);
+            assert!(
+                second < 15 || frame.pulse_radius.is_none(),
+                "第 {second} 秒"
+            );
+        }
+    }
+
+    #[test]
+    fn 呼吸动画每秒最多二十来帧() {
+        let mut status = StatusMotion::new();
+        let _ = status.update("正在搜索设备", Color32::RED, true, true, 1.0, false);
+        let frame = status.update("正在搜索设备", Color32::RED, true, true, 1.5, false);
+        assert!(frame.pulse_radius.is_some());
+        assert!(frame.next_frame >= Some(Duration::from_millis(40)));
+
+        // 换字、换颜色只有一瞬间，照样每帧都画。
+        let frame = status.update("设备已连接", Color32::GREEN, false, false, 1.6, false);
+        assert_eq!(frame.next_frame, Some(Duration::ZERO));
+        let _ = status.update("设备已连接", Color32::GREEN, false, false, 9.0, false);
+        let frame = status.update("设备已连接", Color32::GREEN, false, false, 9.1, false);
+        assert_eq!(frame.next_frame, None);
+    }
 
     #[test]
     fn 连续曲线首尾精确且单调递增() {
