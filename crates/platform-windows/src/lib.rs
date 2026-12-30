@@ -17,6 +17,9 @@ pub mod event_decode;
 pub(crate) mod hidpp;
 pub mod keymap;
 pub mod mapped_file;
+// 纯逻辑部分在 mac 上跑单测；平台实现只在 Windows 编译。
+#[cfg(any(target_os = "windows", test))]
+pub mod phone_display;
 pub mod system_info;
 
 #[cfg(any(target_os = "windows", test))]

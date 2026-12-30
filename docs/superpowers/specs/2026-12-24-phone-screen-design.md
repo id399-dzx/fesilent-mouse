@@ -20,7 +20,7 @@
 **这次不做**
 
 - 不传画面，画面仍由 UU远程 这类软件传（REQUIREMENTS §5 第 3 条不变）。
-- 不做 Windows 端的手机屏：要装虚拟显示驱动，还要签名，签名目前先放着。
+- 这一版不做 Windows 端：要装虚拟显示驱动。2026-12-29 用户确认做，见 [2026-12-29-windows-phone-screen-design.md](2026-12-29-windows-phone-screen-design.md)。
 - 不带 Snug 的设为主屏、多块屏、桌面模式、菜单栏图标和自动更新。
 - 不改两台电脑之间的协议，所以 Windows 端不用更新。
 

@@ -1,0 +1,66 @@
+name: Phone display driver
+
+# 手机屏的虚拟显示驱动，在一次性的 Windows 虚拟机上真装一遍（F-1124）。
+# 单独一个工作流：它改机器的显示设置，不和正式构建混在一起。
+on:
+  push:
+    branches:
+      - '**'
+    paths:
+      - 'crates/platform-windows/**'
+      - 'scripts/fetch-phone-driver.ps1'
+      - '.github/workflows/phone-display.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: phone-display-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  install:
+    name: Install and use on ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    env:
+      CARGO_TERM_COLOR: always
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the Rust version pinned in rust-toolchain.toml
+        run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: phone-display-${{ matrix.os }}
+          cache-on-failure: true
+      - name: Fetch the driver
+        shell: pwsh
+        run: |
+          $dir = ./scripts/fetch-phone-driver.ps1 -OutputDirectory (Join-Path $env:RUNNER_TEMP 'phone-driver')
+          "FESILENT_PHONE_DRIVER_DIR=$dir" | Add-Content $env:GITHUB_ENV
+      # 没有人在这台机器前面点「信任」，所以先把发布者加进去。用户的电脑上不这么做。
+      - name: Trust the publisher on this throwaway machine
+        shell: pwsh
+        run: |
+          $cert = (Get-AuthenticodeSignature (Join-Path $env:FESILENT_PHONE_DRIVER_DIR 'mttvdd.cat')).SignerCertificate
+          $file = Join-Path $env:RUNNER_TEMP 'publisher.cer'
+          [IO.File]::WriteAllBytes($file, $cert.Export('Cert'))
+          Import-Certificate -FilePath $file -CertStoreLocation Cert:\LocalMachine\TrustedPublisher | Out-Null
+      - name: Test the phone display driver
+        shell: pwsh
+        run: |
+          cargo test -p ms-platform-windows --locked real_phone_display -- --ignored --nocapture --test-threads=1 | Tee-Object -FilePath phone-display.log
+          if ($LASTEXITCODE -ne 0) { throw 'phone display test failed' }
+          if (-not (Select-String -Path phone-display.log -Pattern 'test result: ok\. [1-9]' -Quiet)) { throw 'no phone display test ran' }
+      - name: Show what Windows said about the driver
+        if: failure()
+        shell: pwsh
+        run: |
+          Get-PnpDevice -Class Display | Format-List Status, Problem, FriendlyName, InstanceId
+          Get-Content C:\Windows\INF\setupapi.dev.log -Tail 120
