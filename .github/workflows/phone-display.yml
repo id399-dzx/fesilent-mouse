@@ -37,6 +37,11 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install the Rust version pinned in rust-toolchain.toml
         run: rustup toolchain install --no-self-update
+      # 编主程序要用 Windows SDK 的资源编译器
+      - name: Enable MSVC and Windows SDK tools
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: amd64
       - uses: Swatinem/rust-cache@v2
         with:
           prefix-key: phone-display-${{ matrix.os }}
