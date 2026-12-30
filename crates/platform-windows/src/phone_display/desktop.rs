@@ -153,6 +153,20 @@ pub fn attach(size: (u32, u32), away_from_right: bool) -> Result<Area> {
     }
 }
 
+/// 手机屏接着，而且没有和别的屏共用一段边。插拔显示器以后可能就不是了，重新 [`attach`] 一次就好。
+pub fn in_place() -> bool {
+    let Some(Screen {
+        device,
+        area: Some(area),
+    }) = screen()
+    else {
+        return false;
+    };
+    let others = monitors();
+    let mut others = others.iter().filter(|(_, other)| *other != device);
+    !others.any(|(other, _)| area.joins(other))
+}
+
 /// 断开手机屏；本来就没接上时什么都不做。上面的窗口由 Windows 挪回别的屏。
 pub fn detach() -> Result<()> {
     let Some(screen) = screen().filter(|screen| screen.area.is_some()) else {

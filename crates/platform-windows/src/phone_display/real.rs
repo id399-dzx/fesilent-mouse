@@ -131,70 +131,64 @@ fn run(program: &str, arguments: &[&str]) -> String {
     }
 }
 
-/// 屏没报到时用：换几种设置各重启一次驱动，把 Windows 看到的和驱动自己的日志打印出来。
-fn diagnose() -> Result<(), Box<dyn Error>> {
-    let folder = super::driver::folder()?;
-    let logs = folder.join("Logs");
-    std::fs::create_dir_all(&logs)?;
-    let grant = [
-        folder.to_str().unwrap_or_default(),
-        "/grant",
-        "*S-1-1-0:(OI)(CI)F",
-        "/T",
-        "/Q",
-    ];
-    println!("{}", run("icacls", &grant));
-    let ours = settings_xml()
-        .replace("<logging>false</logging>", "<logging>true</logging>")
-        .replace("<debuglogging>false", "<debuglogging>true");
+/// 换一份尺寸表，重启驱动，等屏报到；返回用了多久。
+fn restart_with(sizes: &[(u32, u32)]) -> Result<Option<std::time::Duration>, Box<dyn Error>> {
+    let list: String = sizes
+        .iter()
+        .map(|(w, h)| {
+            format!("<resolution><width>{w}</width><height>{h}</height><refresh_rate>60</refresh_rate></resolution>")
+        })
+        .collect();
+    let ours = settings_xml();
     let (head, rest) = ours.split_once("<resolutions>").ok_or("设置里没有尺寸")?;
     let (_, tail) = rest.split_once("</resolutions>").ok_or("设置里没有尺寸")?;
-    let small = "<resolution><width>1920</width><height>1080</height><refresh_rate>60</refresh_rate></resolution>";
-    let few = format!("{head}<resolutions>{small}</resolutions>{tail}");
-    let plain = |xml: &str| xml.replace("<CustomEdid>true", "<CustomEdid>false");
-    for (what, xml) in [
-        ("原样，开着日志", ours.clone()),
-        ("不用我们的 EDID", plain(&ours)),
-        ("只留一个尺寸", few.clone()),
-        ("两样都不用", plain(&few)),
-    ] {
-        std::fs::write(folder.join("vdd_settings.xml"), xml)?;
-        println!(
-            "#### {what}\n{}",
-            run("pnputil", &["/restart-device", "ROOT\\DISPLAY\\0000"])
-        );
-        std::thread::sleep(std::time::Duration::from_secs(6));
-        show(what);
-        println!(
-            "报到了：{:?}",
-            screen().map(|s| super::desktop::arrived(&s))
-        );
-        println!(
-            "{}",
-            run("pnputil", &["/enum-devices", "/class", "Monitor"])
-        );
-        for file in std::fs::read_dir(&logs)? {
-            let path = file?.path();
-            let text = String::from_utf8_lossy(&std::fs::read(&path)?).into_owned();
-            let told = |line: &&str| !line.contains("Added:") && !line.contains("target mode");
-            let lines: Vec<&str> = text.lines().filter(told).collect();
-            println!(
-                "驱动日志 {} 行，前 60 行：\n{}",
-                lines.len(),
-                lines[..lines.len().min(60)].join("\n")
-            );
-            std::fs::remove_file(path)?;
+    let file = super::driver::folder()?.join("vdd_settings.xml");
+    std::fs::write(
+        file,
+        format!("{head}<resolutions>{list}</resolutions>{tail}"),
+    )?;
+    let restarted = run("pnputil", &["/restart-device", "ROOT\\DISPLAY\\0000"]);
+    if !restarted.contains("successfully") {
+        println!("{restarted}");
+    }
+    let started = std::time::Instant::now();
+    while started.elapsed() < std::time::Duration::from_secs(4) {
+        if screen().is_some_and(|s| super::desktop::arrived(&s)) {
+            return Ok(Some(started.elapsed()));
         }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    Ok(None)
+}
+
+/// 量一量最多能列多少个尺寸，每个尺寸最大能放多大。
+fn measure() -> Result<(), Box<dyn Error>> {
+    let all = modes();
+    println!("一共 {} 个尺寸", all.len());
+    for count in [
+        60, 100, 120, 128, 160, 200, 240, 255, 256, 257, 300, 360, 420,
+    ] {
+        println!(
+            "前 {count} 个：{:?}",
+            restart_with(&all[..count.min(all.len())])?
+        );
+    }
+    for (index, part) in all.chunks(60).enumerate() {
+        println!("第 {index} 组 {:?}：{:?}", part[0], restart_with(part)?);
+    }
+    let some: Vec<_> = all[..10].iter().copied().chain([(2160, 2160)]).collect();
+    println!("量缩放：{:?}", restart_with(&some)?);
+    for size in some {
+        println!("接上 {size:?}：{:?}", attach(size, true));
+        let scales = [100, 200, 500].map(|percent| set_scale(percent).map_err(|e| e.to_string()));
+        println!("    100%、200%、500% 得到 {scales:?}");
     }
     Ok(())
 }
 
 fn use_screen(before: &[Area], desktop: Area) -> Result<(), String> {
     let say = |error: ms_platform::PlatformError| error.to_string();
-    std::thread::sleep(std::time::Duration::from_secs(5));
-    if !screen().is_some_and(|s| super::desktop::arrived(&s)) {
-        diagnose().map_err(|error| error.to_string())?;
-    }
+    measure().map_err(|error| error.to_string())?;
     detach().map_err(say)?;
     assert_eq!(
         screen().map(|s| s.area),

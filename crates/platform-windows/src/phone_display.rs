@@ -14,9 +14,19 @@ mod driver;
 mod real;
 
 #[cfg(target_os = "windows")]
-pub use desktop::{Screen, attach, detach, screen, set_scale, without_phone_screen};
+pub use desktop::{Screen, attach, detach, in_place, screen, set_scale, without_phone_screen};
 #[cfg(target_os = "windows")]
-pub use driver::{DriverState, install, install_log, run_as_admin, state, uninstall};
+pub use driver::{install, install_log, is_admin, run_as_admin, state, uninstall};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DriverState {
+    Missing,
+    /// 电脑上有别人装的同一个驱动，它用的不是我们的设置
+    Foreign,
+    /// 装了但没启动，附设备管理器里的问题代码
+    Stopped(u32),
+    Ready,
+}
 
 /// 一个点是几个像素：这块屏按 200% 缩放用。
 pub const SCALE: u32 = 2;
@@ -41,7 +51,7 @@ pub const MONITOR_ID: &str = "FSM5048";
 const MONITOR_NAME: &[u8] = b"Phone Screen";
 
 /// 一台手机的屏幕，来自型号名单。
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Phone {
     /// 短边、长边的像素
     pub screen: (u32, u32),

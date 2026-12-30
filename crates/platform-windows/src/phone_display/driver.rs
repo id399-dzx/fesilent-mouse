@@ -25,13 +25,13 @@ use windows::Win32::System::Registry::{
 };
 use windows::Win32::System::Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject};
 use windows::Win32::UI::Shell::{
-    FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS,
-    SHELLEXECUTEINFOW, SHGetKnownFolderPath, ShellExecuteExW,
+    FOLDERID_ProgramFiles, IsUserAnAdmin, KF_FLAG_DEFAULT, SEE_MASK_NOASYNC,
+    SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, SHGetKnownFolderPath, ShellExecuteExW,
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{GUID, HSTRING, PCWSTR, w};
 
-use super::{edid, settings_xml};
+use super::{DriverState, edid, settings_xml};
 
 /// 编进来的驱动文件（见 build.rs）；开发版里是空的。
 mod bundled {
@@ -45,16 +45,6 @@ const FOLDER: [&str; 2] = ["Fesilent Mouse", "Phone Display"];
 const LOG: &str = "install.log";
 /// 装好以后等设备启动。
 const START: Duration = Duration::from_secs(20);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DriverState {
-    Missing,
-    /// 电脑上有别人装的同一个驱动，它用的不是我们的设置
-    Foreign,
-    /// 装了但没启动，附设备管理器里的问题代码
-    Stopped(u32),
-    Ready,
-}
 
 pub fn state() -> DriverState {
     let Ok(devices) = Devices::present() else {
@@ -179,6 +169,11 @@ pub fn uninstall() -> Result<()> {
 /// 上一次安装留下的记录，给没有管理员权限的主程序写进自己的日志。
 pub fn install_log() -> Option<String> {
     std::fs::read_to_string(folder().ok()?.join(LOG)).ok()
+}
+
+pub fn is_admin() -> bool {
+    // SAFETY: 只读查询本进程的权限。
+    unsafe { IsUserAnAdmin() }.as_bool()
 }
 
 /// 以管理员身份再启动一次自己，等它做完。用户在授权框里点了「否」返回 `Ok(None)`，否则是退出码。
