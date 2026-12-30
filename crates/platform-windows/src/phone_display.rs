@@ -2,6 +2,8 @@
 //!
 //! 驱动是 Virtual Display Driver（MIT）。它只在加载时读一次设置，装着就一直有一块屏，所以能用的尺寸在安装时
 //! 一次列全，平时靠 Windows 自己的「接上、断开显示器」开关这块屏，不用管理员权限。
+//! 尺寸不能多：列到一百多个，Windows 就不收这块屏，也不报错（TECH-REVIEW B-29）。所以每种高宽比只有一个，
+//! 文字大小靠 Windows 的缩放调。
 //! 它的管道命令 `RELOAD_DRIVER` 之类会让驱动宿主崩溃（上游 #545、#547），这里一律不用。
 //!
 //! 本文件是能在任何系统上测的部分：尺寸、设置文件、屏的身份、放在哪里。
@@ -28,14 +30,11 @@ pub enum DriverState {
     Ready,
 }
 
-/// 一个点是几个像素：这块屏按 200% 缩放用。
-pub const SCALE: u32 = 2;
 /// 高宽比每档差 1/50，从 1 到 2。真实机型最多差半档（0.01），在手机上只是几个像素的黑边。
 const RATIO_STEPS: u32 = 50;
-/// 宽度从多少点到多少点，每档差多少。
-const WIDTHS: (u32, u32, u32) = (540, 1080, 60);
-/// 矮于这么多点，不少程序的窗口就放不下。
-const MIN_HEIGHT: u32 = 800;
+/// 最小的宽和高（像素）。Windows 的缩放有上限，缩放以后短边至少 600 点、长边至少 800 点，
+/// 照这个大小，每种高宽比都正好能放大到 200%。
+const LEAST: (u32, u32) = (1200, 1600);
 /// 刷新率。远控传到手机上的画面一般不超过它。
 const HZ: u32 = 60;
 /// UU远程 的工具栏在手机屏上下各占多少点。
@@ -76,32 +75,25 @@ fn ratio_step(phone: &Phone) -> u32 {
     ((ratio.clamp(1.0, 2.0) - 1.0) * f64::from(RATIO_STEPS)).round() as u32
 }
 
-/// 某一档高宽比能选的各个尺寸（点），从窄到宽。
-fn stops_at(step: u32) -> Vec<(u32, u32)> {
-    let (from, to, by) = WIDTHS;
-    (from..=to)
-        .step_by(by as usize)
-        .map(|width| {
-            let height = (width * (RATIO_STEPS + step) + RATIO_STEPS / 2) / RATIO_STEPS;
-            (width, height)
-        })
-        .filter(|(_, height)| *height >= MIN_HEIGHT)
-        .collect()
+/// 某一档高宽比用的尺寸。宽是 8 的倍数，高是偶数，远控编码画面时不用补边。
+fn size_at(step: u32) -> (u32, u32) {
+    let ratio = RATIO_STEPS + step;
+    let width = (LEAST.1 * RATIO_STEPS).div_ceil(ratio).next_multiple_of(8);
+    let width = width.max(LEAST.0);
+    (width, (width * ratio).div_ceil(2 * RATIO_STEPS) * 2)
 }
 
-/// 这台手机能选的各个尺寸（点），第一个是默认的。
-pub fn stops(phone: &Phone) -> Vec<(u32, u32)> {
-    stops_at(ratio_step(phone))
+/// 这台手机用的尺寸（像素），总在 [`modes`] 里。
+pub fn size(phone: &Phone) -> (u32, u32) {
+    size_at(ratio_step(phone))
 }
 
 /// 驱动要列出的全部尺寸（像素），第一个是装好以后默认的。
 pub fn modes() -> Vec<(u32, u32)> {
-    let first = stops_at(USUAL_RATIO);
     let rest = (0..=RATIO_STEPS).filter(|step| *step != USUAL_RATIO);
-    first
-        .into_iter()
-        .chain(rest.flat_map(stops_at))
-        .map(|(width, height)| (width * SCALE, height * SCALE))
+    std::iter::once(USUAL_RATIO)
+        .chain(rest)
+        .map(size_at)
         .collect()
 }
 
@@ -136,7 +128,7 @@ pub fn settings_xml() -> String {
 
 /// 这块屏的身份（EDID 1.3，只有 128 字节的基本块）。
 pub fn edid() -> [u8; 128] {
-    let (width, height) = modes().first().copied().unwrap_or((1080, 1900));
+    let (width, height) = size_at(USUAL_RATIO);
     let mut edid = [0u8; 128];
     edid[..8].copy_from_slice(&[0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0]);
     // 厂商「FSM」：每个字母 5 位；型号 0x5048，低字节在前；序列号 1
@@ -290,93 +282,59 @@ mod tests {
         native_ratio: false,
     };
 
-    #[test]
-    fn 默认尺寸和_mac_版一样() {
-        // Mac 上 iPhone 17 Pro Max 默认是 540×950 点
-        assert_eq!(stops(&PRO_MAX)[0], (540, 950));
-        assert_eq!(modes()[0], (1080, 1900), "装好以后就是这个尺寸");
+    fn tall(screen: (u32, u32), points: Option<u32>, native_ratio: bool) -> Phone {
+        Phone {
+            screen,
+            points,
+            native_ratio,
+        }
     }
 
     #[test]
-    fn 每台手机能选的尺寸驱动都列了() {
-        let listed = modes();
-        let phones = [
-            PRO_MAX,
+    fn 每台手机的尺寸驱动都列了() {
+        assert_eq!(size(&PRO_MAX), (1200, 2112));
+        assert_eq!(modes()[0], (1200, 2112), "装好以后就是这个尺寸");
+        for (phone, expected) in [
             // 安卓：没有逻辑宽度
-            Phone {
-                screen: (1080, 2400),
-                points: None,
-                native_ratio: false,
-            },
-            Phone {
-                screen: (1080, 2460),
-                points: None,
-                native_ratio: false,
-            },
-            // 折叠屏内屏接近方的
-            Phone {
-                screen: (1968, 2184),
-                points: None,
-                native_ratio: false,
-            },
-            Phone {
-                screen: (1878, 2670),
-                points: Some(669),
-                native_ratio: true,
-            },
+            (tall((1080, 2400), None, false), (1200, 2112)),
+            (tall((1080, 2460), None, false), (1200, 2184)),
+            // 折叠屏内屏接近方的：宽一些，长边才够
+            (tall((1968, 2184), None, false), (1600, 1600)),
+            (tall((1878, 2670), Some(669), true), (1200, 1704)),
             // 比例出格的夹回来
-            Phone {
-                screen: (1080, 3240),
-                points: None,
-                native_ratio: true,
-            },
-            Phone {
-                screen: (1000, 1000),
-                points: None,
-                native_ratio: false,
-            },
+            (tall((1080, 3240), None, true), (1200, 2400)),
             // 名单坏了
-            Phone {
-                screen: (0, 0),
-                points: None,
-                native_ratio: false,
-            },
-        ];
-        for phone in phones {
-            let stops = stops(&phone);
-            assert!(!stops.is_empty(), "{phone:?}");
-            for (width, height) in stops {
-                assert!(height >= MIN_HEIGHT, "{phone:?} {width}×{height}");
-                let pixels = (width * SCALE, height * SCALE);
-                assert!(listed.contains(&pixels), "{phone:?} {pixels:?}");
-            }
+            (tall((0, 0), None, false), (1200, 2112)),
+        ] {
+            assert_eq!(size(&phone), expected, "{phone:?}");
+            assert!(modes().contains(&expected), "{phone:?}");
         }
     }
 
     #[test]
     fn 比例和手机最多差半档() {
         for height in (2000..=3200).step_by(7) {
-            let phone = Phone {
-                screen: (1320, height),
-                points: Some(440),
-                native_ratio: false,
-            };
+            let phone = tall((1320, height), Some(440), false);
             let wanted = f64::from(height) / 1320.0 - 182.0 / 440.0;
-            let (width, height) = stops(&phone)[0];
+            let (width, height) = size(&phone);
             let got = f64::from(height) / f64::from(width);
             assert!((got - wanted).abs() < 0.012, "想要 {wanted}，得到 {got}");
         }
     }
 
     #[test]
-    fn 尺寸不重复且都是偶数() {
+    fn 尺寸不多不重复_都能放大到两倍() {
         let modes = modes();
         let mut unique = modes.clone();
         unique.sort_unstable();
         unique.dedup();
         assert_eq!(unique.len(), modes.len());
-        assert!(modes.iter().all(|(w, h)| w % 2 == 0 && h % 2 == 0));
-        assert!(modes.len() < 512, "驱动要逐个交给 Windows：{}", modes.len());
+        // GitHub 的 Windows 机器上 100 个行，120 个就不行
+        assert!(modes.len() <= 60, "{}", modes.len());
+        for (width, height) in modes {
+            assert!(width % 8 == 0 && height % 2 == 0, "{width}×{height}");
+            assert!(width >= 1200 && height >= 1600, "{width}×{height}");
+        }
     }
 
     #[test]
@@ -388,7 +346,7 @@ mod tests {
             modes().len()
         );
         let first = xml.find("<width>").unwrap();
-        assert!(xml[first..].starts_with("<width>1080</width><height>1900</height>"));
+        assert!(xml[first..].starts_with("<width>1200</width><height>2112</height>"));
         for wanted in [
             "<count>1</count>",
             "<CustomEdid>true</CustomEdid>",
@@ -418,9 +376,9 @@ mod tests {
         assert_eq!(&edid[95..108], b"Phone Screen\n");
         // 首选时序就是默认尺寸
         let long = |low: usize, high: usize| u32::from(edid[low]) | u32::from(edid[high] >> 4) << 8;
-        assert_eq!((long(56, 58), long(59, 61)), (1080, 1900));
+        assert_eq!((long(56, 58), long(59, 61)), (1200, 2112));
         let clock = u32::from(u16::from_le_bytes([edid[54], edid[55]])) * 10_000;
-        let hz = f64::from(clock) / f64::from((1080 + 160) * (1900 + 40));
+        let hz = f64::from(clock) / f64::from((1200 + 160) * (2112 + 40));
         assert!((hz - 60.0).abs() < 0.1, "{hz}");
     }
 

@@ -124,71 +124,8 @@ fn real_phone_display() -> TestResult {
     Ok(())
 }
 
-fn run(program: &str, arguments: &[&str]) -> String {
-    match Command::new(program).args(arguments).output() {
-        Ok(output) => String::from_utf8_lossy(&[output.stdout, output.stderr].concat()).into(),
-        Err(error) => error.to_string(),
-    }
-}
-
-/// 换一份尺寸表，重启驱动，等屏报到；返回用了多久。
-fn restart_with(sizes: &[(u32, u32)]) -> Result<Option<std::time::Duration>, Box<dyn Error>> {
-    let list: String = sizes
-        .iter()
-        .map(|(w, h)| {
-            format!("<resolution><width>{w}</width><height>{h}</height><refresh_rate>60</refresh_rate></resolution>")
-        })
-        .collect();
-    let ours = settings_xml();
-    let (head, rest) = ours.split_once("<resolutions>").ok_or("设置里没有尺寸")?;
-    let (_, tail) = rest.split_once("</resolutions>").ok_or("设置里没有尺寸")?;
-    let file = super::driver::folder()?.join("vdd_settings.xml");
-    std::fs::write(
-        file,
-        format!("{head}<resolutions>{list}</resolutions>{tail}"),
-    )?;
-    let restarted = run("pnputil", &["/restart-device", "ROOT\\DISPLAY\\0000"]);
-    if !restarted.contains("successfully") {
-        println!("{restarted}");
-    }
-    let started = std::time::Instant::now();
-    while started.elapsed() < std::time::Duration::from_secs(4) {
-        if screen().is_some_and(|s| super::desktop::arrived(&s)) {
-            return Ok(Some(started.elapsed()));
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-    Ok(None)
-}
-
-/// 量一量最多能列多少个尺寸，每个尺寸最大能放多大。
-fn measure() -> Result<(), Box<dyn Error>> {
-    let all = modes();
-    println!("一共 {} 个尺寸", all.len());
-    for count in [
-        60, 100, 120, 128, 160, 200, 240, 255, 256, 257, 300, 360, 420,
-    ] {
-        println!(
-            "前 {count} 个：{:?}",
-            restart_with(&all[..count.min(all.len())])?
-        );
-    }
-    for (index, part) in all.chunks(60).enumerate() {
-        println!("第 {index} 组 {:?}：{:?}", part[0], restart_with(part)?);
-    }
-    let some: Vec<_> = all[..10].iter().copied().chain([(2160, 2160)]).collect();
-    println!("量缩放：{:?}", restart_with(&some)?);
-    for size in some {
-        println!("接上 {size:?}：{:?}", attach(size, true));
-        let scales = [100, 200, 500].map(|percent| set_scale(percent).map_err(|e| e.to_string()));
-        println!("    100%、200%、500% 得到 {scales:?}");
-    }
-    Ok(())
-}
-
 fn use_screen(before: &[Area], desktop: Area) -> Result<(), String> {
     let say = |error: ms_platform::PlatformError| error.to_string();
-    measure().map_err(|error| error.to_string())?;
     detach().map_err(say)?;
     assert_eq!(
         screen().map(|s| s.area),
@@ -198,17 +135,18 @@ fn use_screen(before: &[Area], desktop: Area) -> Result<(), String> {
     assert_eq!(areas(), before);
 
     for (size, right) in [
-        ((1080, 1900), true),
-        ((1320, 2324), true),
-        ((2160, 2160), false),
-        ((1080, 1900), false),
+        (modes()[0], true),
+        ((1600, 1600), false),
+        ((1200, 2400), true),
+        (modes()[0], false),
     ] {
         let started = std::time::Instant::now();
         let area = attach(size, right).map_err(say)?;
         println!("接上 {size:?}：{area:?}，用了 {:?}", started.elapsed());
         show("接上以后");
-        for percent in [150, 200, 250] {
-            println!("缩放想要 {percent}%，得到 {:?}", set_scale(percent));
+        assert!(in_place());
+        for percent in [100, 125, 150, 175, 200] {
+            assert_eq!(set_scale(percent).map_err(say)?, percent, "{size:?}");
         }
         assert_eq!(
             (area.right - area.left, area.bottom - area.top),
@@ -238,11 +176,7 @@ fn use_screen(before: &[Area], desktop: Area) -> Result<(), String> {
 
     let device = screen().ok_or("手机屏不见了")?.device;
     let listed = listed_modes(&device);
-    println!(
-        "Windows 列出 {} 个尺寸，我们写了 {} 个",
-        listed.len(),
-        modes().len()
-    );
+    println!("Windows 列出 {} 个尺寸", listed.len());
     let missing: Vec<_> = modes()
         .into_iter()
         .filter(|m| !listed.contains(m))
@@ -257,6 +191,7 @@ fn use_screen(before: &[Area], desktop: Area) -> Result<(), String> {
     let started = std::time::Instant::now();
     detach().map_err(say)?;
     println!("断开用了 {:?}", started.elapsed());
+    assert!(!in_place());
     assert_eq!(areas(), before);
     Ok(())
 }
