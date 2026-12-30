@@ -1,4 +1,4 @@
-//! 主窗口「手机屏」页（F-1104，仅 macOS）：左边是设置，右边一盏手机形状的大灯就是总开关。
+//! 主窗口「手机屏」页（F-1104）：左边是设置，右边一盏手机形状的大灯就是总开关。
 //! 整页是深色的；墙上、地上的光铺在窗口最底下（`Room`），隔着顶栏、底栏也看得见。
 //! 尺寸照设计稿（窗口 1180×820）：窗口矮了收紧上下间距，再矮就滚动；窄了灯躺到最上面。
 
@@ -8,7 +8,7 @@ use super::super::anim_stats::AnimStats;
 use super::super::lamp_paint::{along, gradient_rect, halo, power_icon, ramp, rgb};
 use super::super::phone_ui::{
     FieldColors, Fix, Glow, MAX_ZOOM, ModelPicker, Mood, PhoneAction, Picked, Status, glow,
-    interact, listening, preview_picker, search_field, semibold_font, status, zoom_text,
+    interact, listening, preview_picker, prompt, search_field, semibold_font, status, zoom_text,
 };
 use super::*;
 use crate::phone_models::Model;
@@ -361,6 +361,10 @@ impl Face {
             PhonePhase::Waiting | PhonePhase::Connected | PhonePhase::Reconnecting => {
                 ("开着", "点一下关掉")
             }
+            PhonePhase::NeedsPermission if snapshot.windows => {
+                ("还没装驱动", "只装一次，Windows 会问两次")
+            }
+            PhonePhase::Installing => ("正在安装驱动", "先选「是」，再选「安装」"),
             PhonePhase::NeedsPermission => ("还没授权", "给了「辅助功能」权限，窗口才能铺满手机屏"),
             PhonePhase::Clearing(other) => (&*format!("正在关掉 {other}"), "它和手机屏不能一起用"),
             PhonePhase::Conflict(other) => (&*format!("{other} 关不掉"), "它和手机屏不能一起用"),
@@ -409,6 +413,9 @@ fn pill(snapshot: &Snapshot) -> (Color32, &'static str) {
         PhonePhase::Off => (QUIET, "手机屏关着"),
         PhonePhase::Unsupported => (QUIET, "手机屏用不了"),
         PhonePhase::Starting | PhonePhase::Clearing(_) => (READY, "正在打开"),
+        PhonePhase::Installing => (READY, "正在安装"),
+        // 还认不出手机连没连着
+        PhonePhase::Waiting if snapshot.windows => (READY, "手机屏开着"),
         PhonePhase::Waiting | PhonePhase::Reconnecting => (READY, "手机未连接"),
         PhonePhase::Connected if snapshot.watching => (IN_USE, "手机正在使用"),
         PhonePhase::Connected => (IN_USE, "手机连进来了"),
@@ -419,6 +426,31 @@ fn pill(snapshot: &Snapshot) -> (Color32, &'static str) {
 }
 
 /// 设置那一列里每一块离列顶多远；标题、滑杆记的是中线，`(顶, 高)` 是一整块。
+/// 有哪几段可调，决定设置那一列多高。
+#[derive(Debug, Clone, Copy)]
+struct Parts {
+    resolution: bool,
+    /// 下面的方片有几排
+    tiles: usize,
+}
+
+impl Parts {
+    /// 还没问到设置时照最常见的留地方。
+    fn new(snapshot: &Snapshot) -> Self {
+        let settings = snapshot.settings.as_ref();
+        if snapshot.windows {
+            return Self {
+                resolution: false,
+                tiles: usize::from(settings.is_none_or(|settings| settings.driver)),
+            };
+        }
+        Self {
+            resolution: settings.is_none_or(|settings| resolution(settings).is_some()),
+            tiles: 2,
+        }
+    }
+}
+
 struct Rows {
     label: f32,
     name: (f32, f32),
@@ -438,7 +470,7 @@ struct Rows {
 
 impl Rows {
     /// `roomy` 是上下间距有多宽松（0 到 1），1 就是设计稿的样子。
-    fn new(roomy: f32, resolution: bool) -> Self {
+    fn new(roomy: f32, parts: Parts) -> Self {
         let m = |tight: f32, loose: f32| lerp(tight..=loose, roomy);
         let name = (m(20.0, 22.0), m(50.0, 60.0));
         let card = name.0 + name.1 + m(14.0, 22.0);
@@ -449,7 +481,7 @@ impl Rows {
         let width_title = split + m(27.0, 32.0);
         let width = width_title + m(30.0, 34.0);
         let width_notes = width + 26.0;
-        let card_bottom = if resolution {
+        let card_bottom = if parts.resolution {
             width_notes + m(20.0, 25.0)
         } else {
             split
@@ -470,7 +502,7 @@ impl Rows {
             card_bottom,
             tiles,
             tile,
-            bottom: tiles[1] + tile,
+            bottom: card_bottom + parts.tiles as f32 * (gap + tile),
         }
     }
 }
@@ -488,7 +520,7 @@ struct Plan {
 
 impl Plan {
     /// `extra` 是设置上面还要让出多高（报错的那一行）。
-    fn new(area: Rect, resolution: bool, extra: f32) -> Self {
+    fn new(area: Rect, parts: Parts, extra: f32) -> Self {
         let (pad, span) = content_span(area.width());
         let left = area.left() + pad;
         if span < TWO_COLUMNS {
@@ -496,16 +528,16 @@ impl Plan {
                 left,
                 width: span,
                 top: EDGE,
-                rows: Rows::new(0.5, resolution),
+                rows: Rows::new(0.5, parts),
                 lamp: None,
             };
         }
         // 窗口越宽，两边留得越多
         let inset = remap_clamp(span, 876.0..=CONTENT_MAX, 0.0..=46.0);
         let width = remap_clamp(span, TWO_COLUMNS..=CONTENT_MAX, 460.0..=572.0);
-        let [tight, loose] = [0.0, 1.0].map(|roomy| Rows::new(roomy, resolution).bottom + extra);
+        let [tight, loose] = [0.0, 1.0].map(|roomy| Rows::new(roomy, parts).bottom + extra);
         let room = area.height() - 2.0 * EDGE;
-        let rows = Rows::new(remap_clamp(room, tight..=loose, 0.0..=1.0), resolution);
+        let rows = Rows::new(remap_clamp(room, tight..=loose, 0.0..=1.0), parts);
         let top = (area.height() - rows.bottom - extra) / 2.0 - 14.0;
         // 灯摆在设置右边那块地方的正中，上下至少留出一个按钮
         let from = left + inset + width;
@@ -543,10 +575,9 @@ fn draw_page(
     let face = Face::new(snapshot);
     let glow = glow(ui.ctx(), egui::Id::new(LAMP), face.mood, LAMP_TIME);
     let settings = snapshot.settings.as_ref();
-    let resolution = settings.is_none_or(|settings| resolution(settings).is_some());
     let error = error.map(|text| paragraph(ui, text, 13.5, rgb(0xFCA5A5), 440.0, Align::Min));
     let extra = error.as_ref().map_or(0.0, |text| text.size().y + 14.0);
-    let mut plan = Plan::new(area, resolution, extra);
+    let mut plan = Plan::new(area, Parts::new(snapshot), extra);
     let supported = snapshot.phase != PhonePhase::Unsupported;
     if !supported && let Some(lamp) = &mut plan.lamp {
         *lamp = Rect::from_center_size(area.center(), lamp.size());
@@ -602,9 +633,19 @@ fn draw_page(
             }
             did = did
                 .take()
-                .or(draw_text_size(ui, column, &plan.rows, settings))
+                .or(draw_text_size(
+                    ui,
+                    column,
+                    &plan.rows,
+                    settings,
+                    snapshot.windows,
+                ))
                 .or(draw_resolution(ui, column, &plan.rows, settings))
-                .or(draw_tiles(ui, column, &plan.rows, settings, snapshot));
+                .or(if snapshot.windows {
+                    draw_driver(ui, column, &plan.rows, settings, snapshot)
+                } else {
+                    draw_tiles(ui, column, &plan.rows, settings, snapshot)
+                });
         });
     if let Some(standing) = plan.lamp {
         did = did.or(draw_lamp(ui, standing, &face, glow, supported));
@@ -945,6 +986,7 @@ fn draw_text_size(
     column: Rect,
     rows: &Rows,
     settings: &Settings,
+    windows: bool,
 ) -> Option<PhoneAction> {
     let y = |offset: f32| column.top() + offset;
     let card = Rect::from_x_y_ranges(column.x_range(), y(rows.card)..=y(rows.card_bottom));
@@ -960,7 +1002,12 @@ fn draw_text_size(
     };
     let (at, picked) = slider.drive(ui, None);
     let level = u8::try_from(at).unwrap_or(MAX_ZOOM);
-    let value = format!("终端和代码编辑器{}", zoom_text(level));
+    // Windows 上整块屏一起放大
+    let value = if windows {
+        zoom_text(level, true)
+    } else {
+        format!("终端和代码编辑器{}", zoom_text(level, false))
+    };
     section(ui, inner, y(rows.text_title), "文字大小", &value);
 
     let (top, height) = rows.strip;
@@ -968,7 +1015,10 @@ fn draw_text_size(
     painter.rect_filled(strip, 15.0, rgb(0x0B0C20));
     let size = 15.0 + 1.6 * f32::from(level);
     let mut line = LayoutJob::default();
-    for (text, color) in [("~ % ", rgb(0x7CE3A1)), ("git status", rgb(0xE3E6FA))] {
+    for (text, color) in [
+        (prompt(windows), rgb(0x7CE3A1)),
+        ("git status", rgb(0xE3E6FA)),
+    ] {
         let format = TextFormat::simple(FontId::monospace(size), color);
         line.append(text, 0.0, format);
     }
@@ -1163,6 +1213,61 @@ fn draw_tiles(
     did
 }
 
+/// Windows 上的一张方片：手机屏的驱动，不用了从这里卸掉。
+fn draw_driver(
+    ui: &egui::Ui,
+    column: Rect,
+    rows: &Rows,
+    settings: &Settings,
+    snapshot: &Snapshot,
+) -> Option<PhoneAction> {
+    if !settings.driver {
+        return None;
+    }
+    let tile = Rect::from_min_size(
+        column.min + Vec2::new(0.0, rows.tiles[0]),
+        Vec2::new(column.width(), rows.tile),
+    );
+    let painter = ui.painter();
+    glass(painter, tile, 22.0, false);
+    let off = snapshot.phase == PhonePhase::Off;
+    let hint = if off {
+        "卸掉以后，再打开手机屏要重新装一次"
+    } else {
+        "想卸掉它，先关掉手机屏"
+    };
+    let left = tile.left() + 26.0;
+    let title = Pos2::new(left, tile.center().y - 12.0);
+    let font = semibold_font(16.0);
+    painter.text(title, Align2::LEFT_CENTER, "显示驱动", font, Color32::WHITE);
+    let below = Pos2::new(left, tile.center().y + 13.0);
+    let font = FontId::proportional(13.0);
+    painter.text(below, Align2::LEFT_CENTER, hint, font, SOFT);
+    if !off {
+        return None;
+    }
+    let (label, fill, ink) = if snapshot.asked {
+        ("正在卸载…", white(36), VALUE)
+    } else {
+        ("卸载", Color32::WHITE, NIGHT)
+    };
+    let label = one_line(ui, label, semibold_font(14.0), ink, 120.0);
+    let size = Vec2::new(label.size().x + 36.0, 34.0);
+    let button = Rect::from_center_size(
+        tile.right_center() - Vec2::new(26.0 + size.x / 2.0, 0.0),
+        size,
+    );
+    let resp = interact(ui, button, egui::Id::new("phone_driver"), !snapshot.asked);
+    let fill = if resp.hovered() && !snapshot.asked {
+        rgb(0xE6E8F8)
+    } else {
+        fill
+    };
+    painter.rect_filled(button, 17.0, fill);
+    painter.galley(button.center() - label.size() / 2.0, label, ink);
+    resp.clicked().then_some(PhoneAction::RemoveDriver)
+}
+
 /// 开关，`center` 是它的中心。
 fn draw_switch(ui: &egui::Ui, center: Pos2, option: Toggle, on: bool) {
     let id = egui::Id::new(("phone_switch", format!("{option:?}")));
@@ -1253,17 +1358,14 @@ fn draw_models(
 ) -> Option<Picked> {
     // 头一遍只量大小，画不出来，滚动的位置留到下一遍
     let fresh = !ui.is_sizing_pass() && std::mem::take(&mut picker.fresh);
-    let models = match picker.found() {
-        Ok(models) if !models.is_empty() => models,
-        nothing => {
-            let text = nothing.map_or_else(str::to_owned, |_| picker.not_found());
-            let ink = rgb(0x5B637A);
-            let text = paragraph(ui, &text, 14.0, ink, list.width() - 60.0, Align::Center);
-            let at = list.center_top() + Vec2::new(0.0, 26.0);
-            ui.painter().galley(at, text, ink);
-            return None;
-        }
-    };
+    let models = picker.found();
+    if models.is_empty() {
+        let (text, ink) = (picker.not_found(), rgb(0x5B637A));
+        let text = paragraph(ui, &text, 14.0, ink, list.width() - 60.0, Align::Center);
+        let at = list.center_top() + Vec2::new(0.0, 26.0);
+        ui.painter().galley(at, text, ink);
+        return None;
+    }
     let mut area = egui::ScrollArea::vertical()
         .id_salt("phone_model_rows")
         .auto_shrink(false);
@@ -1478,6 +1580,44 @@ mod tests {
         let mut failed = Page::new(PhonePhase::Failed("组件丢了".into()));
         assert!(failed.screen.shows("组件丢了"));
         assert_eq!(failed.click("没开起来"), Some(PhoneAction::Enable(false)));
+    }
+
+    /// Windows 上的样子：没有分辨率，也没有 Mac 的那几个开关。
+    fn on_windows(phase: PhonePhase, driver: bool) -> Page {
+        let snapshot = Snapshot {
+            windows: true,
+            phase,
+            settings: Some(Settings {
+                device: "iPhone 17 Pro Max".into(),
+                zoom: 4,
+                driver,
+                ..Settings::default()
+            }),
+            ..Snapshot::default()
+        };
+        Page::with(snapshot, AREA)
+    }
+
+    #[test]
+    fn windows_上先装驱动_关着时能卸() {
+        let mut page = on_windows(PhonePhase::NeedsPermission, false);
+        assert!(page.screen.shows("还没装驱动") && !page.screen.shows("显示驱动"));
+        assert_eq!(page.click("安装驱动"), Some(PhoneAction::InstallDriver));
+        page.snapshot.phase = PhonePhase::Installing;
+        page.wait(1);
+        assert!(!page.screen.shows("安装驱动"), "正在装就不再请一次");
+
+        let mut page = on_windows(PhonePhase::Waiting, true);
+        for text in ["触控手势", "分辨率", "程序坞留在 Mac", "卸载"] {
+            assert!(!page.screen.shows(text), "{text}");
+        }
+        assert!(page.screen.shows("200%") && page.screen.shows("想卸掉它，先关掉手机屏"));
+        page.snapshot.phase = PhonePhase::Off;
+        page.wait(1);
+        assert_eq!(page.click("卸载"), Some(PhoneAction::RemoveDriver));
+        page.snapshot.asked = true;
+        page.wait(1);
+        assert_eq!(page.click("正在卸载…"), None);
     }
 
     #[test]

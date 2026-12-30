@@ -5,6 +5,10 @@ param()
 
 $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent $PSScriptRoot
+# 本机构建可以不带手机屏的驱动；CI 出的包是给人用的，少了它手机屏就打不开（F-1125）。
+if ($env:CI -and -not $env:FESILENT_PHONE_DRIVER_DIR) {
+    throw '没有取到手机屏的驱动：先运行 scripts/fetch-phone-driver.ps1，并设好 FESILENT_PHONE_DRIVER_DIR'
+}
 Push-Location -LiteralPath $repoRoot
 try {
     # 静态链接 MSVC 运行库，便携版无需单独附带 VC Runtime DLL。

@@ -147,6 +147,15 @@ SectionEnd
 !insertmacro MUI_FUNCTION_DESCRIPTION_END
 
 Section "Uninstall"
+  ; 手机屏的显示驱动（F-1125）要管理员权限才能卸。没装过就马上返回；装过，Windows 会问一次。
+  remove_driver:
+  ExecWait '"$INSTDIR\${APP_EXE}" --phone-display uninstall' $0
+  ${If} $0 != 0
+  ${AndIfNot} ${Silent}
+    MessageBox MB_YESNO|MB_ICONEXCLAMATION \
+      "手机屏用的显示驱动还没卸掉，留着不影响使用。$\r$\n要再试一次吗？" \
+      IDYES remove_driver
+  ${EndIf}
   Delete "$INSTDIR\${APP_EXE}"
   Delete "$INSTDIR\uninstall.exe"
   RMDir "$INSTDIR"

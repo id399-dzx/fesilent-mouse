@@ -78,7 +78,7 @@
 | 日志 | `%LOCALAPPDATA%\MouseShare\logs\` | `~/Library/Logs/MouseShare/` |
 | 私钥/信任列表 | 配置目录文件 `cert.der`/`key.der`/`trust.json` | 同左（`~/Library/Application Support/MouseShare/`） |
 | 文件接收目录（默认） | `%USERPROFILE%\Downloads\MouseShare\` | `~/Downloads/MouseShare/` |
-| 手机屏组件（F-1095） | 无 | 设置在 `~/Library/Application Support/FesilentMouse/phone-screen/`，日志是主程序日志目录里的 `phone-screen.log` |
+| 手机屏组件（F-1095、F-1125） | 设置在 `%APPDATA%\FesilentMouse\phone-screen\`，日志是主程序日志目录里的 `phone-screen.log`；驱动和安装记录在 `%ProgramFiles%\Fesilent Mouse\Phone Display\` | 设置在 `~/Library/Application Support/FesilentMouse/phone-screen/`，日志是主程序日志目录里的 `phone-screen.log` |
 
 配置 schema：`config.json` 顶层带 `"config_ver": 1`；新增字段必须有默认值（serde default），保证旧配置可读。
 

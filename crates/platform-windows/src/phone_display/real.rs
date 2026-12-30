@@ -127,6 +127,11 @@ fn real_phone_display() -> TestResult {
 fn use_screen(before: &[Area], desktop: Area) -> Result<(), String> {
     let say = |error: ms_platform::PlatformError| error.to_string();
     detach().map_err(say)?;
+    let adjustable = || {
+        let mut displays = crate::display_modes::WinDisplayModes::new();
+        ms_platform::display_modes::DisplayModes::list(&mut displays).len()
+    };
+    let displays = adjustable();
     assert_eq!(
         screen().map(|s| s.area),
         Some(None),
@@ -172,6 +177,7 @@ fn use_screen(before: &[Area], desktop: Area) -> Result<(), String> {
         let all = bounds(&now).ok_or("没有桌面")?;
         assert_ne!(all, desktop);
         assert_eq!(without_phone_screen(all), desktop, "穿屏用的范围不能变");
+        assert_eq!(adjustable(), displays, "显示设置里不列手机屏");
     }
 
     let device = screen().ok_or("手机屏不见了")?.device;

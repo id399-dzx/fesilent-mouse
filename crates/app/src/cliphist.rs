@@ -552,7 +552,7 @@ fn build_entry(c: &ClipboardContent, from_peer: bool, created_unix_ms: u64) -> E
 }
 
 /// 一条文字记录，给别处的测试用。
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 pub fn test_entry(text: &str) -> Entry {
     build_entry(&ClipboardContent::Text(text.into()), false, 0)
 }

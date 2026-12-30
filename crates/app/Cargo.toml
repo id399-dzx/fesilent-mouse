@@ -41,6 +41,8 @@ ms-platform-windows.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
+# Windows 手机屏组件的规则在 Mac 上也测：用它不碰系统的那部分（尺寸、型号）
+ms-platform-windows.workspace = true
 
 # GUI 的 GL 上下文创建（glutin）必须用 unsafe，隔离在 ui.rs 且每处有 SAFETY 论证。
 # 故本 crate 单独配 lints（同 platform-* crate），不继承 workspace 的 unsafe_code=deny。

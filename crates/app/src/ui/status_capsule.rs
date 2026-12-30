@@ -19,7 +19,6 @@ use std::time::{Duration, Instant};
 mod capsule_deck;
 #[path = "capsule_display.rs"]
 mod capsule_display;
-#[cfg(target_os = "macos")]
 #[path = "capsule_phone.rs"]
 mod capsule_phone;
 #[path = "capsule_screen.rs"]
@@ -29,7 +28,6 @@ mod capsule_widgets;
 use capsule_deck::*;
 use capsule_display::*;
 use capsule_screen::*;
-#[cfg(target_os = "macos")]
 pub(super) use capsule_widgets::draw_search_icon;
 pub(super) use capsule_widgets::truncate_chars;
 use capsule_widgets::*;
@@ -57,7 +55,6 @@ use super::anim_stats::AnimStats;
 use super::crossing_overlay::{
     GlWindow, create_capsule_gl_window, hide_native, log_gl_renderer, platform_cursor,
 };
-#[cfg(target_os = "macos")]
 use super::phone_ui::{self, ModelPicker, PhoneAction};
 use super::{blocked_crossing_notice, capturing, install_cjk_font, quiet_corner};
 
@@ -310,8 +307,7 @@ pub(super) struct CapsuleSnapshot {
     pub keep_awake: bool,
     /// 分辨率 / 刷新率 / 方向 / HDR 与待确认的改动。
     pub display_modes: crate::display_settings::DisplayState,
-    /// 手机屏的状态与设置（只有 Mac 有，F-1103）。
-    #[cfg(target_os = "macos")]
+    /// 手机屏的状态与设置（F-1103）。
     pub phone: crate::phone_screen::Snapshot,
 }
 
@@ -385,7 +381,6 @@ pub(super) enum CapsuleAction {
     },
     ToggleKeepAwake,
     SleepDisplay,
-    #[cfg(target_os = "macos")]
     Phone(PhoneAction),
 }
 
@@ -393,7 +388,6 @@ pub(super) enum CapsuleAction {
 enum DeckTab {
     Clipboard,
     Screen,
-    #[cfg(target_os = "macos")]
     Phone,
 }
 
@@ -402,7 +396,6 @@ impl DeckTab {
     const ALL: &'static [(Self, &'static str)] = &[
         (Self::Clipboard, "剪贴板"),
         (Self::Screen, "屏幕与外设"),
-        #[cfg(target_os = "macos")]
         (Self::Phone, "手机屏"),
     ];
 }
@@ -520,7 +513,6 @@ pub(super) struct StatusCapsule {
     expanded_display_id: Option<String>,
     pending_input_confirm: Option<(String, u16, Instant)>,
     /// 手机屏页里展开着的型号名单（F-1103）。
-    #[cfg(target_os = "macos")]
     phone_picker: Option<ModelPicker>,
     expand_spring: Spring,
     appear_spring: Spring,
@@ -607,7 +599,6 @@ impl StatusCapsule {
             deck_tab: DeckTab::Clipboard,
             expanded_display_id: None,
             pending_input_confirm: None,
-            #[cfg(target_os = "macos")]
             phone_picker: None,
             expand_spring: Spring::new(0.0),
             appear_spring: Spring::new(0.0),
@@ -661,7 +652,6 @@ impl StatusCapsule {
                 self.enter_expanded(false);
             }
             // 手机屏页，样子由 FESILENT_UI_PREVIEW_PHONE 定。
-            #[cfg(target_os = "macos")]
             "phone" => {
                 self.preview_locked = true;
                 self.deck_tab = DeckTab::Phone;
@@ -710,13 +700,10 @@ impl StatusCapsule {
 
     /// 正在写东西：光标移开也不自动收起，免得写了一半没了。
     fn typing(&self) -> bool {
-        #[cfg(target_os = "macos")]
         let searching = self
             .phone_picker
             .as_ref()
             .is_some_and(|picker| !picker.query.is_empty());
-        #[cfg(not(target_os = "macos"))]
-        let searching = false;
         searching
             || self.adding_phrase
             || self.editing_note.is_some()
@@ -850,10 +837,7 @@ impl StatusCapsule {
         self.editing_note = None;
         self.search_open = false;
         self.search_query.clear();
-        #[cfg(target_os = "macos")]
-        {
-            self.phone_picker = None;
-        }
+        self.phone_picker = None;
         let was_focused = self.focused;
         self.focused = false;
         if restore_focus || was_focused {
@@ -1557,7 +1541,6 @@ impl StatusCapsule {
         let deck_tab = &mut self.deck_tab;
         let expanded_display_id = &mut self.expanded_display_id;
         let pending_input_confirm = &mut self.pending_input_confirm;
-        #[cfg(target_os = "macos")]
         let phone_picker = &mut self.phone_picker;
         if pending_input_confirm
             .as_ref()
@@ -1658,7 +1641,6 @@ impl StatusCapsule {
                                 deck_tab,
                                 expanded_display_id,
                                 pending_input_confirm,
-                                #[cfg(target_os = "macos")]
                                 phone_picker,
                                 now,
                                 search_open,

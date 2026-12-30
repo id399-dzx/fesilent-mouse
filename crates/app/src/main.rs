@@ -27,9 +27,9 @@ mod input_transport;
 mod layout_profiles;
 mod logging;
 mod nearby;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "windows", test))]
+mod phone_helper;
 mod phone_models;
-#[cfg(target_os = "macos")]
 mod phone_screen;
 mod record;
 mod screen_settle;
@@ -53,13 +53,22 @@ fn main() -> ExitCode {
     // 边缘误判与 grab 漂移。必须在任何坐标/窗口 API 之前（即 main 最早）。
     #[cfg(target_os = "windows")]
     {
+        // 手机屏组件要往标准输出写状态，得赶在重定向之前。
+        ms_platform_windows::set_process_dpi_aware();
+        let given: Vec<String> = std::env::args().skip(1).collect();
+        match given.first().map(String::as_str) {
+            Some(phone_screen::HELPER) => return phone_helper::run(&given[1..]),
+            Some(phone_screen::DRIVER) => {
+                return phone_helper::change_driver(given.get(1).map_or("", String::as_str));
+            }
+            _ => {}
+        }
         // GUI 子系统下无有效 stdout/stderr：先把标准流重定向到 NUL，避免 println! panic。
         // 调试构建有真实控制台，保留输出不重定向。
         // 离线预览保留重定向的 stderr，便于在发布构建中核对动画帧统计。
         if !cfg!(debug_assertions) && !ui::ui_preview_enabled() {
             ms_platform_windows::redirect_std_to_null();
         }
-        ms_platform_windows::set_process_dpi_aware();
     }
 
     let args = match cli::parse(std::env::args().skip(1)) {

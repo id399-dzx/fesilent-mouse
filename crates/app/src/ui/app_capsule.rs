@@ -226,7 +226,6 @@ impl App {
             .unwrap_or_default();
         status_capsule::CapsuleSnapshot {
             display_modes,
-            #[cfg(target_os = "macos")]
             phone: self.phone_snapshot(),
             dark,
             mode: cfg.capsule_mode,
@@ -559,7 +558,6 @@ impl App {
                     crate::brightness::sleep_display();
                 }
             }
-            #[cfg(target_os = "macos")]
             CapsuleAction::Phone(action) => self.perform_phone_action(action),
         }
     }

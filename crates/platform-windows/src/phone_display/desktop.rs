@@ -33,7 +33,7 @@ pub struct Screen {
     /// 在桌面上占的位置；没接上就是 `None`
     pub area: Option<Area>,
     /// `\\.\DISPLAY5` 这样的名字，以 0 结尾
-    pub(super) device: [u16; 32],
+    pub(crate) device: [u16; 32],
 }
 
 /// 找到手机屏；驱动没装、没启动就没有。

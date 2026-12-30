@@ -116,6 +116,8 @@ mod imp {
                 return Vec::new();
             }
             paths.truncate(paths_len as usize);
+            // 手机屏的大小跟着手机走，由组件自己管：不列出来（F-1125，Mac 上也这样）
+            let phone = crate::phone_display::screen().map(|screen| screen.device);
             let mut out = Vec::new();
             for path in &paths {
                 let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
@@ -124,6 +126,9 @@ mod imp {
                 source.header.adapterId = path.sourceInfo.adapterId;
                 source.header.id = path.sourceInfo.id;
                 if DisplayConfigGetDeviceInfo(&mut source.header) != 0 {
+                    continue;
+                }
+                if Some(source.viewGdiDeviceName) == phone {
                     continue;
                 }
                 let mut target = DISPLAYCONFIG_TARGET_DEVICE_NAME::default();
