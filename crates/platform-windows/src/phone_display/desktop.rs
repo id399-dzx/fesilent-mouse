@@ -4,13 +4,20 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use ms_platform::{PlatformError, Result};
-use windows::Win32::Foundation::{BOOL, LPARAM, POINTL, RECT};
+use windows::Win32::Devices::Display::{
+    DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
+    DISPLAYCONFIG_DEVICE_INFO_TYPE, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO,
+    DISPLAYCONFIG_SOURCE_DEVICE_NAME, DisplayConfigGetDeviceInfo, DisplayConfigSetDeviceInfo,
+    GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
+};
+use windows::Win32::Foundation::{BOOL, LPARAM, LUID, POINTL, RECT};
 use windows::Win32::Graphics::Gdi::{
     CDS_NORESET, CDS_TYPE, CDS_UPDATEREGISTRY, ChangeDisplaySettingsExW, DEVMODEW,
     DISP_CHANGE_SUCCESSFUL, DISPLAY_DEVICE_ATTACHED_TO_DESKTOP, DISPLAY_DEVICEW,
     DM_DISPLAYFREQUENCY, DM_PELSHEIGHT, DM_PELSWIDTH, DM_POSITION, ENUM_CURRENT_SETTINGS,
-    ENUM_DISPLAY_SETTINGS_FLAGS, EnumDisplayDevicesW, EnumDisplayMonitors, EnumDisplaySettingsExW,
-    GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
+    ENUM_DISPLAY_SETTINGS_FLAGS, ENUM_DISPLAY_SETTINGS_MODE, EnumDisplayDevicesW,
+    EnumDisplayMonitors, EnumDisplaySettingsExW, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
+    MONITORINFOEXW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CMONITORS};
 use windows::core::PCWSTR;
@@ -51,6 +58,21 @@ fn adapter(index: u32) -> Option<DISPLAY_DEVICEW> {
     // SAFETY: found 的 cb 已填；第一个参数为空表示列出显示适配器。
     let ok = unsafe { EnumDisplayDevicesW(PCWSTR::null(), index, &mut found, 0) };
     ok.as_bool().then_some(found)
+}
+
+/// 屏已经向 Windows 报到，能接上了：这时才列得出尺寸。驱动启动以后要过一会儿才有。
+pub(super) fn arrived(screen: &Screen) -> bool {
+    let mut mode = devmode();
+    // SAFETY: 名字以 0 结尾；mode 的 dmSize 已填。
+    let ok = unsafe {
+        EnumDisplaySettingsExW(
+            PCWSTR(screen.device.as_ptr()),
+            ENUM_DISPLAY_SETTINGS_MODE(0),
+            &mut mode,
+            ENUM_DISPLAY_SETTINGS_FLAGS(0),
+        )
+    };
+    ok.as_bool() && mode.dmPelsWidth != 0
 }
 
 /// 名字来自驱动的 INF（`DeviceName`）。
@@ -97,7 +119,10 @@ fn devmode() -> DEVMODEW {
 /// 接上手机屏并设成 `size`（像素，要是 [`super::modes`] 里的一个）。已经接着就只换尺寸、挪位置。
 /// `away_from_right` 见 [`corner`]。
 pub fn attach(size: (u32, u32), away_from_right: bool) -> Result<Area> {
-    let screen = screen().ok_or_else(|| PlatformError::Api("找不到手机屏的驱动".into()))?;
+    // 刚装好、刚开机时要等它报到
+    let screen = wait_for(|now| now.filter(arrived)).ok_or_else(|| {
+        PlatformError::Api(format!("手机屏没有出现（驱动 {:?}）", super::state()))
+    })?;
     let others: Vec<Area> = monitors()
         .into_iter()
         .filter(|(_, device)| *device != screen.device)
@@ -111,10 +136,10 @@ pub fn attach(size: (u32, u32), away_from_right: bool) -> Result<Area> {
     mode.Anonymous1.Anonymous2.dmPosition = POINTL { x: left, y: top };
     mode.dmFields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
     apply(&screen.device, &mode)?;
+    let wanted = (size.0 as i32, size.1 as i32);
     let settled = wait_for(|now| {
-        now.filter(|area| {
-            (area.right - area.left, area.bottom - area.top) == (size.0 as i32, size.1 as i32)
-        })
+        now?.area
+            .filter(|area| (area.right - area.left, area.bottom - area.top) == wanted)
     });
     match settled {
         Some(area) => {
@@ -137,7 +162,7 @@ pub fn detach() -> Result<()> {
     let mut mode = devmode();
     mode.dmFields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT;
     apply(&screen.device, &mode)?;
-    match wait_for(|now| now.is_none().then_some(())) {
+    match wait_for(|now| now.is_none_or(|s| s.area.is_none()).then_some(())) {
         Some(()) => {
             tracing::info!(target: "mouseshare::phone", "手机屏已断开");
             Ok(())
@@ -176,11 +201,11 @@ fn apply(device: &[u16; 32], mode: &DEVMODEW) -> Result<()> {
     Ok(())
 }
 
-/// 等桌面重排完。
-fn wait_for<T>(ready: impl Fn(Option<Area>) -> Option<T>) -> Option<T> {
+/// 等手机屏变成想要的样子。
+fn wait_for<T>(ready: impl Fn(Option<Screen>) -> Option<T>) -> Option<T> {
     let deadline = Instant::now() + SETTLE;
     loop {
-        if let Some(done) = ready(screen().and_then(|screen| screen.area)) {
+        if let Some(done) = ready(screen()) {
             return Some(done);
         }
         if Instant::now() >= deadline {
@@ -252,4 +277,96 @@ pub fn without_phone_screen(all: Area) -> Area {
     let area = bounds(&others).unwrap_or(all);
     *known = Some((key, area));
     area
+}
+
+/// Windows 的显示设置就是用这两条没写进文档的查询读、改缩放比例的，编号从 Windows 10 起没变过。
+const GET_SCALE: DISPLAYCONFIG_DEVICE_INFO_TYPE = DISPLAYCONFIG_DEVICE_INFO_TYPE(-3);
+const SET_SCALE: DISPLAYCONFIG_DEVICE_INFO_TYPE = DISPLAYCONFIG_DEVICE_INFO_TYPE(-4);
+
+/// 三个数都是和推荐值差几档，见 [`super::scale_steps`]。
+#[repr(C)]
+struct GetScale {
+    header: DISPLAYCONFIG_DEVICE_INFO_HEADER,
+    min: i32,
+    now: i32,
+    max: i32,
+}
+
+#[repr(C)]
+struct SetScale {
+    header: DISPLAYCONFIG_DEVICE_INFO_HEADER,
+    steps: i32,
+}
+
+/// 把手机屏的缩放设成 `percent`，只动这一块。Windows 按尺寸限制最大能放多大，超过就用最大的；返回实际的。
+pub fn set_scale(percent: u32) -> Result<u32> {
+    let failed = |what: &str, code: i32| PlatformError::Api(format!("{what}（{code}）"));
+    let (adapter, source) = screen()
+        .and_then(|screen| source_of(&screen.device))
+        .ok_or_else(|| PlatformError::Api("手机屏没有接上".into()))?;
+    let header = |kind, size: usize| DISPLAYCONFIG_DEVICE_INFO_HEADER {
+        r#type: kind,
+        size: size as u32,
+        adapterId: adapter,
+        id: source,
+    };
+    let mut range = GetScale {
+        header: header(GET_SCALE, std::mem::size_of::<GetScale>()),
+        min: 0,
+        now: 0,
+        max: 0,
+    };
+    // SAFETY: 头部的种类和大小如实填写，结构体按 C 布局。
+    let read = unsafe { DisplayConfigGetDeviceInfo(&mut range.header) };
+    if read != 0 {
+        return Err(failed("读不到手机屏的缩放", read));
+    }
+    let (steps, actual) = super::scale_steps(range.min, range.max, percent);
+    if steps != range.now {
+        let change = SetScale {
+            header: header(SET_SCALE, std::mem::size_of::<SetScale>()),
+            steps,
+        };
+        // SAFETY: 同上。
+        let set = unsafe { DisplayConfigSetDeviceInfo(&change.header) };
+        if set != 0 {
+            return Err(failed("改不了手机屏的缩放", set));
+        }
+    }
+    tracing::info!(target: "mouseshare::phone", percent, actual, min = range.min, max = range.max, "手机屏的缩放已设好");
+    Ok(actual)
+}
+
+/// 这个名字的屏在显示配置里的编号；没接上就没有。
+fn source_of(device: &[u16; 32]) -> Option<(LUID, u32)> {
+    let (mut path_count, mut mode_count) = (0, 0);
+    // SAFETY: 先查大小，再按大小分配并查询，实际个数由系统写回；结构体头部的大小与种类如实填写。
+    unsafe {
+        GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count)
+            .ok()
+            .ok()?;
+        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
+        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
+        QueryDisplayConfig(
+            QDC_ONLY_ACTIVE_PATHS,
+            &mut path_count,
+            paths.as_mut_ptr(),
+            &mut mode_count,
+            modes.as_mut_ptr(),
+            None,
+        )
+        .ok()
+        .ok()?;
+        paths.truncate(path_count as usize);
+        paths.iter().find_map(|path| {
+            let mut name = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
+            name.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+            name.header.size = std::mem::size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32;
+            name.header.adapterId = path.sourceInfo.adapterId;
+            name.header.id = path.sourceInfo.id;
+            let found = DisplayConfigGetDeviceInfo(&mut name.header) == 0
+                && text(&name.viewGdiDeviceName) == text(device);
+            found.then_some((path.sourceInfo.adapterId, path.sourceInfo.id))
+        })
+    }
 }

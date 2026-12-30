@@ -14,7 +14,7 @@ mod driver;
 mod real;
 
 #[cfg(target_os = "windows")]
-pub use desktop::{Screen, attach, detach, screen, without_phone_screen};
+pub use desktop::{Screen, attach, detach, screen, set_scale, without_phone_screen};
 #[cfg(target_os = "windows")]
 pub use driver::{DriverState, install, install_log, run_as_admin, state, uninstall};
 
@@ -182,6 +182,25 @@ fn timing(width: u32, height: u32) -> [u8; 18] {
         0,
         0x1e,
     ]
+}
+
+/// Windows 能选的缩放比例。
+#[cfg(any(target_os = "windows", test))]
+const SCALES: [u32; 12] = [100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500];
+
+/// Windows 用「和推荐值差几档」说缩放：`min` 是最小的（总是 100%）差几档，`max` 是最大的。
+/// 返回离 `percent` 最近、又在范围里的那一档差几档，和它的比例。
+#[cfg(any(target_os = "windows", test))]
+fn scale_steps(min: i32, max: i32, percent: u32) -> (i32, u32) {
+    let last = usize::try_from(max - min)
+        .unwrap_or(0)
+        .min(SCALES.len() - 1);
+    let (index, scale) = SCALES[..=last]
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, scale)| scale.abs_diff(percent))
+        .unwrap_or((0, &SCALES[0]));
+    (index as i32 + min, *scale)
 }
 
 /// 一块屏在桌面上的位置（像素），右边和下边不含在内。
@@ -445,6 +464,20 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn 缩放换算成和推荐值差几档() {
+        // 推荐 300%（第 7 档），最多 350%
+        assert_eq!(scale_steps(-7, 1, 200), (-3, 200));
+        assert_eq!(scale_steps(-7, 1, 300), (0, 300));
+        assert_eq!(scale_steps(-7, 1, 500), (1, 350), "超过就用最大的");
+        // 推荐 100%，最多 175%
+        assert_eq!(scale_steps(0, 3, 200), (3, 175));
+        assert_eq!(scale_steps(0, 0, 200), (0, 100));
+        // 范围不对也不越界
+        assert_eq!(scale_steps(0, -5, 200), (0, 100));
+        assert_eq!(scale_steps(-7, 40, 500), (4, 500));
     }
 
     #[test]

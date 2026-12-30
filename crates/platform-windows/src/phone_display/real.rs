@@ -126,6 +126,17 @@ fn real_phone_display() -> TestResult {
 
 fn use_screen(before: &[Area], desktop: Area) -> Result<(), String> {
     let say = |error: ms_platform::PlatformError| error.to_string();
+    let started = std::time::Instant::now();
+    let mut last = None;
+    while started.elapsed() < std::time::Duration::from_secs(12) {
+        let now = screen().map(|s| (super::desktop::arrived(&s), s.area));
+        if last != Some(now) {
+            println!("装好后 {:?}：（报到了，位置）= {now:?}", started.elapsed());
+            last = Some(now);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    show("等过以后");
     detach().map_err(say)?;
     assert_eq!(
         screen().map(|s| s.area),
@@ -144,6 +155,9 @@ fn use_screen(before: &[Area], desktop: Area) -> Result<(), String> {
         let area = attach(size, right).map_err(say)?;
         println!("接上 {size:?}：{area:?}，用了 {:?}", started.elapsed());
         show("接上以后");
+        for percent in [150, 200, 250] {
+            println!("缩放想要 {percent}%，得到 {:?}", set_scale(percent));
+        }
         assert_eq!(
             (area.right - area.left, area.bottom - area.top),
             (size.0 as i32, size.1 as i32)
