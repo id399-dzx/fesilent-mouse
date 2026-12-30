@@ -1,7 +1,8 @@
-//! 手机屏组件的启动、停止与状态（F-1095，仅 macOS）。
+//! 手机屏组件的启动、停止与状态（F-1095、F-1125）。
 //!
-//! 组件是包里的 `Contents/Helpers/PhoneScreen.app`，源码在 `helpers/phone-screen`。它由本进程直接启动：
+//! Mac 上组件是包里的 `Contents/Helpers/PhoneScreen.app`，源码在 `helpers/phone-screen`。它由本进程直接启动：
 //! 这样 macOS 把它的辅助功能权限算在本软件头上，不用再授权一次；换成 `open` 启动，它就成了另一个要单独授权的 App。
+//! Windows 上组件是带着 [`HELPER`] 再启动的一份自己（`phone_helper`）。
 //!
 //! 来往都是一行一条 JSON：它往标准输出写状态，本进程往它的标准输入写命令（格式见
 //! `helpers/phone-screen/Core/BridgeMessages.swift`，改字段两边一起改）。标准输入一断——关了开关、本进程退出或崩溃——
@@ -20,7 +21,13 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use serde_json::json;
 
+/// Windows：带着它启动的本程序就是组件，不开窗口。
+#[cfg(target_os = "windows")]
+pub const HELPER: &str = "--phone-screen-helper";
+/// Windows：带着它和 `install`、`uninstall` 启动，就只装卸手机屏的驱动。
+pub const DRIVER: &str = "--phone-display";
 /// 虚拟屏和界面用到的系统接口从 macOS 14 起才有。
+#[cfg(target_os = "macos")]
 const MIN_OS: u32 = 14;
 /// 组件让位给别的 App 时的退出码（HelperDelegate.yieldCode）：马上再启动一份等着，不算出错。
 const YIELD_CODE: i32 = 10;
@@ -60,8 +67,10 @@ pub enum Phase {
     /// 系统版本太旧
     Unsupported,
     Starting,
-    /// 本软件还没有辅助功能权限
+    /// Mac：本软件还没有辅助功能权限；Windows：还没装驱动
     NeedsPermission,
+    /// Windows：正在装驱动，等用户在系统的窗口里点
+    Installing,
     /// 正在关掉不能一起运行的 App（名字）
     Clearing(String),
     /// 它关不掉
@@ -91,6 +100,8 @@ pub struct Settings {
     /// 给远控的工具栏留位置；有的机型用不着，就没有这一项
     pub toolbar_room: Option<bool>,
     pub dock_off: bool,
+    /// Windows：装着手机屏的驱动，能卸掉
+    pub driver: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -145,6 +156,8 @@ pub enum HostState {
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Snapshot {
+    /// 在 Windows 上：说法和能调的都不一样
+    pub windows: bool,
     pub phase: Phase,
     /// 还没问到就是 `None`；关掉以后留着最后的样子
     pub settings: Option<Settings>,
@@ -161,8 +174,17 @@ pub struct Snapshot {
     pub unseen: bool,
     /// 手机连着，或手机屏还没撤掉：这段时间 Mac 不向外穿屏
     pub occupied: bool,
-    /// 按了「强制关闭」「打开 UU远程」，正在办
+    /// 按了「强制关闭」「打开 UU远程」「卸载」，正在办
     pub asked: bool,
+}
+
+impl Snapshot {
+    pub fn new() -> Self {
+        Self {
+            windows: cfg!(target_os = "windows"),
+            ..Self::default()
+        }
+    }
 }
 
 /// 组件在哪、文件放哪。
@@ -170,36 +192,43 @@ pub struct Snapshot {
 pub struct Spec {
     /// 组件的可执行文件；`None` 表示不在 App 包里运行（开发时直接跑二进制）
     pub helper: Option<PathBuf>,
+    /// 每次都带着的参数
+    pub args: &'static [&'static str],
     pub data: PathBuf,
     pub log: PathBuf,
-    pub os_major: u32,
+    /// 系统够不够新
+    pub supported: bool,
     pub timing: Timing,
 }
 
 impl Spec {
     /// 按本进程所在的 App 包和日志目录定。
     pub fn current(log_dir: Option<PathBuf>) -> Option<Self> {
-        let helper = std::env::current_exe()
-            .ok()
-            .and_then(|exe| helper_in_bundle(&exe));
+        let exe = std::env::current_exe().ok();
+        #[cfg(target_os = "windows")]
+        let (helper, args): (_, &[&str]) = (exe, &[HELPER]);
+        #[cfg(not(target_os = "windows"))]
+        let (helper, args): (_, &[&str]) = (exe.and_then(|exe| helper_in_bundle(&exe)), &[]);
         Some(Self {
             helper,
+            args,
             data: crate::config::config_path()?.parent()?.join("phone-screen"),
             log: log_dir
                 .or_else(crate::logging::default_log_dir)?
                 .join("phone-screen.log"),
-            os_major: ms_platform_macos::os_major_version(),
+            supported: supported(),
             timing: Timing::default(),
         })
     }
 
-    /// 组件自带的型号库。
-    pub fn models(&self) -> Option<PathBuf> {
-        let contents = self.helper.as_ref()?.parent()?.parent()?;
-        Some(contents.join("Resources/device-models.json"))
+    fn command(&self, helper: &Path) -> Command {
+        let mut command = self.bare_command(helper);
+        command.args(self.args);
+        command
     }
 
-    fn command(&self, helper: &Path) -> Command {
+    /// 不带 `args`：不是让它当组件，而是去装卸驱动。
+    fn bare_command(&self, helper: &Path) -> Command {
         let mut command = Command::new(helper);
         command
             .env("FESILENT_PHONE_DATA", &self.data)
@@ -208,12 +237,25 @@ impl Spec {
     }
 }
 
-/// 这台 Mac 的系统够不够新。
+/// 开关关着、组件也没在运行时叫一声：组件崩溃、断电，来不及收尾，那块屏就会留在 Windows 上，替它断开。
+/// Mac 上屏跟着组件走，不会留下。
+pub fn clear_leftover() {
+    #[cfg(target_os = "windows")]
+    if let Err(error) = ms_platform_windows::phone_display::detach() {
+        tracing::warn!(target: "mouseshare::phone", %error, "上次留下的手机屏没能断开");
+    }
+}
+
+/// 这台电脑的系统够不够新。Windows 上不看版本：驱动装不装得上，装了才知道。
 pub fn supported() -> bool {
-    ms_platform_macos::os_major_version() >= MIN_OS
+    #[cfg(target_os = "macos")]
+    return ms_platform_macos::os_major_version() >= MIN_OS;
+    #[cfg(not(target_os = "macos"))]
+    true
 }
 
 /// `…/Contents/MacOS/fesilent-mouse` 旁边的组件。
+#[cfg(not(target_os = "windows"))]
 fn helper_in_bundle(exe: &Path) -> Option<PathBuf> {
     let helper = exe
         .parent()?
@@ -230,6 +272,10 @@ enum Event {
     Ask(serde_json::Value),
     /// 改一项设置；它没在运行也要存下来
     Change(serde_json::Value),
+    /// 卸掉 Windows 的驱动
+    RemoveDriver,
+    /// 卸完了（或没卸成），附现在的设置
+    DriverRemoved(Option<SettingsLine>),
     /// 第几份组件说的一行
     Line(u64, String),
     Peeked(SettingsLine),
@@ -249,7 +295,7 @@ pub struct PhoneScreen {
 impl PhoneScreen {
     /// `notify` 在状态变化后带着新状态调用（后台线程上）。
     pub fn new(spec: Spec, notify: impl Fn(&Snapshot) + Send + 'static) -> Self {
-        let snapshot = Arc::new(Mutex::new(Snapshot::default()));
+        let snapshot = Arc::new(Mutex::new(Snapshot::new()));
         let (events, inbox) = mpsc::channel();
         let supervisor = Supervisor {
             spec: spec.clone(),
@@ -336,6 +382,16 @@ impl PhoneScreen {
         self.tell(json!({"command": "allowRecording"}));
     }
 
+    /// Windows：装驱动，系统会问用户两次。
+    pub fn install_driver(&self) {
+        self.tell(json!({"command": "installDriver"}));
+    }
+
+    /// Windows：卸驱动，系统会问用户一次。开关关着才卸。
+    pub fn remove_driver(&self) {
+        let _ = self.events.send(Event::RemoveDriver);
+    }
+
     fn tell(&self, command: serde_json::Value) {
         let _ = self.events.send(Event::Tell(command));
     }
@@ -410,6 +466,13 @@ impl Supervisor {
                 }
                 Some(Event::Ask(command)) => self.ask(&command),
                 Some(Event::Change(command)) => self.change(&command),
+                Some(Event::RemoveDriver) => self.remove_driver(),
+                Some(Event::DriverRemoved(now)) => self.store(|s| {
+                    s.asked = false;
+                    if let Some(now) = now {
+                        s.settings = Some(now.settings);
+                    }
+                }),
                 Some(Event::Line(id, line)) => self.line(id, &line),
                 Some(Event::Peeked(settings)) => self.peeked(settings),
                 Some(Event::Closed(id)) => self.closed(id),
@@ -473,7 +536,7 @@ impl Supervisor {
     }
 
     fn start(&mut self) {
-        if self.spec.os_major < MIN_OS {
+        if !self.spec.supported {
             return self.publish(Phase::Unsupported);
         }
         let Some(helper) = self.spec.helper.clone() else {
@@ -558,6 +621,21 @@ impl Supervisor {
         }
     }
 
+    /// 等用户在系统的窗口里点，可能很久，另开一条线程等。
+    fn remove_driver(&mut self) {
+        let Some(helper) = self.spec.helper.clone().filter(|_| !self.enabled) else {
+            return;
+        };
+        self.store(|s| s.asked = true);
+        let (spec, events) = (self.spec.clone(), self.events.clone());
+        std::thread::spawn(move || {
+            let mut remove = spec.bare_command(&helper);
+            let removed = remove.args([DRIVER, "uninstall"]).status();
+            tracing::info!(target: "mouseshare::phone", ?removed, "卸手机屏的驱动");
+            let _ = events.send(Event::DriverRemoved(ask_settings(&spec, None)));
+        });
+    }
+
     fn line(&mut self, id: u64, line: &str) {
         // 已经让它退出的那份还会说几句，不理会
         if !self.enabled || self.running.as_ref().is_none_or(|r| r.id != id) {
@@ -601,7 +679,7 @@ impl Supervisor {
             }
         };
         if !self.enabled {
-            return;
+            return clear_leftover();
         }
         // 关了又马上打开：上一份是按要求退出的，接着启动新的
         if code == Some(YIELD_CODE) || asked {
@@ -651,6 +729,8 @@ impl Supervisor {
         let phase = match (&state.conflict, state.trusted, state.phase.as_str()) {
             (Some(name), ..) if state.closing => Phase::Clearing(name.clone()),
             (Some(name), ..) => Phase::Conflict(name.clone()),
+            _ if state.installing => Phase::Installing,
+            _ if state.problem.is_some() => Phase::Failed(state.problem.unwrap_or_default()),
             (None, false, _) => Phase::NeedsPermission,
             (None, true, _) if state.screen == "failed" => {
                 Phase::Failed("手机屏没有建成，请断开手机后重新连入".into())
@@ -663,6 +743,7 @@ impl Supervisor {
             // 它说了别的不算，原来那件事变了才是办完了
             let asked = s.asked && s.phase == phase && s.host.state == state.host.state;
             *s = Snapshot {
+                windows: s.windows,
                 phase,
                 settings: Some(state.settings),
                 host: state.host,
@@ -713,6 +794,10 @@ struct StateLine {
     /// 屏是提前备好的，没人在用也在
     prepared: bool,
     unseen: bool,
+    /// Windows：正在装驱动
+    installing: bool,
+    /// Windows：手机屏开不起来的原因
+    problem: Option<String>,
 }
 
 /// `--settings` 印的一行。
@@ -726,7 +811,7 @@ struct SettingsLine {
 
 /// 组件没在运行时另跑一次，问它现在的设置；带上命令就先改一项存好，报的是改好以后的。
 fn ask_settings(spec: &Spec, command: Option<&serde_json::Value>) -> Option<SettingsLine> {
-    let helper = spec.helper.as_ref().filter(|_| spec.os_major >= MIN_OS)?;
+    let helper = spec.helper.as_ref().filter(|_| spec.supported)?;
     let answer = spec
         .command(helper)
         .arg("--settings")
@@ -779,6 +864,7 @@ fn restart_after(exits: &[Instant], now: Instant, delays: &[Duration]) -> Option
 }
 
 /// `--phone-screen-check`：让组件报一次它有没有权限，原样打印。返回是否已授权。
+#[cfg(target_os = "macos")]
 pub fn run_check(spec: &Spec) -> bool {
     let Some(helper) = &spec.helper else {
         eprintln!("安装包里没有手机屏组件（要从 App 包里运行）");
@@ -804,6 +890,7 @@ pub fn run_check(spec: &Spec) -> bool {
 /// `--phone-screen-preview`：不等手机连入，把屏建出来放 `hold` 这么久再撤掉，组件报的状态原样打印。
 /// 手机上看不到屏时，用它分清是建不出屏，还是没认出手机连入。设置放在临时目录，不碰用户的。
 /// 返回屏建成了、组件也正常退出。
+#[cfg(target_os = "macos")]
 pub fn run_preview(spec: &Spec, hold: Duration) -> bool {
     let Some(helper) = &spec.helper else {
         eprintln!("安装包里没有手机屏组件（要从 App 包里运行）");
@@ -845,7 +932,8 @@ pub fn run_preview(spec: &Spec, hold: Duration) -> bool {
     built && exit.is_ok_and(|status| status.success())
 }
 
-#[cfg(test)]
+// 假组件是一段 shell
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
@@ -884,10 +972,10 @@ mod tests {
 
     impl Fake {
         fn new(script: &str) -> Self {
-            Self::with(script, 26, NEVER)
+            Self::with(script, true, NEVER)
         }
 
-        fn with(script: &str, os_major: u32, timing: Timing) -> Self {
+        fn with(script: &str, supported: bool, timing: Timing) -> Self {
             let dir = std::env::temp_dir().join(format!(
                 "fm-phone-{}-{}",
                 std::process::id(),
@@ -902,9 +990,10 @@ mod tests {
             let phone = PhoneScreen::new(
                 Spec {
                     helper: Some(HELPER.into()),
+                    args: &[],
                     data: dir.join("data"),
                     log: dir.join("phone-screen.log"),
-                    os_major,
+                    supported,
                     timing,
                 },
                 move |snapshot| {
@@ -952,11 +1041,34 @@ mod tests {
         phone.snapshot().settings.map(|s| s.device)
     }
 
+    /// 漏过一次：每跑一遍测试就留下几个空转的 shell，几天攒了九十多个，把电脑拖慢了。
+    #[test]
+    fn 测试结束时还在等的假组件自己退出() {
+        let fake = Fake::new("echo $$ > pid\nhold never");
+        fake.phone.set_enabled(true);
+        fake.wait("启动", |f| f.lines("pid") == 1);
+        let pid = std::fs::read_to_string(fake.dir.join("pid")).unwrap();
+        drop(fake);
+        let gone = || {
+            let asked = Command::new("/bin/ps")
+                .args(["-o", "stat=", "-p", pid.trim()])
+                .output();
+            let stat = asked.unwrap().stdout;
+            // 退出了、还没人收尸的是 Z
+            stat.is_empty() || stat.starts_with(b"Z")
+        };
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !gone() {
+            assert!(Instant::now() < deadline, "假组件还在跑");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     #[test]
     fn 状态行更新快照并通知界面() {
         let fake = Fake::new(&format!(
             r#"{WAITING}
-while [ ! -e next ]; do sleep 0.02; done
+hold next
 echo '{{"kind":"state","trusted":true,"phase":"connected","settings":{{"device":"iPhone 17 Pro Max"}},"remote":"UU远程","screen":"ready","watching":true}}'
 cat > /dev/null"#
         ));
@@ -982,7 +1094,7 @@ cat > /dev/null"#
     fn 正在建屏和正在切过去都算准备中() {
         let fake = Fake::new(&format!(
             r#"{WAITING}
-say() {{ while [ ! -e "$1" ]; do sleep 0.02; done; echo "{{\"kind\":\"state\",\"trusted\":true,\"phase\":\"connected\",$2}}"; }}
+say() {{ hold "$1"; echo "{{\"kind\":\"state\",\"trusted\":true,\"phase\":\"connected\",$2}}"; }}
 say 1 '"screen":"preparing"'
 say 2 '"screen":"ready","entering":true'
 say 3 '"screen":"ready","watching":true'
@@ -1037,6 +1149,7 @@ cat > /dev/null"#
                 recording_allowed: false,
                 toolbar_room: Some(false),
                 dock_off: true,
+                driver: false,
             })
         );
         assert_eq!(
@@ -1092,7 +1205,7 @@ cat > /dev/null"#
     #[test]
     fn 问得慢了不盖掉组件说的() {
         let fake = Fake::new(&format!(
-            "[ \"$1\" = --settings ] && while [ ! -e answer ]; do sleep 0.02; done\n{}\n{WAITING}\ncat > /dev/null",
+            "[ \"$1\" = --settings ] && hold answer\n{}\n{WAITING}\ncat > /dev/null",
             answering(SETTINGS)
         ));
         fake.phone.peek();
@@ -1106,7 +1219,7 @@ cat > /dev/null"#
 
     #[test]
     fn 旧系统上不去问() {
-        let fake = Fake::with(&answering(SETTINGS), 13, NEVER);
+        let fake = Fake::with(&answering(SETTINGS), false, NEVER);
         fake.phone.peek();
         fake.phone.set_zoom(3);
         std::thread::sleep(Duration::from_millis(150));
@@ -1188,7 +1301,7 @@ fi"#
     #[test]
     fn 正在收尾的那份不收命令_也另外存() {
         let fake = Fake::new(&format!(
-            "{}\n{WAITING}\ncat > /dev/null\nwhile [ ! -e bye ]; do sleep 0.02; done",
+            "{}\n{WAITING}\ncat > /dev/null\nhold bye",
             saving()
         ));
         fake.phone.set_enabled(true);
@@ -1203,7 +1316,7 @@ fi"#
     fn 存设置卡住了就不等_开关照样管用() {
         let fake = Fake::with(
             &format!("[ \"$1\" = --settings ] && exec sleep 30\n{WAITING}\ncat > /dev/null"),
-            26,
+            true,
             SOON,
         );
         fake.phone.set_zoom(3);
@@ -1241,7 +1354,7 @@ fi"#
             .enumerate()
             .map(|(i, (phase, screen, _))| {
                 format!(
-                    "while [ ! -e {i} ]; do sleep 0.02; done\necho '{{\"kind\":\"state\",\"trusted\":true,\"phase\":\"{phase}\",\"settings\":{{\"device\":\"第 {i} 条\"}},\"screen\":\"{screen}\"}}'\n"
+                    "hold {i}\necho '{{\"kind\":\"state\",\"trusted\":true,\"phase\":\"{phase}\",\"settings\":{{\"device\":\"第 {i} 条\"}},\"screen\":\"{screen}\"}}'\n"
                 )
             })
             .collect();
@@ -1267,9 +1380,7 @@ fi"#
         let occupied = |f: &Fake| f.told.lock().unwrap().occupied;
 
         // 关了开关：收尾那几秒窗口还在往回放、屏还在，退出了才算
-        let fake = Fake::new(&format!(
-            "{CONNECTED}\ncat > /dev/null\nwhile [ ! -e cleaned ]; do sleep 0.02; done"
-        ));
+        let fake = Fake::new(&format!("{CONNECTED}\ncat > /dev/null\nhold cleaned"));
         fake.phone.set_enabled(true);
         fake.wait("手机连入", occupied);
         fake.phone.set_enabled(false);
@@ -1280,9 +1391,7 @@ fi"#
         fake.wait("收尾完", |f| !occupied(f));
 
         // 崩溃：屏跟着没了，等重启的时候不能一直锁着
-        let fake = Fake::new(&format!(
-            "{CONNECTED}\nwhile [ ! -e crash ]; do sleep 0.02; done\nexit 1"
-        ));
+        let fake = Fake::new(&format!("{CONNECTED}\nhold crash\nexit 1"));
         fake.phone.set_enabled(true);
         fake.wait("手机连入", occupied);
         std::fs::write(fake.dir.join("crash"), "").unwrap();
@@ -1328,7 +1437,7 @@ fi"#
             .enumerate()
             .map(|(i, (phase, screen, prepared, _))| {
                 format!(
-                    "while [ ! -e {i} ]; do sleep 0.02; done\necho '{{\"kind\":\"state\",\"trusted\":true,\"phase\":\"{phase}\",\"settings\":{{\"device\":\"第 {i} 条\"}},\"screen\":\"{screen}\",\"prepared\":{prepared}}}'\n"
+                    "hold {i}\necho '{{\"kind\":\"state\",\"trusted\":true,\"phase\":\"{phase}\",\"settings\":{{\"device\":\"第 {i} 条\"}},\"screen\":\"{screen}\",\"prepared\":{prepared}}}'\n"
                 )
             })
             .collect();
@@ -1407,6 +1516,57 @@ fi"#
     }
 
     #[test]
+    fn 装驱动时说正在装_开不起来就说原因() {
+        let fake = Fake::new(
+            r#"say() { hold "$1"; echo "{\"kind\":\"state\",\"phase\":\"waiting\",$2}"; }
+say 1 '"trusted":false'
+say 2 '"trusted":false,"installing":true'
+say 3 '"trusted":false,"problem":"重启电脑以后就能用"'
+say 4 '"trusted":true,"screen":"ready","prepared":true,"settings":{"driver":true}'
+cat > /dev/null"#,
+        );
+        fake.phone.set_enabled(true);
+        for (step, phase) in [
+            ("1", Phase::NeedsPermission),
+            ("2", Phase::Installing),
+            ("3", Phase::Failed("重启电脑以后就能用".into())),
+            ("4", Phase::Waiting),
+        ] {
+            std::fs::write(fake.dir.join(step), "").unwrap();
+            fake.wait(step, |f| f.phone.snapshot().phase == phase);
+        }
+        let snapshot = fake.phone.snapshot();
+        assert!(snapshot.settings.unwrap().driver);
+        assert!(!snapshot.occupied, "屏在、没人用，两台之间照样穿屏");
+    }
+
+    #[test]
+    fn 开关关着才能卸驱动_卸完重新问设置() {
+        let fake = Fake::new(
+            r#"case "$1" in
+--phone-display) echo "$2" >> removed; hold agreed;;
+--settings) echo '{"settings":{"driver":false}}';;
+*) echo '{"kind":"state","trusted":true,"phase":"waiting"}'; cat > /dev/null;;
+esac"#,
+        );
+        fake.phone.set_enabled(true);
+        fake.wait("打开", |f| f.phone.snapshot().phase == Phase::Waiting);
+        fake.phone.remove_driver();
+        fake.phone.set_enabled(false);
+        fake.wait("关掉", |f| f.phone.snapshot().phase == Phase::Off);
+        assert_eq!(fake.lines("removed"), 0, "正在用的不卸");
+        fake.phone.remove_driver();
+        fake.wait("正在卸", |f| {
+            f.phone.snapshot().asked && f.lines("removed") == 1
+        });
+        std::fs::write(fake.dir.join("agreed"), "").unwrap();
+        fake.wait("卸完", |f| {
+            let now = f.phone.snapshot();
+            !now.asked && now.settings.is_some_and(|s| !s.driver)
+        });
+    }
+
+    #[test]
     fn 坏行和不认识的消息不影响后续() {
         let fake = Fake::new(&format!(
             "echo '不是 JSON'\necho '{{\"kind\":\"later\"}}'\necho ''\n{WAITING}\ncat > /dev/null"
@@ -1436,7 +1596,7 @@ fi"#
     fn 让它退出却一直不走的就结束掉() {
         let fake = Fake::with(
             &format!("{WAITING}\necho $$ > pid\nwhile :; do sleep 0.05; done"),
-            26,
+            true,
             SOON,
         );
         fake.phone.set_enabled(true);
@@ -1497,7 +1657,7 @@ fi"#
     #[test]
     fn 强制关闭冲突的app_它真退了才算办完() {
         let fake = Fake::new(&format!(
-            "{}\nread line\necho \"$line\" > got\n{}\nwhile [ ! -e gone ]; do sleep 0.02; done\n{WAITING}\ncat > /dev/null",
+            "{}\nread line\necho \"$line\" > got\n{}\nhold gone\n{WAITING}\ncat > /dev/null",
             conflict(1),
             conflict(3)
         ));
@@ -1531,7 +1691,7 @@ fi"#
             )
         };
         let fake = Fake::new(&format!(
-            "{}\nread line\nwhile [ ! -e up ]; do sleep 0.02; done\n{}\ncat > /dev/null",
+            "{}\nread line\nhold up\n{}\ncat > /dev/null",
             host("closed"),
             host("running")
         ));
@@ -1550,7 +1710,7 @@ fi"#
 
     #[test]
     fn 一直没办成就能再按一次() {
-        let fake = Fake::with(&format!("{}\ncat >> got", conflict(1)), 26, SOON);
+        let fake = Fake::with(&format!("{}\ncat >> got", conflict(1)), true, SOON);
         fake.phone.set_enabled(true);
         fake.wait("冲突", |f| {
             f.phone.snapshot().phase == Phase::Conflict("Snug".into())
@@ -1599,7 +1759,7 @@ fi"#
     fn 意外退出后会重启() {
         let fake = Fake::with(
             &format!("[ $(wc -l < started) -ge 2 ] || exit 1\n{WAITING}\ncat > /dev/null"),
-            26,
+            true,
             SOON,
         );
         fake.phone.set_enabled(true);
@@ -1611,7 +1771,7 @@ fi"#
 
     #[test]
     fn 反复退出就停下说明原因_关了再开重新来过() {
-        let fake = Fake::with("[ -e fixed ] || exit 1\ncat > /dev/null", 26, SOON);
+        let fake = Fake::with("[ -e fixed ] || exit 1\ncat > /dev/null", true, SOON);
         fake.phone.set_enabled(true);
         let failed = |f: &Fake| matches!(f.phone.snapshot().phase, Phase::Failed(_));
         fake.wait("放弃", failed);
@@ -1651,7 +1811,7 @@ fi"#
 
     #[test]
     fn 旧系统不启动() {
-        let fake = Fake::with(WAITING, 13, NEVER);
+        let fake = Fake::with(WAITING, false, NEVER);
         fake.phone.set_enabled(true);
         fake.wait("提示版本", |f| {
             f.phone.snapshot().phase == Phase::Unsupported
@@ -1664,9 +1824,10 @@ fi"#
         let phone = PhoneScreen::new(
             Spec {
                 helper: None,
+                args: &[],
                 data: "/nonexistent".into(),
                 log: "/nonexistent.log".into(),
-                os_major: 26,
+                supported: true,
                 timing: NEVER,
             },
             |_| {},
@@ -1706,9 +1867,10 @@ exit {cleanup}
             std::fs::write(dir.join("script"), script).unwrap();
             let spec = Spec {
                 helper: Some(HELPER.into()),
+                args: &[],
                 data: dir.join("user-data"),
                 log: dir.join("phone-screen.log"),
-                os_major: 26,
+                supported: true,
                 timing: NEVER,
             };
             let begun = Instant::now();
@@ -1737,20 +1899,6 @@ exit {cleanup}
         std::fs::create_dir_all(helper.parent().unwrap()).unwrap();
         std::fs::write(&helper, "").unwrap();
         assert_eq!(helper_in_bundle(&exe), Some(helper.clone()));
-        let spec = Spec {
-            helper: Some(helper),
-            data: root.clone(),
-            log: root.clone(),
-            os_major: 26,
-            timing: NEVER,
-        };
-        assert_eq!(
-            spec.models(),
-            Some(
-                root.join("Contents/Helpers/PhoneScreen.app/Contents/Resources/device-models.json")
-            ),
-            "型号库要用组件自己带的那份"
-        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

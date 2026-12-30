@@ -4,7 +4,7 @@
 ; 建开始菜单快捷方式（桌面快捷方式可选），在「设置 → 应用」登记卸载项。
 ; 安装前若检测到软件正在运行，提示用户先从托盘退出（不强杀：互控中强杀会留下被拦截的输入）。
 ;
-; 构建：makensis /DVERSION=0.2.6 /DVERSION_NUM=0.2.6 /DEXE=<exe 绝对路径> /DOUTFILE=<输出绝对路径> scripts\windows-installer.nsi
+; 构建：makensis /DVERSION=0.2.7 /DVERSION_NUM=0.2.7 /DEXE=<exe 绝对路径> /DOUTFILE=<输出绝对路径> scripts\windows-installer.nsi
 ;（makensis 会切到 scripts\ 目录执行，EXE / OUTFILE 必须传绝对路径）
 ; 静默安装 / 卸载：安装程序 /S；卸载程序 /S。
 
@@ -147,6 +147,15 @@ SectionEnd
 !insertmacro MUI_FUNCTION_DESCRIPTION_END
 
 Section "Uninstall"
+  ; 手机屏的显示驱动（F-1125）要管理员权限才能卸。没装过就马上返回；装过，Windows 会问一次。
+  remove_driver:
+  ExecWait '"$INSTDIR\${APP_EXE}" --phone-display uninstall' $0
+  ${If} $0 != 0
+  ${AndIfNot} ${Silent}
+    MessageBox MB_YESNO|MB_ICONEXCLAMATION \
+      "手机屏用的显示驱动还没卸掉，留着不影响使用。$\r$\n要再试一次吗？" \
+      IDYES remove_driver
+  ${EndIf}
   Delete "$INSTDIR\${APP_EXE}"
   Delete "$INSTDIR\uninstall.exe"
   RMDir "$INSTDIR"

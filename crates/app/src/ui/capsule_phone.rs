@@ -1,10 +1,10 @@
-//! 胶囊「手机屏」页（F-1103，仅 macOS）：一个大开关、文字大小、手机型号，上面一行说此刻怎样、下一步做什么。
+//! 胶囊「手机屏」页（F-1103）：一个大开关、文字大小、手机型号，上面一行说此刻怎样、下一步做什么。
 //! 尺寸都照设计稿，从面板左上角算起。
 
 use super::super::lamp_paint::{along, gradient_rect, halo, power_icon, ramp, rgb};
 use super::super::phone_ui::{
     FieldColors, Fix, Glow, MAX_ZOOM, ModelPicker, Mood, PhoneAction, Picked, Status, glow,
-    interact, label_font, search_field, semibold_font, status, zoom_text,
+    interact, label_font, prompt, search_field, semibold_font, status, zoom_text,
 };
 use super::*;
 use crate::phone_models::Model;
@@ -167,7 +167,8 @@ fn draw_tiles(
         (Some(_), false) => Touch::Covered,
         (Some(_), true) => Touch::Live,
     };
-    let zoomed = draw_text_size(ui, text, settings.map(|s| s.zoom), touch).map(Clicked::Zoom);
+    let zoom = settings.map(|s| s.zoom);
+    let zoomed = draw_text_size(ui, text, zoom, touch, snapshot.windows).map(Clicked::Zoom);
     let device = settings.map(|s| s.device.as_str());
     let choosing = draw_model(ui, model, device, touch).then_some(Clicked::Model);
     switched.or(zoomed).or(choosing)
@@ -345,7 +346,13 @@ fn tile_title(painter: &egui::Painter, rect: Rect, title: &str, ink: Color32) {
 }
 
 /// 文字大小：上面照现在的大小写一行，下面一小一大两个「A」。返回改成几级。
-fn draw_text_size(ui: &egui::Ui, rect: Rect, zoom: Option<u8>, touch: Touch) -> Option<u8> {
+fn draw_text_size(
+    ui: &egui::Ui,
+    rect: Rect,
+    zoom: Option<u8>,
+    touch: Touch,
+    windows: bool,
+) -> Option<u8> {
     let painter = ui.painter();
     let unknown = touch == Touch::Unknown;
     painter.rect_filled(rect, TILE_RADIUS, tile_fill(false));
@@ -360,7 +367,10 @@ fn draw_text_size(ui: &egui::Ui, rect: Rect, zoom: Option<u8>, touch: Touch) -> 
     }
     let font = FontId::monospace(13.0 + 1.5 * f32::from(zoom.unwrap_or(0)));
     let mut line = egui::text::LayoutJob::default();
-    for (text, color) in [("~ % ", rgb(0x7CE3A1)), ("git push", rgb(0xE3E6FA))] {
+    for (text, color) in [
+        (prompt(windows), rgb(0x7CE3A1)),
+        ("git push", rgb(0xE3E6FA)),
+    ] {
         let color = if unknown { c_muted() } else { color };
         line.append(text, 0.0, egui::TextFormat::simple(font.clone(), color));
     }
@@ -373,7 +383,7 @@ fn draw_text_size(ui: &egui::Ui, rect: Rect, zoom: Option<u8>, touch: Touch) -> 
     painter.text(
         middle,
         center,
-        zoom_text(zoom),
+        zoom_text(zoom, windows),
         label_font(14.0),
         touch.ink(),
     );
@@ -519,21 +529,13 @@ fn draw_picker(
 
     let list = Rect::from_min_max(Pos2::new(inner.left(), field.bottom() + 10.0), inner.max);
     let fresh = std::mem::take(&mut picker.fresh);
-    let models = match picker.found() {
-        Ok(models) if !models.is_empty() => models,
-        nothing => {
-            let text = nothing.map_or_else(str::to_owned, |_| picker.not_found());
-            let font = FontId::proportional(14.0);
-            painter.text(
-                list.center(),
-                Align2::CENTER_CENTER,
-                text,
-                font,
-                c_secondary(),
-            );
-            return None;
-        }
-    };
+    let models = picker.found();
+    if models.is_empty() {
+        let (text, font) = (picker.not_found(), FontId::proportional(14.0));
+        let center = Align2::CENTER_CENTER;
+        painter.text(list.center(), center, text, font, c_secondary());
+        return None;
+    }
     let scroll_to = if fresh {
         let at = models.iter().position(|model| model.title() == current);
         // 现在这一台放在第二排，上下都看得到邻居

@@ -17,6 +17,7 @@ pub mod event_decode;
 pub(crate) mod hidpp;
 pub mod keymap;
 pub mod mapped_file;
+pub mod phone_display;
 pub mod system_info;
 
 #[cfg(any(target_os = "windows", test))]

@@ -9,7 +9,7 @@ SHA="$(git rev-parse "${2:-HEAD}")"
 BRANCH="$(git rev-parse --abbrev-ref HEAD)"
 RUN=""
 for _ in $(seq 1 20); do
-  RUN="$(gh run list --branch "$BRANCH" --limit 20 --json databaseId,headSha \
+  RUN="$(gh run list --workflow build.yml --branch "$BRANCH" --limit 20 --json databaseId,headSha \
     --jq ".[] | select(.headSha == \"$SHA\") | .databaseId" | head -1)" || true
   [[ -n "$RUN" ]] && break
   sleep 15

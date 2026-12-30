@@ -17,6 +17,7 @@ OUT = os.path.join(ROOT, "dist", "ui-snapshots")
 BIN = os.path.join(ROOT, "target", "debug", "fesilent-mouse")
 BASE = {"FESILENT_UI_PREVIEW": "mac", "FESILENT_UI_PREVIEW_STATE": "connected",
         "FESILENT_UI_PREVIEW_DEVICES": "1", "MS_UI_SIZE": "1180,820"}
+WINDOWS_PHONE = {"FESILENT_UI_PREVIEW": "windows", "FESILENT_UI_PREVIEW_SECTION": "phone"}
 PAGES = [
     ("workspace", {}),
     ("workspace-empty", {"FESILENT_UI_PREVIEW_STATE": "", "FESILENT_UI_PREVIEW_DEVICES": ""}),
@@ -38,6 +39,12 @@ PAGES = [
     ("workspace-dark", {"FESILENT_UI_PREVIEW_THEME": "dark"}),
     ("controls-dark", {"FESILENT_UI_PREVIEW_THEME": "dark", "FESILENT_UI_PREVIEW_SECTION": "controls"}),
     ("workspace-windows", {"FESILENT_UI_PREVIEW": "windows"}),
+    ("phone-windows", {**WINDOWS_PHONE, "FESILENT_UI_PREVIEW_PHONE": "waiting"}),
+    ("phone-windows-off", {**WINDOWS_PHONE, "FESILENT_UI_PREVIEW_PHONE": "off"}),
+    ("phone-windows-install", {**WINDOWS_PHONE, "FESILENT_UI_PREVIEW_PHONE": "permission"}),
+    ("phone-windows-installing", {**WINDOWS_PHONE, "FESILENT_UI_PREVIEW_PHONE": "installing"}),
+    ("phone-windows-smallest", {**WINDOWS_PHONE, "FESILENT_UI_PREVIEW_PHONE": "permission",
+                                "MS_UI_SIZE": "640,540"}),
     ("capsule", {"FESILENT_UI_PREVIEW_CAPSULE": "compact"}),
     ("capsule-locked", {"FESILENT_UI_PREVIEW_CAPSULE": "compact", "FESILENT_UI_PREVIEW_PHONE": "connected"}),
     ("capsule-clipboard", {"FESILENT_UI_PREVIEW_CAPSULE": "expanded"}),
@@ -55,6 +62,10 @@ PAGES = [
     ("capsule-phone-models", {"FESILENT_UI_PREVIEW_CAPSULE": "phone", "FESILENT_UI_PREVIEW_PHONE": "models"}),
     ("capsule-phone-dark", {"FESILENT_UI_PREVIEW_CAPSULE": "phone", "FESILENT_UI_PREVIEW_PHONE": "waiting",
                             "FESILENT_UI_PREVIEW_THEME": "dark"}),
+    ("capsule-phone-windows", {"FESILENT_UI_PREVIEW": "windows", "FESILENT_UI_PREVIEW_CAPSULE": "phone",
+                               "FESILENT_UI_PREVIEW_PHONE": "waiting"}),
+    ("capsule-phone-windows-install", {"FESILENT_UI_PREVIEW": "windows", "FESILENT_UI_PREVIEW_CAPSULE": "phone",
+                                       "FESILENT_UI_PREVIEW_PHONE": "permission"}),
 ]
 BATCH = 5  # 同时开几个预览：再多会抢显卡，画面还没稳定就截了
 THRESHOLD = 0.002  # 变化像素超过 0.2% 才算「变化」（抗锯齿与动画残影会有零星差异）

@@ -1,8 +1,8 @@
-//! 手机屏的界面共用的部分（F-1103，仅 macOS）：此刻该说什么、用户能做什么、型号名单，以及 App 怎么照办。
+//! 手机屏的界面共用的部分（F-1103）：此刻该说什么、用户能做什么、型号名单，以及 App 怎么照办。
 //! 画在哪里由各处自己定，胶囊里的是 `capsule_phone`。
 
 use super::*;
-use crate::phone_models::{Model, Models, UNREADABLE};
+use crate::phone_models::{Model, Models};
 use crate::phone_screen::{
     self, Host, HostState, Phase as PhonePhase, PhoneScreen, Settings, Spec, Toggle,
 };
@@ -70,6 +70,9 @@ pub(super) enum PhoneAction {
     SetOption(Toggle, bool),
     ForceQuitConflict,
     GrantPermission,
+    /// Windows：装、卸手机屏的驱动
+    InstallDriver,
+    RemoveDriver,
     /// 去给截图要的录屏权限
     AllowRecording,
     OpenHost,
@@ -166,6 +169,14 @@ pub(super) fn status(snapshot: &phone_screen::Snapshot) -> Status {
             plain("手机连进来了", &detail)
         }
         PhonePhase::Reconnecting => plain("手机断开了", "重新连进来，会接着用刚才的手机屏。"),
+        PhonePhase::NeedsPermission if snapshot.windows => todo(
+            "第一次用要装一个显示驱动，Windows 会问两次，都同意就好。".into(),
+            Some(Fix::new(PhoneAction::InstallDriver, "安装驱动")),
+        ),
+        PhonePhase::Installing => plain(
+            "正在安装驱动…",
+            "Windows 会问两次，先选「是」，再选「安装」。",
+        ),
         PhonePhase::NeedsPermission => todo(
             "需要「辅助功能」权限，才能让窗口铺满手机屏。".into(),
             Some(Fix::new(PhoneAction::GrantPermission, "去授权")),
@@ -190,6 +201,15 @@ pub(super) fn status(snapshot: &phone_screen::Snapshot) -> Status {
 
 /// 开好了，在等手机：能不能连进来还要看远控在不在。
 fn waiting(snapshot: &phone_screen::Snapshot) -> Status {
+    if snapshot.windows {
+        // 还认不出手机连没连着（F-1126），连着时这句话也得对
+        return Status {
+            mood: Mood::On,
+            title: "手机屏开着",
+            detail: "在手机上打开 UU远程，点这台电脑，再换到新多出来的那块屏幕。".into(),
+            fix: None,
+        };
+    }
     let name = &snapshot.host.name;
     let (detail, fix) = match snapshot.host.state {
         HostState::Running => {
@@ -232,6 +252,7 @@ pub(super) fn listening(phase: &PhonePhase) -> bool {
         | PhonePhase::Connected
         | PhonePhase::Reconnecting
         | PhonePhase::NeedsPermission
+        | PhonePhase::Installing
         | PhonePhase::Clearing(_)
         | PhonePhase::Conflict(_) => true,
         PhonePhase::Off
@@ -241,8 +262,15 @@ pub(super) fn listening(phase: &PhonePhase) -> bool {
     }
 }
 
-pub(super) fn zoom_text(steps: u8) -> String {
+/// 文字大小的样子里，命令前面的那几个字。
+pub(super) fn prompt(windows: bool) -> &'static str {
+    if windows { "C:\\> " } else { "~ % " }
+}
+
+pub(super) fn zoom_text(steps: u8, windows: bool) -> String {
     match steps {
+        // Windows 的缩放比例，和系统设置里写的一样
+        n if windows => format!("{}%", 100 + 25 * u32::from(n)),
         0 => "不放大".into(),
         n => format!("放大 {n} 级"),
     }
@@ -270,7 +298,7 @@ pub(super) fn interact(ui: &egui::Ui, rect: Rect, id: egui::Id, active: bool) ->
 
 /// 展开着的型号名单。
 pub(super) struct ModelPicker {
-    pub models: Result<Models, &'static str>,
+    pub models: Models,
     pub query: String,
     /// 刚展开：名单滚到现在这一台
     pub fresh: bool,
@@ -281,19 +309,16 @@ pub(super) struct ModelPicker {
 impl ModelPicker {
     pub fn open() -> Self {
         Self {
-            models: models_path()
-                .ok_or(UNREADABLE)
-                .and_then(|path| Models::load(&path)),
+            models: Models::bundled(),
             query: String::new(),
             fresh: true,
             focus: true,
         }
     }
 
-    /// 搜到的型号，按名单的先后，没搜就是全部；名单读不出来时是原因。
-    pub fn found(&self) -> Result<Vec<&Model>, &'static str> {
-        let models = self.models.as_ref().map_err(|reason| *reason)?;
-        Ok(models.search(&self.query))
+    /// 搜到的型号，按名单的先后，没搜就是全部。
+    pub fn found(&self) -> Vec<&Model> {
+        self.models.search(&self.query)
     }
 
     /// 搜了东西的话，排第一的那台。
@@ -301,7 +326,7 @@ impl ModelPicker {
         if self.query.trim().is_empty() {
             return None;
         }
-        self.found().ok()?.first().copied()
+        self.found().first().copied()
     }
 
     /// 没搜到时说的话。
@@ -409,17 +434,6 @@ pub(super) fn glow(ctx: &egui::Context, id: egui::Id, mood: Mood, time: f32) -> 
     }
 }
 
-fn models_path() -> Option<PathBuf> {
-    let bundled = Spec::current(None).and_then(|spec| spec.models());
-    // 开发时直接跑二进制，没有组件包：用仓库里的那份
-    #[cfg(debug_assertions)]
-    let bundled = bundled.or_else(|| {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        Some(root.join("../../helpers/phone-screen/upstream/Assets/device-models.json"))
-    });
-    bundled
-}
-
 /// 预览用的假状态，`FESILENT_UI_PREVIEW_PHONE` 说是哪一种；`models:mate` 是展开名单并搜 mate，
 /// `blink` 是每秒开关一次，拿来量灯的帧率。
 fn preview_state() -> Option<String> {
@@ -444,6 +458,8 @@ fn preview_snapshot() -> Option<phone_screen::Snapshot> {
     let state = preview_state()?;
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
     let seconds = now.map_or(0, |now| now.as_secs());
+    let platform = std::env::var("FESILENT_UI_PREVIEW").ok();
+    let windows = !preview_platform(platform.as_deref())?;
     let phase = match state.split(':').next().unwrap_or_default() {
         "waiting" | "closed" | "opening" | "missing" | "models" => PhonePhase::Waiting,
         "blink" if seconds % 2 == 0 => PhonePhase::Waiting,
@@ -452,6 +468,7 @@ fn preview_snapshot() -> Option<phone_screen::Snapshot> {
         "clearing" => PhonePhase::Clearing("Snug".into()),
         "conflict" | "quitting" => PhonePhase::Conflict("Snug".into()),
         "permission" => PhonePhase::NeedsPermission,
+        "installing" => PhonePhase::Installing,
         "failed" => PhonePhase::Failed("手机屏组件反复退出，请到「关于与诊断」导出诊断包".into()),
         "unsupported" => PhonePhase::Unsupported,
         _ => PhonePhase::Off,
@@ -467,6 +484,20 @@ fn preview_snapshot() -> Option<phone_screen::Snapshot> {
         _ if state == "unseen" => "CrossDesk",
         _ => "UU远程",
     };
+    if windows {
+        return Some(phone_screen::Snapshot {
+            windows,
+            settings: Some(Settings {
+                device: "iPhone 17 Pro Max".into(),
+                zoom: MAX_ZOOM,
+                driver: !matches!(phase, PhonePhase::NeedsPermission | PhonePhase::Installing),
+                ..Settings::default()
+            }),
+            phase,
+            asked: state == "quitting",
+            ..Default::default()
+        });
+    }
     Some(phone_screen::Snapshot {
         phase,
         settings: Some(Settings {
@@ -521,7 +552,7 @@ impl App {
     pub(super) fn sync_phone_screen(&mut self) {
         let on = self.config.lock().map(|c| c.phone_screen).unwrap_or(false);
         if !on && self.phone_screen.is_none() {
-            return;
+            return phone_screen::clear_leftover();
         }
         if let Some(phone) = self.phone() {
             phone.set_enabled(on);
@@ -540,7 +571,7 @@ impl App {
             };
         }
         let phone = self.phone_screen.as_ref();
-        phone.map(PhoneScreen::snapshot).unwrap_or_default()
+        phone.map_or_else(phone_screen::Snapshot::new, PhoneScreen::snapshot)
     }
 
     pub(super) fn perform_phone_action(&mut self, action: PhoneAction) {
@@ -553,6 +584,7 @@ impl App {
                 self.store_config(&cfg);
                 return;
             }
+            #[cfg(target_os = "macos")]
             PhoneAction::GrantPermission => return views::open_accessibility_settings(),
             _ => {}
         }
@@ -570,6 +602,8 @@ impl App {
             PhoneAction::AllowRecording => phone.allow_recording(),
             PhoneAction::ForceQuitConflict => phone.force_quit_conflict(),
             PhoneAction::OpenHost => phone.open_host(),
+            PhoneAction::InstallDriver => phone.install_driver(),
+            PhoneAction::RemoveDriver => phone.remove_driver(),
             PhoneAction::Enable(_) | PhoneAction::GrantPermission => {}
         }
     }
@@ -722,6 +756,35 @@ mod tests {
     }
 
     #[test]
+    fn windows_上说装驱动_不提_mac() {
+        let at = |phase| Snapshot {
+            windows: true,
+            ..at(phase)
+        };
+        for phase in [
+            PhonePhase::Off,
+            PhonePhase::Starting,
+            PhonePhase::NeedsPermission,
+            PhonePhase::Installing,
+            PhonePhase::Waiting,
+            PhonePhase::Failed("原因".into()),
+        ] {
+            let (_, title, detail) = said(&at(phase.clone()));
+            for word in ["Mac", "辅助功能"] {
+                assert!(!title.contains(word) && !detail.contains(word), "{phase:?}");
+            }
+        }
+        assert_eq!(
+            status(&at(PhonePhase::NeedsPermission)).fix,
+            Some(Fix::new(PhoneAction::InstallDriver, "安装驱动"))
+        );
+        assert_eq!(status(&at(PhonePhase::Installing)).fix, None);
+        let (mood, title, detail) = said(&at(PhonePhase::Waiting));
+        assert_eq!((mood, title), (Mood::On, "手机屏开着"));
+        assert!(detail.contains("新多出来的那块屏幕"));
+    }
+
+    #[test]
     fn 按过了就说正在办_不能再按() {
         let busy = |mut snapshot: Snapshot| {
             snapshot.asked = true;
@@ -823,7 +886,9 @@ mod tests {
 
     #[test]
     fn 字号说成人话() {
-        assert_eq!(zoom_text(0), "不放大");
-        assert_eq!(zoom_text(4), "放大 4 级");
+        assert_eq!(zoom_text(0, false), "不放大");
+        assert_eq!(zoom_text(4, false), "放大 4 级");
+        assert_eq!(zoom_text(0, true), "100%");
+        assert_eq!(zoom_text(MAX_ZOOM, true), "200%");
     }
 }

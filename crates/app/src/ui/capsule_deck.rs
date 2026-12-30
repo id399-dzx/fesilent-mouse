@@ -41,7 +41,7 @@ pub(super) fn draw_expanded_deck(
     deck_tab: &mut DeckTab,
     expanded_display_id: &mut Option<String>,
     pending_input_confirm: &mut Option<(String, u16, Instant)>,
-    #[cfg(target_os = "macos")] phone_picker: &mut Option<ModelPicker>,
+    phone_picker: &mut Option<ModelPicker>,
     now: Instant,
     search_open: &mut bool,
     search_query: &mut String,
@@ -85,10 +85,7 @@ pub(super) fn draw_expanded_deck(
     let clipboard = *deck_tab == DeckTab::Clipboard;
     let typing_modal = *adding_phrase || editing_note.is_some();
     // 手机屏页的名单自己管退出键：先清搜索，再收名单
-    #[cfg(target_os = "macos")]
     let choosing = *deck_tab == DeckTab::Phone && phone_picker.is_some();
-    #[cfg(not(target_os = "macos"))]
-    let choosing = false;
     let confirming = super::super::windows_ui::clearing(ui.ctx());
     ui.ctx().input(|input| {
         if confirming {
@@ -319,12 +316,10 @@ pub(super) fn draw_expanded_deck(
                     out.action = CapsuleAction::RefreshBatteries;
                 }
             }
-            #[cfg(target_os = "macos")]
             DeckTab::Phone => out.action = CapsuleAction::Phone(PhoneAction::Peek),
         }
     }
 
-    #[cfg(target_os = "macos")]
     if *deck_tab == DeckTab::Phone {
         capsule_phone::draw_phone_deck(ui, panel, &snap.phone, phone_picker, &mut out);
         return out;
@@ -1567,7 +1562,7 @@ fn fit_status(
     fit_to_width(painter, label, medium_font(12.5), room)
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 mod tests {
     use super::super::super::headless::{Headless, click, key};
     use super::*;

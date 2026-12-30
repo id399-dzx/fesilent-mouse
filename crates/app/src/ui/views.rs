@@ -17,7 +17,6 @@ mod motion;
 mod page_about;
 #[path = "page_controls.rs"]
 mod page_controls;
-#[cfg(target_os = "macos")]
 #[path = "page_phone.rs"]
 mod page_phone;
 #[path = "page_sharing.rs"]
@@ -29,7 +28,6 @@ mod theme;
 #[path = "workspace.rs"]
 mod workspace;
 pub(super) use motion::MotionState;
-#[cfg(target_os = "macos")]
 pub(super) use page_phone::PhonePage;
 #[cfg(target_os = "macos")]
 pub(super) use page_workspace::open_accessibility_settings;
@@ -41,7 +39,6 @@ use workspace::Side;
 pub(super) enum Section {
     Connection,
     Sharing,
-    #[cfg(target_os = "macos")]
     Phone,
     Controls,
     About,
@@ -54,7 +51,6 @@ impl Section {
         match std::env::var("FESILENT_UI_PREVIEW_SECTION").ok().as_deref() {
             Some("files") => Self::Sharing,
             Some("sharing") => Self::Sharing,
-            #[cfg(target_os = "macos")]
             Some("phone") => Self::Phone,
             Some("controls") => Self::Controls,
             Some("about") => Self::About,
@@ -62,29 +58,17 @@ impl Section {
         }
     }
 
-    /// 导航里的几项。手机屏只有 Mac 上有，在 Mac 上预览 Windows 的界面时也不列。
-    fn nav_items(mac: bool) -> impl Iterator<Item = (Self, &'static str)> {
-        [
-            (Self::Connection, "工作空间"),
-            (Self::Sharing, "共享记录"),
-            #[cfg(target_os = "macos")]
-            (Self::Phone, "手机屏"),
-            (Self::Controls, "使用偏好"),
-            (Self::About, "关于与诊断"),
-        ]
-        .into_iter()
-        .filter(move |(section, _)| mac || !section.is_phone())
-    }
+    /// 导航里的几项。
+    const NAV: [(Self, &'static str); 5] = [
+        (Self::Connection, "工作空间"),
+        (Self::Sharing, "共享记录"),
+        (Self::Phone, "手机屏"),
+        (Self::Controls, "使用偏好"),
+        (Self::About, "关于与诊断"),
+    ];
 
     fn nav_index(self) -> usize {
         self as usize
-    }
-
-    pub(super) fn is_phone(self) -> bool {
-        #[cfg(target_os = "macos")]
-        return self == Self::Phone;
-        #[cfg(not(target_os = "macos"))]
-        false
     }
 }
 
@@ -409,7 +393,6 @@ impl App {
             ctx.request_repaint_after(std::time::Duration::from_millis(150));
         }
         // 动画检查：FESILENT_UI_PREVIEW_SECTION=switch 每秒在工作空间和手机屏之间换一次
-        #[cfg(target_os = "macos")]
         if self.ui_preview
             && std::env::var("FESILENT_UI_PREVIEW_SECTION").as_deref() == Ok("switch")
         {
@@ -493,10 +476,7 @@ impl App {
         if let Ok(mut glass) = self.motion.glass.lock() {
             glass.begin_frame(ctx, now, reduced_motion);
         }
-        #[cfg(target_os = "macos")]
         let shade = self.phone_shade(ctx, reduced_motion);
-        #[cfg(not(target_os = "macos"))]
-        let shade = 0.0;
         // 手机屏那一页总是深色，别的跟着设置和系统走；换了当场就换
         let dark = shade > 0.5 || effective_dark_mode(cfg.theme_mode);
         if dark != is_dark() {
@@ -506,7 +486,6 @@ impl App {
         if shade < 1.0 {
             paint_window_backdrop(ctx);
         }
-        #[cfg(target_os = "macos")]
         let wall = ctx
             .layer_painter(egui::LayerId::background())
             .add(egui::Shape::Noop);
@@ -556,7 +535,6 @@ impl App {
             )
             .show(ctx, |ui| {
                 page_background(ui);
-                #[cfg(target_os = "macos")]
                 if self.section == Section::Phone {
                     return self.draw_phone_page(ui, &section_frame);
                 }
@@ -595,7 +573,6 @@ if self.section!=Section::Connection && (self.section!=Section::Sharing){
                                                 "运行状态概览、日志诊断导出与应用版本信息。",
                                             ),
                                             Section::Connection => ("", ""),
-                                            #[cfg(target_os = "macos")]
                                             Section::Phone => ("", ""),
                                         };
                                         ui.allocate_ui_with_layout(
@@ -640,7 +617,6 @@ if self.section!=Section::Connection && (self.section!=Section::Sharing){
                                         Section::About => {
                                             self.draw_about(ui, &mut cfg, &mut dirty)
                                         }
-                                        #[cfg(target_os = "macos")]
                                         Section::Phone => {}
                                     }
                                     ui.add_space(10.0);
@@ -650,7 +626,6 @@ if self.section!=Section::Connection && (self.section!=Section::Sharing){
                     });
             });
 
-        #[cfg(target_os = "macos")]
         self.paint_phone_wall(ctx, wall, shade);
 
         self.draw_align_card(ctx, &mut cfg, &mut dirty);
@@ -681,7 +656,6 @@ if self.section!=Section::Connection && (self.section!=Section::Sharing){
     }
 
     fn draw_header_status_pill(&mut self, ui: &mut egui::Ui) {
-        #[cfg(target_os = "macos")]
         if self.section == Section::Phone {
             return page_phone::draw_pill(ui, &self.phone_snapshot());
         }
@@ -822,7 +796,7 @@ if self.section!=Section::Connection && (self.section!=Section::Sharing){
                     let mut hovered_rect = None;
                     let mut pointer_held = false;
 
-                    for (section, label) in Section::nav_items(self.is_mac_ui()) {
+                    for (section, label) in Section::NAV {
                         let galley = ui.painter().layout_no_wrap(
                             label.to_owned(),
                             active_font.clone(),
@@ -1102,7 +1076,6 @@ if self.section!=Section::Connection && (self.section!=Section::Sharing){
             cliphist::set_retention(cfg.clip_retention);
             self.sync_capsule_mode_from_config();
             self.sync_theme_from_config();
-            #[cfg(target_os = "macos")]
             self.sync_phone_screen();
             self.settings_notice = Some(("设置已保存".into(), std::time::Instant::now()));
             true
@@ -1491,25 +1464,10 @@ mod permission_tests {
 mod nav_tests {
     use super::*;
 
-    fn names(mac: bool) -> Vec<&'static str> {
-        Section::nav_items(mac).map(|(_, name)| name).collect()
-    }
-
-    #[test]
-    fn 手机屏只在_mac_界面的导航里() {
-        let others = ["工作空间", "共享记录", "使用偏好", "关于与诊断"];
-        assert_eq!(names(false), others);
-        #[cfg(target_os = "macos")]
-        assert_eq!(
-            names(true),
-            ["工作空间", "共享记录", "手机屏", "使用偏好", "关于与诊断"]
-        );
-    }
-
     #[test]
     fn 编号跟着导航里的先后() {
         // 选中的白块往哪边滑、页面从哪边进来，都看编号
-        let order = Section::nav_items(true).map(|(section, _)| section.nav_index());
+        let order = Section::NAV.map(|(section, _)| section.nav_index());
         assert!(order.is_sorted());
     }
 }
