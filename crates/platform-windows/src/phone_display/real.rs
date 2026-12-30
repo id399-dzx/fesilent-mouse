@@ -124,19 +124,77 @@ fn real_phone_display() -> TestResult {
     Ok(())
 }
 
+fn run(program: &str, arguments: &[&str]) -> String {
+    match Command::new(program).args(arguments).output() {
+        Ok(output) => String::from_utf8_lossy(&[output.stdout, output.stderr].concat()).into(),
+        Err(error) => error.to_string(),
+    }
+}
+
+/// 屏没报到时用：换几种设置各重启一次驱动，把 Windows 看到的和驱动自己的日志打印出来。
+fn diagnose() -> Result<(), Box<dyn Error>> {
+    let folder = super::driver::folder()?;
+    let logs = folder.join("Logs");
+    std::fs::create_dir_all(&logs)?;
+    let grant = [
+        folder.to_str().unwrap_or_default(),
+        "/grant",
+        "*S-1-1-0:(OI)(CI)F",
+        "/T",
+        "/Q",
+    ];
+    println!("{}", run("icacls", &grant));
+    let ours = settings_xml()
+        .replace("<logging>false</logging>", "<logging>true</logging>")
+        .replace("<debuglogging>false", "<debuglogging>true");
+    let (head, rest) = ours.split_once("<resolutions>").ok_or("设置里没有尺寸")?;
+    let (_, tail) = rest.split_once("</resolutions>").ok_or("设置里没有尺寸")?;
+    let small = "<resolution><width>1920</width><height>1080</height><refresh_rate>60</refresh_rate></resolution>";
+    let few = format!("{head}<resolutions>{small}</resolutions>{tail}");
+    let plain = |xml: &str| xml.replace("<CustomEdid>true", "<CustomEdid>false");
+    for (what, xml) in [
+        ("原样，开着日志", ours.clone()),
+        ("不用我们的 EDID", plain(&ours)),
+        ("只留一个尺寸", few.clone()),
+        ("两样都不用", plain(&few)),
+    ] {
+        std::fs::write(folder.join("vdd_settings.xml"), xml)?;
+        println!(
+            "#### {what}\n{}",
+            run("pnputil", &["/restart-device", "ROOT\\DISPLAY\\0000"])
+        );
+        std::thread::sleep(std::time::Duration::from_secs(6));
+        show(what);
+        println!(
+            "报到了：{:?}",
+            screen().map(|s| super::desktop::arrived(&s))
+        );
+        println!(
+            "{}",
+            run("pnputil", &["/enum-devices", "/class", "Monitor"])
+        );
+        for file in std::fs::read_dir(&logs)? {
+            let path = file?.path();
+            let text = String::from_utf8_lossy(&std::fs::read(&path)?).into_owned();
+            let told = |line: &&str| !line.contains("Added:") && !line.contains("target mode");
+            let lines: Vec<&str> = text.lines().filter(told).collect();
+            println!(
+                "驱动日志 {} 行，前 60 行：\n{}",
+                lines.len(),
+                lines[..lines.len().min(60)].join("\n")
+            );
+            std::fs::remove_file(path)?;
+        }
+    }
+    Ok(())
+}
+
 fn use_screen(before: &[Area], desktop: Area) -> Result<(), String> {
     let say = |error: ms_platform::PlatformError| error.to_string();
-    let started = std::time::Instant::now();
-    let mut last = None;
-    while started.elapsed() < std::time::Duration::from_secs(12) {
-        let now = screen().map(|s| (super::desktop::arrived(&s), s.area));
-        if last != Some(now) {
-            println!("装好后 {:?}：（报到了，位置）= {now:?}", started.elapsed());
-            last = Some(now);
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
+    std::thread::sleep(std::time::Duration::from_secs(5));
+    if !screen().is_some_and(|s| super::desktop::arrived(&s)) {
+        diagnose().map_err(|error| error.to_string())?;
     }
-    show("等过以后");
     detach().map_err(say)?;
     assert_eq!(
         screen().map(|s| s.area),

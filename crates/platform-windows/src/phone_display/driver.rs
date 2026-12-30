@@ -247,7 +247,7 @@ impl Log {
 }
 
 /// `%ProgramFiles%\Fesilent Mouse\Phone Display`：只有管理员能写，驱动宿主读得到。
-fn folder() -> Result<PathBuf> {
+pub(super) fn folder() -> Result<PathBuf> {
     // SAFETY: 传入已知文件夹 GUID 常量；成功返回的字符串用 CoTaskMemFree 释放。
     let root = unsafe {
         let path = SHGetKnownFolderPath(&FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, None)

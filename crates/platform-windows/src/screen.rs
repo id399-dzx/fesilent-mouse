@@ -7,6 +7,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
 };
 
+use crate::phone_display::{self, Area, without_phone_screen};
+
 pub struct WinScreenInfo;
 
 impl WinScreenInfo {
@@ -22,6 +24,7 @@ impl Default for WinScreenInfo {
 }
 
 impl ScreenInfo for WinScreenInfo {
+    /// 整个桌面的范围，不算手机屏：它在角落里占着地方，算进去穿屏的边就错位了（F-1124）。
     fn virtual_screen(&mut self) -> Result<VirtualScreen> {
         // SAFETY: 查询虚拟桌面矩形（物理像素），无副作用
         let (x, y, w, h) = unsafe {
@@ -33,12 +36,7 @@ impl ScreenInfo for WinScreenInfo {
             )
         };
         Ok(VirtualScreen {
-            rect: Rect {
-                x: x as f64,
-                y: y as f64,
-                w: w as f64,
-                h: h as f64,
-            },
+            rect: rect_of(without_phone_screen(Area::new(x, y, w, h))),
             scale: 1.0,
         })
     }
@@ -56,7 +54,21 @@ impl ScreenInfo for WinScreenInfo {
     /// 各显示器物理像素矩形 + EDID 毫米尺寸（F-1067）。读不到的显示器毫米为 0，
     /// `source` 写清断在哪一步，真机日志一次即可定位。
     fn monitors_physical(&mut self) -> Vec<PhysicalMonitor> {
-        physical::monitors()
+        let phone = phone_display::screen()
+            .and_then(|screen| screen.area)
+            .map(rect_of);
+        let mut monitors = physical::monitors();
+        monitors.retain(|monitor| Some(monitor.rect) != phone);
+        monitors
+    }
+}
+
+fn rect_of(area: Area) -> Rect {
+    Rect {
+        x: f64::from(area.left),
+        y: f64::from(area.top),
+        w: f64::from(area.right - area.left),
+        h: f64::from(area.bottom - area.top),
     }
 }
 
